@@ -2,7 +2,8 @@
 # Tests for credo-go-stall.sh: the read-only listing of GO items without progress (the file
 # mtime and the date of the last History line are both older than the threshold), the
 # threshold from the argument, items.go_stall_hours or the fallback 24, and one line per
-# stalled item in id order. Builds a throwaway credo project in a temp dir (removed on
+# stalled item in id order, plus the "veto-only: tick it" lines for unticked DoD lines that only
+# cite a veto (a veto never blocks). Builds a throwaway credo project in a temp dir (removed on
 # exit). The clock is pinned with CREDO_GO_STALL_NOW and every config layer points at a
 # fixture file, so the run does not depend on the machine's clock or its own config.
 # Usage: bash test-credo-go-stall.sh
@@ -127,6 +128,43 @@ mkdir -p "$TMP/nogo/.credo/items/1_todo"
 out="$(CREDO_DIR="$TMP/nogo/.credo" "$SUT")"; rc=$?
 check "no 2_go folder: exit" 0 "$rc"
 check "no 2_go folder: no output" "" "$out"
+
+# --- veto-only DoD lines: a veto never blocks ----------------------------------------
+V="$TMP/veto/.credo/items/1_todo/2_go"
+mkdir -p "$V"
+vitem() { # file hours-ago dod-body (printf %b)
+    printf -- '---\nid: %s\ntitle: Fixture\n---\n\n## Requirement (verbatim)\n\n> fixture veto V7 open\n\n## Success Criteria (= DoD)\n\n%b\n## Implemented\n\n- [ ] V8 outside the DoD\n\n## History\n\n- -> go 2021-06-01 (GO: "fixture", test)\n' \
+        "$(basename "$1" | cut -d- -f1)" "$3" > "$1"
+    stamp "$1" "$2"
+}
+# 30: fresh (not stalled) item with veto-only lines in several wordings, plus normal lines
+vitem "$V/30-go-veto.md" 1 '- [x] decision A built\n- [ ] decision X built, veto V51 open; if the owner vetoes, build Y\n- [ ] ✋ V52 pending\n- [ ] if the owner vetoes, revert the default\n- [ ] Veto möglich: Farbe bleibt\n- [ ] build the export\n- [x] V53 closed\n<!--\n- [ ] V54 commented example\n-->\n'
+# 31: no veto-only line (mentions of veto rules, a version, a V-shaped word)
+vitem "$V/31-go-plain.md" 1 '- [ ] Rule stated in the verify skill (veto use), a possible veto counts as done\n- [ ] bump to v0.9.1 and V2.0 docs\n- [ ] only a V-code / veto\n'
+# 32: stalled AND veto-only: the stall line comes first, then the veto line
+vitem "$V/32-go-both.md" 240 '- [ ] default adopted, open veto V9\n'
+sed -i 's/2021-06-01/2021-05-01/' "$V/32-go-both.md"
+stamp "$V/32-go-both.md" 240
+out="$(CREDO_DIR="$TMP/veto/.credo" "$SUT" 24)"; rc=$?
+check "veto: exit" 0 "$rc"
+has_line "veto: V-code with open wording" "$out" \
+    '#30 veto-only: tick it (a veto never blocks): - [ ] decision X built, veto V51 open; if the owner vetoes, build Y'
+has_line "veto: emoji V-code" "$out" '#30 veto-only: tick it (a veto never blocks): - [ ] ✋ V52 pending'
+has_line "veto: owner-vetoes wording" "$out" \
+    '#30 veto-only: tick it (a veto never blocks): - [ ] if the owner vetoes, revert the default'
+has_line "veto: German marker" "$out" '#30 veto-only: tick it (a veto never blocks): - [ ] Veto möglich: Farbe bleibt'
+lacks "veto: normal open line not flagged" "build the export" "$out"
+lacks "veto: ticked line not flagged" "V53" "$out"
+lacks "veto: commented line not flagged" "V54" "$out"
+lacks "veto: line outside the DoD not flagged" "V8" "$out"
+lacks "veto: requirement text not flagged" "V7" "$out"
+lacks "veto: plain item not listed" "#31" "$out"
+lacks "veto: never classified as waiting on the owner" "waiting on the owner" "$out"
+check "veto: line order (id, stall before veto)" \
+    "#30 #30 #30 #30 #32 #32 " "$(ids "$out")"
+check "veto: stall line of 32 first" '#32 age 240h last: - -> go 2021-05-01 (GO: "fixture", test)' \
+    "$(printf '%s\n' "$out" | grep '^#32' | head -n1)"
+has_line "veto: veto line of 32" "$out" '#32 veto-only: tick it (a veto never blocks): - [ ] default adopted, open veto V9'
 
 printf 'passed: %s, failed: %s\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

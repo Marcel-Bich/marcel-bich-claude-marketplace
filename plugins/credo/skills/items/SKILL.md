@@ -233,6 +233,11 @@ An idle heartbeat and any "nothing to do" report come only after this classifica
 name the class of every GO item that is not built. "All GO items wait on the owner" is not a
 valid report.
 
+**A veto never blocks.** The agent builds its decision and goes on. A DoD line whose only
+open part is a possible veto counts as done (tick it; the veto code stays open in the footer
+until resolved). A veto is never a reason for "waits on the owner", a GO stall or an idle
+heartbeat. `credo-go-stall.sh` lists such lines as `veto-only: tick it`, for every GO item.
+
 ## Clarify owner and the agent decision rule
 
 How an agent decides an open question is set by the active model preset: the
@@ -722,7 +727,8 @@ An item may move into `2_done/` ONLY when ALL of these hold. This gate is hard.
    visual verify the `verify` skill itself defers as human-only (locality not established)
    may stay `human-only: pending`.
 3. **No open remainder** - nothing needed for the item's core is still outstanding that
-   the agent could do without the human (pending human-only tests are not a remainder).
+   the agent could do without the human (pending human-only tests are not a remainder,
+   and neither is an open veto: a veto never blocks, see "GO stall classification").
 4. **Mandatory audit-after-completed by a DEDICATED subagent** - the credo `audit` skill
    MUST be run by a subagent that is NOT the builder of this item. A builder auditing
    their own work does not satisfy the gate. This applies in every session mode (active,
