@@ -8,6 +8,12 @@
 # "(no date)". A listed item still has to be classified (credo items skill, "GO stall
 # classification"): buildable, Named-Decision, human-only verify only, or blocked.
 #
+# A veto never blocks. Every GO item (stalled or not) is also scanned for unticked DoD lines
+# (in its Success Criteria / Definition of Done section) whose open part only references a
+# veto: a V<n> code or open-veto wording ("veto open", "veto possible", "if the owner
+# vetoes", "Veto möglich", ...). Each such line is reported as "veto-only: tick it"; such an
+# item is never "waiting on the owner".
+#
 # Usage:
 #   credo-go-stall.sh [hours]
 #     hours  whole hours, at least 1. Default: items.go_stall_hours from credo-config
@@ -15,7 +21,8 @@
 #
 # Output: one line per stalled item, in id order:
 #   #<id> age <N>h last: <last History line>
-# Nothing is printed when no GO item is stalled.
+#   #<id> veto-only: tick it (a veto never blocks): <unticked DoD line>
+# Nothing is printed when no GO item is stalled and none has a veto-only DoD line.
 #
 # The project is CREDO_DIR when set, otherwise credo-config.sh resolve-project. Exit codes:
 # 0 listed (also when none is stalled), 1 bad argument, 4 no credo project resolved.
@@ -81,6 +88,30 @@ history_date_of() {
     date -d "$d" +%s 2>/dev/null || true
 }
 
+# veto_only_lines <file>: the unticked checkbox lines of the DoD section whose text cites a
+# V<n> code or open-veto wording, one per line, trimmed
+veto_only_lines() {
+    awk '
+        incom==1 { if (index($0, "-->")) incom=0; next }
+        /^[[:space:]]*<!--/ { if (!index($0, "-->")) incom=1; next }
+        /^##[[:space:]]/ {
+            h = tolower($0)
+            indod = (h ~ /success criteria|definition of done|dod/) ? 1 : 0
+            next
+        }
+        indod==1 && /^[[:space:]]*[-*][[:space:]]+\[[[:space:]]\]/ {
+            l = tolower($0)
+            if ($0 ~ /(^|[^A-Za-z0-9])V[0-9]+([^A-Za-z0-9.]|$)/ ||
+                l ~ /vetos? (is |stays |still |remains )?(open|pending|possible)/ ||
+                l ~ /(open|pending) vetos?([^a-z]|$)/ ||
+                l ~ /(if|unless|until|when) (the )?(owner|user) vetoe?s/ ||
+                l ~ /veto (möglich|offen)|offene[nrs]? vetos?([^a-z]|$)/) {
+                sub(/^[[:space:]]+/, ""); print
+            }
+        }
+    ' "$1" 2>/dev/null || true
+}
+
 rows=""
 for f in "$GO"/[0-9]*-*.md; do
     [ -f "$f" ] || continue
@@ -88,6 +119,12 @@ for f in "$GO"/[0-9]*-*.md; do
     id="${base%%-*}"
     case "$id" in ''|*[!0-9]*) continue ;; esac
     id="$((10#$id))"
+
+    while IFS= read -r vl; do
+        [ -n "$vl" ] || continue
+        if [ "${#vl}" -gt 200 ]; then vl="${vl:0:197}..."; fi
+        rows="${rows}${id}"$'\t'"2"$'\t'"#$id veto-only: tick it (a veto never blocks): $vl"$'\n'
+    done <<< "$(veto_only_lines "$f")"
 
     mt="$(mtime_of "$f" || echo "$NOW")"
     file_age=$((NOW - mt))
@@ -107,7 +144,7 @@ for f in "$GO"/[0-9]*-*.md; do
     age="$file_age"
     if [ "$hist_age" -lt "$age" ]; then age="$hist_age"; fi
     if [ "${#shown}" -gt 200 ]; then shown="${shown:0:197}..."; fi
-    rows="${rows}${id}"$'\t'"#$id age $((age / 3600))h last: $shown"$'\n'
+    rows="${rows}${id}"$'\t'"1"$'\t'"#$id age $((age / 3600))h last: $shown"$'\n'
 done
 
-printf '%s' "$rows" | sort -n -k1,1 | cut -f2-
+printf '%s' "$rows" | sort -s -t $'\t' -k1,1n -k2,2n | cut -f3-

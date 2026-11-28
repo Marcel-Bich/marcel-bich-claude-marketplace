@@ -255,7 +255,8 @@ needs the user goes into the end-of-run report as text with a Q code (credo `ver
 Veto codes only for decisions the owner notices in the product (behaviour, visible text, money, taste, data) with real consequences (a changed scope,
 money spent inside an approved budget, a lock removed, a default adopted for an open
 point). Internal process, measurement, test-set and tooling decisions (a GO the agent gave, a skipped audit, a preset rule) go only into the History and the report, no veto code. Each veto states the
-consequences for the user when they are not obvious.
+consequences for the user when they are not obvious. A veto never blocks: build the decision
+and go on (see "Classify stalled GO items" below).
 
 ### Never build a skill autonomously (hard guarantee)
 
@@ -539,7 +540,10 @@ buildable (build it), Named-Decision (to `1_clarify`, URGENT), human-only verify
 `2_done`) or blocked (to `3_blocked` with `blocked_by`), as in the credo `items` skill ("GO
 stall classification"). Before a Named-Decision is parked, the grant check of credo `rules`
 and `safety` applies. The report names the class of each item; "all GO items wait on the
-owner" is not a valid report.
+owner" is not a valid report. A veto never blocks. The agent builds its decision and goes on.
+A DoD line whose only open part is a possible veto counts as done (tick it; the veto code
+stays open in the footer until resolved). A veto is never a reason for "waits on the owner",
+a GO stall or an idle heartbeat; `credo-go-stall.sh` lists such lines as `veto-only: tick it`.
 
 **Fresh-listing backstop (mandatory before declaring done or powering down).** Before an
 autonomous run declares itself "finished" OR starts the power-down / suspend sequence, it
