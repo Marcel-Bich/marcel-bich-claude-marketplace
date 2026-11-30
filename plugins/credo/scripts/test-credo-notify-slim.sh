@@ -4,7 +4,8 @@
 #   - the slim path of the credo UserPromptSubmit hooks (session-mode-inject.sh one short
 #     line, role-inject.sh / credo-attended-reminder.sh silent, datetime unchanged);
 #   - scripts/credo-subagent-bg-guard.py (SubagentStop): blocks a finish with own
-#     background tasks alive, at most twice, fails open.
+#     background tasks alive, at most twice, fails open; since #221 also with Playwright
+#     MCP browser tabs it opened and did not close.
 set -u
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -183,6 +184,73 @@ check "guard: expired monitor and stopped shell -> no block" "" "$(guard)"
 rm -f "$CLAUDE_CONFIG_DIR/credo/subagent-bg/$SID/$AID"
 case "$(guard | jq -r '.reason // ""')" in *"ahelper1 (Agent: helper)"*) r=yes ;; *) r=no ;; esac
 check "guard: running background agent listed" yes "$r"
+# --- browser tabs (#221) --------------------------------------------------------------
+AID="atabs0123456789ab"
+AT="$TDIR/agent-$AID.jsonl"
+PW="mcp__plugin_playwright_playwright__"
+pw_result() { # tool_use_id text [is_error]
+    jq -cn --arg id "$1" --arg t "$2" --argjson e "${3:-false}" '{type: "user", message: {content: [{type: "tool_result", tool_use_id: $id, is_error: $e, content: [{type: "text", text: $t}]}]}}'
+}
+tabs_text() { # "### Result" listing from args: url [current-url]
+    local out="### Result" i=0 u
+    for u in $1; do
+        if [ "$u" = "${2:-}" ]; then out="$out${NL}- $i: (current) [Page]($u)"; else out="$out${NL}- $i: [Page]($u)"; fi
+        i=$((i + 1))
+    done
+    printf '%s' "$out"
+}
+U1="http://127.0.0.1:8971/story/generate"
+U0="http://127.0.0.1:8900/other"
+tab_reason() { rm -f "$CLAUDE_CONFIG_DIR/credo/subagent-bg/$SID/$AID"; guard | jq -r '.reason // ""' 2>/dev/null; }
+open_tab() { # tool_use id -> lines for a successful browser_tabs new of U1
+    use_line "$1" "${PW}browser_tabs" "{\"action\": \"new\", \"url\": \"$U1\"}"
+    pw_result "$1" "$(tabs_text "$U0 $U1" "$U1")${NL}### Ran Playwright code${NL}await page.goto('$U1');"
+}
+open_tab p1 > "$AT"
+reason="$(tab_reason)"
+case "$reason" in *"browser tabs you opened are still open: 127.0.0.1:8971/story/generate."*) r=yes ;; *) r=no ;; esac
+check "tabs: opened and not closed -> listed by short URL" yes "$r"
+case "$reason" in *"Close these tabs first"*"browser_tabs close"*"then finish"*) r=yes ;; *) r=no ;; esac
+check "tabs: reason says close first, then finish" yes "$r"
+case "$reason" in *"background tasks"*) r=yes ;; *) r=no ;; esac
+check "tabs: no background-task part without tasks" no "$r"
+{ open_tab p1; use_line p2 "${PW}browser_tabs" '{"action": "close"}'; pw_result p2 "$(tabs_text "$U0" "$U0")"; } > "$AT"
+check "tabs: closed current tab -> no block" "" "$(tab_reason)"
+{ open_tab p1; use_line p2 "${PW}browser_tabs" '{"action": "select", "index": 0}'; pw_result p2 "$(tabs_text "$U0 $U1" "$U0")"
+  use_line p3 "${PW}browser_tabs" '{"action": "close", "index": 1}'; pw_result p3 "$(tabs_text "$U0" "$U0")"; } > "$AT"
+check "tabs: closed by index after select -> no block" "" "$(tab_reason)"
+{ open_tab p1; use_line p2 "${PW}browser_close" '{}'; pw_result p2 "### Result${NL}No open tabs. Navigate to a URL to create one."; } > "$AT"
+check "tabs: browser_close -> no block" "" "$(tab_reason)"
+{ use_line p1 "${PW}browser_navigate" "{\"url\": \"$U1\"}"; pw_result p1 "### Ran Playwright code${NL}### Page${NL}- Page URL: $U1"; } > "$AT"
+check "tabs: navigate only (maybe a tab of someone else) -> no block" "" "$(tab_reason)"
+{ open_tab p1; use_line p2 "${PW}browser_tabs" '{"action": "list"}'; pw_result p2 "$(tabs_text "$U0" "$U0")"; } > "$AT"
+check "tabs: later listing without the tab (closed by someone else) -> no block" "" "$(tab_reason)"
+{ open_tab p1; use_line p2 "${PW}browser_navigate" '{"url": "http://127.0.0.1:8971/story/trash"}'
+  pw_result p2 "### Open tabs${NL}- 0: [Page]($U0)${NL}- 1: (current) [Trash](http://127.0.0.1:8971/story/trash) [isolatedContext: s8-audit]"; } > "$AT"
+case "$(tab_reason)" in *"still open: 127.0.0.1:8971/story/trash."*) r=yes ;; *) r=no ;; esac
+check "tabs: navigate in the own tab follows its URL" yes "$r"
+{ use_line p1 "${PW}browser_tabs" '{"action": "new", "url": "http://127.0.0.1:8871/materials"}'
+  pw_result p1 "### Error${NL}Error: browserBackend.callTool: net::ERR_CONNECTION_REFUSED at http://127.0.0.1:8871/materials" true; } > "$AT"
+case "$(tab_reason)" in *"chrome-error tab (failed load of 127.0.0.1:8871/materials)"*) r=yes ;; *) r=no ;; esac
+check "tabs: failed page load in a new tab leaves a chrome-error tab -> listed" yes "$r"
+{ use_line p1 "${PW}browser_tabs" '{"action": "new", "url": "http://127.0.0.1:8871/materials"}'
+  pw_result p1 "### Error${NL}Error: Browser is already in use for /home/myuser/.cache/x, use --isolated" true; } > "$AT"
+check "tabs: new that never opened a tab -> no block" "" "$(tab_reason)"
+{ use_line p1 "mcp__other__browser_tabs" "{\"action\": \"new\", \"url\": \"$U1\"}"; pw_result p1 "$(tabs_text "$U1" "$U1")"; } > "$AT"
+check "tabs: non-Playwright tool -> ignored" "" "$(tab_reason)"
+{ open_tab p1; use_line t1 Bash '{"command": "sleep 600", "description": "Serve app", "run_in_background": true}'
+  result_line t1 '{"stdout": "", "backgroundTaskId": "bs1"}'; } > "$AT"
+rm -f "$CLAUDE_CONFIG_DIR/credo/subagent-bg/$SID/$AID"
+out="$(guard)"
+case "$(printf '%s' "$out" | jq -r '.reason // ""')" in *"bs1 (Bash: Serve app)"*"Stop these first"*"127.0.0.1:8971/story/generate"*) r=yes ;; *) r=no ;; esac
+check "tabs + tasks: one block lists both" yes "$r"
+check "tabs: second stop -> block again" block "$(guard | jq -r '.decision // ""' 2>/dev/null)"
+check "tabs: third stop -> fail open" "" "$(guard)"
+grep -q "browser tabs still open: 127.0.0.1:8971/story/generate" "$CLAUDE_CONFIG_DIR/credo/logs/subagent-bg-guard.log" 2>/dev/null && r=yes || r=no
+check "tabs: fail open log names the tabs" yes "$r"
+printf '{"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "p1", "content": 5}]}}\n' > "$AT"
+check "tabs: odd result content -> fail open" "" "$(tab_reason)"
+
 # agent_transcript_path wins over the derived path; broken input fails open
 check "guard: no transcript -> fail open" "" "$(jq -n '{session_id: "s1", agent_id: "anone", transcript_path: "/nonexistent/x.jsonl"}' | python3 "$GUARD")"
 check "guard: invalid JSON -> fail open" "" "$(printf 'not json' | python3 "$GUARD")"

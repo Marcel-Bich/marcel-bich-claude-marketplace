@@ -566,6 +566,12 @@ Judge the actual current contents:
   non-buildable WITH its reason, is the buildable queue empty and the end-of-run /
   power-down sequence allowed to proceed.
 
+**Stale browser tabs (self-check and end-of-run).** RAM is the tight resource of a long run,
+and the shared Playwright browser lives in this session. After a subagent that used the
+browser finishes, at every periodic self-check and before the end-of-run ntfy, run
+`browser_tabs` list and close tabs on `chrome-error://`, on localhost ports no longer served,
+and tabs of finished agents (credo `orchestration`, "Monitoring without context flooding").
+
 When the buildable queue is empty (confirmed by the fresh listing above), first run the
 release step when `release.auto` is true ("Release when nothing is buildable" above), then
 this end-of-run sequence. The ORDER matters: whether a suspend directive is set decides whether

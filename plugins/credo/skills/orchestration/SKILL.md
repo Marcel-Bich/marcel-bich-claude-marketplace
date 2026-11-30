@@ -184,6 +184,11 @@ the security block):
   background tasks still running and refuses the finish, at most twice per agent. This holds
   for every subagent brief, not only builders and auditors ("Monitoring without context
   flooding" below).
+- Browser tabs never outlive the report either. The Playwright browser is shared and lives in
+  the main session: an agent that opens a tab (or browser context) closes it before its final
+  report (`browser_tabs` close; `browser_close` when it opened the browser), stops its own
+  verify server and says so in the report. The same SubagentStop hook lists tabs it opened and
+  did not close and refuses the finish (same two-block limit, fail open).
 - No-block commands, in every subagent brief (huge commands are error-prone, often stopped
   by hooks or review prompts and stall an unattended run; the goal is to steer, not to block
   work): no long inline code (`python -c`, `node -e`, `perl -e`, `ruby -e`, `bash -c`,
@@ -419,6 +424,10 @@ Builders never unlock, and never touch a lock they did not set.
   auditors"). The main agent may use background shells too, keeps track of each one it
   starts and stops it when it is done. A repeat notification of an already finished
   subagent gets only a slim inject (time and one mode line, `credo-notify-lib.sh`).
+- Stale browser tabs: after a subagent that used the browser finishes, and in every self-check
+  and end-of-run, the main agent runs `browser_tabs` list and closes tabs on `chrome-error://`,
+  on localhost ports no longer served, and tabs of finished agents. A tab of a still running
+  agent stays open.
 - A subagent's report is NEVER grounds to claim or move an item status. Consuming only
   the final result keeps context lean, but it does not transfer the subagent's judgment
   to the main agent. Before the main agent asserts a status or moves an item, it must
