@@ -275,6 +275,15 @@ parallel. One browser, driven step by step, keeps the run deterministic and keep
 browser noise out of the main context. See the credo orchestration skill for how to
 delegate and monitor such a subagent without flooding the main context.
 
+## Close what you opened
+
+The Playwright MCP browser lives in the main session and is shared, so a tab outlives the
+agent that opened it and holds RAM. Before its final report every agent closes each tab (or
+browser context) it opened (`browser_tabs` close; `browser_close` when it opened the browser
+itself), stops its own verify server, and says so in the report. The SubagentStop hook
+(`credo-subagent-bg-guard.py`) lists tabs a subagent opened and did not close and refuses the
+finish, at most twice. The main agent cleans up what is left (credo `orchestration`).
+
 ## Evidence: screenshots
 
 Capture one screenshot per viewport and save it to `.credo/screenshots/` using this
