@@ -39,10 +39,12 @@ const shorthands = atom({ plugin: 'credo', key: 'shorthands' } as const, [])
 // pending self-restart of this session: the notice text and its blink phase
 const restart = atom({ plugin: 'credo', key: 'restart' } as const, null)
 const restartBlink = atom({ plugin: 'credo', key: 'restartBlink' } as const, false)
+// key of the restart toast already shown (kept in state so a reload does not repeat it)
+const restartToastKey = atom({ plugin: 'credo', key: 'restartToastKey' } as const, null)
 // yellow warning sign before the notice (dogma's block uses the no-entry sign)
 const RESTART_ICON = '⚠'
 // while a restart is pending: tick (blink phase + marker stat) every 500 ms and show
-// ONE static toast per pending restart that stands until the restart (a new one only
+// ONE static toast per pending restart that stands up to 60 s (a new one only
 // when the schedule or reason changes); otherwise only a slow stat of the marker
 const RESTART_TICK_MS = 500
 const RESTART_IDLE_MS = 3000
@@ -166,10 +168,33 @@ async function runScript($: EngineInterface, args: string[]) {
   })
 }
 
+// Toasts follow state transitions, never poll results. Polls overlap (every Bash
+// call, every turn end and the 10 s timer start one, each a process that may take
+// seconds), so two rules keep one change to one toast:
+// - a poll answer older than one already applied is dropped (newest-wins gate),
+//   so a stale answer cannot flip the value back and forth;
+// - the write swaps the value atomically (update's compare-and-set loop) and
+//   keeps the value it replaced, so of several polls seeing the same change only
+//   the one whose write made the transition reports it. The kept value is the one
+//   update's change function was last handed: on a compare-and-set miss update
+//   runs it again on the fresh value. (Written out per atom: the engine's scan
+//   needs a literal atom at every update call.)
+function newestWins() {
+  let started = 0
+  let applied = 0
+  return {
+    start: () => ++started,
+    accept: (ticket: number) => (ticket > applied ? ((applied = ticket), true) : false),
+  }
+}
+const countsPolls = newestWins()
+const statusPolls = newestWins()
+
 // counts; exit 4 (no credo project) hides the band. Any other failure (a
 // timeout under load, e.g. around a compact) keeps the last known value instead
 // of blanking the band, and logs the reason to the debug log.
 async function refresh($: EngineInterface) {
+  const ticket = countsPolls.start()
   let next: CredoCounts | null = null
   try {
     const r = await runScript($, ['credo-item-counts.sh', '--json'])
@@ -182,36 +207,49 @@ async function refresh($: EngineInterface) {
     $.ui.log(`credo band: credo-item-counts.sh failed: ${String(err)}`, { to: 'debug' })
     return
   }
-  const prev = await read($, counts)
-  await update($, counts, () => next)
+  if (!countsPolls.accept(ticket)) return
+  const was: { v: CredoCounts | null } = { v: null }
+  await update($, counts, p => ((was.v = p), next))
+  const prev = was.v
   if (prev === null || next === null) return
+  const now = next
 
-  const diff = ALL.filter(s => value(prev, s.key) !== value(next, s.key))
+  const diff = ALL.filter(s => value(prev, s.key) !== value(now, s.key))
   if (diff.length === 0) return
   // nothing went down -> the increases are new items (white); otherwise moves (fuchsia)
-  const isNew = diff.every(s => value(next, s.key) > value(prev, s.key))
-  const text = diff.map(s => `${s.short} ${value(prev, s.key)}→${value(next, s.key)}`).join(' · ')
+  const isNew = diff.every(s => value(now, s.key) > value(prev, s.key))
+  const text = diff.map(s => `${s.short} ${value(prev, s.key)}→${value(now, s.key)}`).join(' · ')
   $.ui.toast(`credo: ${isNew ? 'new ' : ''}${text}`)
-  if (isNew) await update($, created, () => diff.map(s => s.key))
-  else await update($, changed, () => diff.map(s => s.key))
+  void flashCounts($, isNew, diff.map(s => s.key))
+}
+
+// blink the changed counts; a newer change takes the blink over from an older one
+let countsFlash = 0
+async function flashCounts($: EngineInterface, isNew: boolean, keys: string[]) {
+  const mine = ++countsFlash
+  await update($, created, () => (isNew ? keys : []))
+  await update($, changed, () => (isNew ? [] : keys))
   // blink: alternate highlight and normal color every BLINK_MS
-  for (let t = 0; t < HIGHLIGHT_MS; t += BLINK_MS) {
+  for (let t = 0; t < HIGHLIGHT_MS && mine === countsFlash; t += BLINK_MS) {
     await update($, blink, v => !v)
     await $.clock.sleep(BLINK_MS)
   }
+  if (mine !== countsFlash) return
   await update($, blink, () => false)
   await update($, changed, () => [])
   await update($, created, () => [])
 }
 
 // paused or re-armed: the mode/role tag blinks like an item move, plus a toast
+let sessionFlash = 0
 async function flashSession($: EngineInterface, paused: boolean) {
+  const mine = ++sessionFlash
   $.ui.toast(paused ? 'credo: autonomous run paused' : 'credo: autonomous run re-armed')
-  for (let t = 0; t < HIGHLIGHT_MS; t += BLINK_MS) {
+  for (let t = 0; t < HIGHLIGHT_MS && mine === sessionFlash; t += BLINK_MS) {
     await update($, sessionBlink, v => !v)
     await $.clock.sleep(BLINK_MS)
   }
-  await update($, sessionBlink, () => false)
+  if (mine === sessionFlash) await update($, sessionBlink, () => false)
 }
 
 // mode, role and autonomy from credo-session-status.sh; while autonomy runs,
@@ -222,6 +260,7 @@ async function refreshStatus($: EngineInterface) {
     role: string | null
     autonomy: { running: boolean; paused: boolean; wake_scheduled: number | null }
   }
+  const ticket = statusPolls.start()
   try {
     const r = await runScript($, ['credo-session-status.sh', '--json'])
     if (r.exitCode !== 0) throw new Error(`exit ${r.exitCode}: ${r.stderr.trim()}`)
@@ -234,9 +273,11 @@ async function refreshStatus($: EngineInterface) {
   // credo sets the paused flag for every active/passive session too; it only
   // matters while the mode is autonomous (a user message paused the run)
   const paused = status.mode === 'autonomous' && status.autonomy.paused === true
-  const prev = await read($, session)
+  if (!statusPolls.accept(ticket)) return
   const nextSession: CredoSession = { mode: status.mode, role: status.role, paused }
-  await update($, session, () => nextSession)
+  const was: { v: CredoSession } = { v: nextSession }
+  await update($, session, p => ((was.v = p), nextSession))
+  const prev = was.v
   if ((prev.paused ?? false) !== paused) void flashSession($, paused)
 
   if (!status.autonomy.running) {
@@ -284,7 +325,6 @@ async function loadShorthands($: EngineInterface) {
 let restartMarker: RestartMarker | null = null
 let restartMtime = -1
 let restartTicks = 0
-let restartToastKey: string | null = null
 let restartTimer: (() => void) | null = null
 let restartFast = false
 
@@ -315,18 +355,22 @@ async function restartTick($: EngineInterface, path: string, sid: string) {
       restartTicks += 1
       await update($, restartBlink, v => !v)
       const toast = restartToast(restartMarker, sid, await $.clock.now())
-      if (toast && toast.key !== restartToastKey) {
-        restartToastKey = toast.key
+      // the shown key lives in session state, which outlives a plugin reload: a
+      // reloaded copy (self-reload after a push) does not show the same toast again
+      const was: { v: string | null } = { v: null }
+      if (toast) await update($, restartToastKey, k => ((was.v = k), toast.key))
+      if (toast && was.v !== toast.key) {
         $.ui.toast(`${RESTART_ICON} ${toast.text}`, { timeoutMs: toast.timeoutMs })
       }
     } else if (restartTicks !== 0) {
       restartTicks = 0
       await update($, restartBlink, () => false)
       // the standing toast cannot be withdrawn, so a cancel says so in a short one
-      if (restartToastKey !== null && restartMarker?.status === 'cancelled') {
+      const was: { v: string | null } = { v: null }
+      await update($, restartToastKey, k => ((was.v = k), null))
+      if (was.v !== null && restartMarker?.status === 'cancelled') {
         $.ui.toast('credo: self-restart cancelled', { timeoutMs: RESTART_CANCEL_TOAST_MS })
       }
-      restartToastKey = null
     }
   } catch (err) {
     $.ui.log(`credo band: self-restart notice failed: ${String(err)}`, { to: 'debug' })

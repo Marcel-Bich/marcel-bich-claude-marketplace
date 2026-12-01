@@ -69,11 +69,14 @@ export function restartNotice(marker: RestartMarker | null, sessionId: string, n
 // how long the toast outlives the scheduled stop: covers the stop, the update and
 // the relaunch; the old TUI goes away with the restart anyway
 const TOAST_GRACE_MS = 2 * 60 * 1000
+// the engine refuses (drops) a toast whose timeoutMs is above 60 s, so the toast
+// stands at most that long; the blinking band notice stays until the restart
+export const TOAST_MAX_MS = 60 * 1000
 
 export type RestartToast = { key: string; text: string; timeoutMs: number }
 
 // ONE static toast per pending restart (no countdown, so it never needs refreshing):
-// the band shows it once per key and lets it stand until the restart
+// the band shows it once per key, for as long as the engine lets a toast stand
 export function restartToast(marker: RestartMarker | null, sessionId: string, nowMs: number): RestartToast | null {
   if (!isVisible(marker, sessionId) || marker === null) return null
   const pad = (n: number) => String(n).padStart(2, '0')
@@ -88,6 +91,6 @@ export function restartToast(marker: RestartMarker | null, sessionId: string, no
   return {
     key: `${marker.sessionId}|${marker.scheduledMs ?? ''}|${marker.reason}`,
     text: `credo self-restart ${when}${reason}${cancel}`,
-    timeoutMs: left + TOAST_GRACE_MS,
+    timeoutMs: Math.min(TOAST_MAX_MS, left + TOAST_GRACE_MS),
   }
 }
