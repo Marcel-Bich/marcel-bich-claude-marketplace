@@ -413,5 +413,93 @@ out="$("$SUT" --remove-duplicate "$I/parked/hold/83-copy.md" --user-authorized 2
 check "remove duplicate, parked copy: exit" 0 "$rc"
 check "remove duplicate, parked copy: removed" "no" "$(present "$I/parked/hold/83-copy.md")"
 
+# --- blocked behind a parked item (#222) --------------------------------------------
+# A fresh tree, so the moves of the sweep only touch these items.
+export CREDO_DIR="$TMP/p/.credo"
+I="$CREDO_DIR/items"
+mkdir -p "$I/1_todo/1_clarify" "$I/1_todo/2_go" "$I/1_todo/3_blocked" "$I/2_done" "$I/parked/hold" "$I/parked/future" "$I/4_archived"
+fm_of() { awk 'NR==1&&/^---/{f=1;next} f&&/^---/{exit} f' "$(file_of "$1")"; }
+
+# P1. #66 parked by the owner; #60 waits on it directly, #48 transitively through #60
+item 66 parked/hold '' '- -> go 2026-01-02 (GO: "build it", chat)\n- -> hold 2026-01-03 (until a date)\n'
+item 60 1_todo/3_blocked 'blocked_by: [66]\nunblock_to: go\n' '- -> go 2026-01-02 (GO: "yes", chat)\n- -> blocked 2026-01-02 (needs #66)\n'
+item 48 1_todo/3_blocked 'clarify_owner: agent\nparent: 66\nblocked_by: [60]\nunblock_to: clarify\n' '- -> blocked 2026-01-02 (needs #60)\n'
+out="$(CREDO_DIR="$CREDO_DIR" "$SWEEP" "$CREDO_DIR" 2>&1)"
+check "P1 direct dependent parked" "parked/hold" "$(where 60)"
+check "P1 transitive dependent parked" "parked/hold" "$(where 48)"
+check "P1 owner-parked blocker untouched" "parked/hold" "$(where 66)"
+contains "P1 parked_behind direct" "parked_behind: [66]" "$(fm_of 60)"
+contains "P1 parked_behind transitive names the direct blocker" "parked_behind: [60]" "$(fm_of 48)"
+contains "P1 blocked_by kept" "blocked_by: [60]" "$(fm_of 48)"
+contains "P1 unblock_to kept" "unblock_to: clarify" "$(fm_of 48)"
+contains "P1 History line" "parked behind #66" "$(last_history 60)"
+contains "P1 CLI output" "parked #60 -> parked/hold behind #66" "$out"
+lacks "P1 owner-parked blocker gets no marker" "parked_behind" "$(fm_of 66)"
+
+# P2. a re-run is idempotent, and the SessionStart hook reports the parked dependents
+out="$(CREDO_DIR="$CREDO_DIR" "$SWEEP" "$CREDO_DIR" 2>&1)"
+check "P2 re-run: still parked" "parked/hold" "$(where 60)"
+check "P2 re-run: one parked_behind line" "1" "$(grep -c '^parked_behind:' "$(file_of 60)")"
+out="$(printf '{"session_id":"test-sess-1","hook_event_name":"SessionStart"}' | CREDO_DIR="$CREDO_DIR" "$SWEEP" 2>/dev/null)"
+contains "P2 hook reports parked dependent" "#60 parked behind #66" "$out"
+contains "P2 hook reports transitive dependent" "#48 parked behind #60" "$out"
+
+# P3. the parked blocker comes back to go: both dependents return to 3_blocked, not buildable
+out="$("$SUT" 66 go 2>&1)"; rc=$?
+check "P3 blocker to go: exit" 0 "$rc"
+check "P3 direct dependent back in blocked" "1_todo/3_blocked" "$(where 60)"
+check "P3 transitive dependent back in blocked" "1_todo/3_blocked" "$(where 48)"
+contains "P3 move prints the return" "unblock sweep: returned #60 -> blocked" "$out"
+lacks "P3 parked_behind removed" "parked_behind" "$(fm_of 60)"
+lacks "P3 parked_behind removed (transitive)" "parked_behind" "$(fm_of 48)"
+contains "P3 blocked_by kept" "blocked_by: [66]" "$(fm_of 60)"
+contains "P3 unblock_to go kept" "unblock_to: go" "$(fm_of 60)"
+contains "P3 unblock_to clarify kept" "unblock_to: clarify" "$(fm_of 48)"
+contains "P3 History line" "left parked" "$(last_history 60)"
+
+# P4. the blocker is delivered: the normal auto-unblock applies, step by step
+"$SUT" 66 done >/dev/null 2>&1
+check "P4 direct dependent unblocked to go" "1_todo/2_go" "$(where 60)"
+check "P4 transitive dependent still blocked" "1_todo/3_blocked" "$(where 48)"
+"$SUT" 60 done >/dev/null 2>&1
+check "P4 transitive dependent unblocked to clarify" "1_todo/1_clarify" "$(where 48)"
+
+# P5. parking a blocker via the move helper takes its 3_blocked dependents along (transitively)
+item 70 1_todo/2_go '' '- -> go 2026-01-02 (GO: "yes", chat)\n'
+item 71 1_todo/3_blocked 'blocked_by: [70]\nunblock_to: go\n' '- -> go 2026-01-02 (GO: "yes", chat)\n'
+item 72 1_todo/3_blocked 'blocked_by: [71]\nunblock_to: go\n' '- -> go 2026-01-02 (GO: "yes", chat)\n'
+out="$("$SUT" 70 future 2>&1)"; rc=$?
+check "P5 park blocker: exit" 0 "$rc"
+check "P5 direct dependent follows into future" "parked/future" "$(where 71)"
+check "P5 transitive dependent follows into future" "parked/future" "$(where 72)"
+contains "P5 move prints the follow" "unblock sweep: parked #71 -> parked/future behind #70" "$out"
+
+# P6. an owner-parked item with blocked_by but without parked_behind is never moved
+item 80 parked/hold 'blocked_by: [81]\n' '- -> hold 2026-01-02 (owner: later)\n'
+item 81 1_todo/2_go '' '- -> go 2026-01-02 (GO: "yes", chat)\n'
+CREDO_DIR="$CREDO_DIR" "$SWEEP" "$CREDO_DIR" >/dev/null 2>&1
+check "P6 owner-parked item stays while blocker in go" "parked/hold" "$(where 80)"
+"$SUT" 81 done >/dev/null 2>&1
+check "P6 owner-parked item stays after blocker done" "parked/hold" "$(where 80)"
+
+# P7. any move out of parked drops the marker (here: the owner archives a sweep-parked item)
+"$SUT" 72 archived >/dev/null 2>&1
+check "P7 archived" "4_archived" "$(where 72)"
+lacks "P7 parked_behind dropped" "parked_behind" "$(fm_of 72)"
+contains "P7 blocked_by kept" "blocked_by: [71]" "$(fm_of 72)"
+
+# P8. a blocker cycle among 3_blocked items ends and moves nothing
+item 90 1_todo/3_blocked 'blocked_by: [91]\nunblock_to: go\n' ''
+item 91 1_todo/3_blocked 'blocked_by: [90]\nunblock_to: go\n' ''
+timeout 30 env CREDO_DIR="$CREDO_DIR" "$SWEEP" "$CREDO_DIR" >/dev/null 2>&1; rc=$?
+check "P8 cycle: sweep ends" 0 "$rc"
+check "P8 cycle: stays blocked" "1_todo/3_blocked" "$(where 90)"
+
+# P9. the dependent goes into the subfolder of its parked blocker (here parked/future)
+item 95 parked/future '' '- -> future 2026-01-02 (owner)\n'
+item 96 1_todo/3_blocked 'blocked_by: [95]\nunblock_to: go\n' '- -> go 2026-01-02 (GO: "yes", chat)\n'
+CREDO_DIR="$CREDO_DIR" "$SWEEP" "$CREDO_DIR" >/dev/null 2>&1
+check "P9 dependent into the blocker's subfolder" "parked/future" "$(where 96)"
+
 printf 'passed: %s, failed: %s\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

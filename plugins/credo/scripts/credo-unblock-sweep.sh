@@ -23,7 +23,23 @@
 #     blockers are not heading toward done - a blocker in 1_clarify
 #     (waiting on an undecided question), a blocker in 4_archived (stranded, the
 #     dependency was abandoned), or a transitive dead-end (the blocker is itself
-#     blocked). This is a short nudge only; it never moves anything.
+#     blocked, or parked). This is a short nudge only; it never moves anything.
+#
+#   Blocked behind a parked item (#222): a blocker in parked/* is not heading toward
+#   done, so an item waiting on it would never be unblocked. Two extra passes:
+#
+#   Pass 0 (return): an item in parked/hold or parked/future that carries
+#     `parked_behind: [ids]` (written only by this sweep) goes back to 1_todo/3_blocked
+#     as soon as its blocker chain no longer reaches a parked item (the parked blocker
+#     was GO'd, clarified, blocked, archived or delivered). blocked_by and unblock_to are
+#     kept, parked_behind is removed (credo-item-move.sh drops it on every move out of
+#     parked), a History line is added. Pass 1 then applies the normal auto-unblock.
+#   Pass 1b (park): an item still in 3_blocked whose blocker chain (direct, or through
+#     blockers that are themselves 3_blocked or parked by this sweep) reaches a parked
+#     item moves into that item's parked subfolder, keeps blocked_by and unblock_to,
+#     gets `parked_behind: [<direct blocker ids on that chain>]` and a History line.
+#   A parked item WITHOUT parked_behind (parked by the owner for other reasons) is never
+#   moved automatically; it only counts as a parked blocker.
 #
 # Invocation:
 #   credo-unblock-sweep.sh                 resolve the project via credo-config.sh
@@ -45,6 +61,10 @@
 set -o pipefail 2>/dev/null || true
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" 2>/dev/null && pwd)" || SCRIPT_DIR="."
+
+# The moves this sweep makes go through credo-item-move.sh, which runs the sweep after
+# some moves itself; this marker stops that nesting.
+export CREDO_UNBLOCK_SWEEP_ACTIVE=1
 
 # --- backend gate: gsd owns task tracking -> stand down ----------------------
 backend="$("$SCRIPT_DIR/credo-config.sh" backend 2>/dev/null || echo credo)"
@@ -143,14 +163,14 @@ status_of() {
     classify_path "$f"
 }
 
-# Parse blocked_by ids (inline flow list `[6, 30]` or block list `- 6`) from a file's
-# frontmatter. Prints them space-separated.
-blocked_by_ids() {
-    get_fm "$1" | awk '
+# Parse the ids of a list key (inline flow list `[6, 30]` or block list `- 6`) from a
+# file's frontmatter. Prints them space-separated.
+fm_ids() {
+    get_fm "$1" | awk -v key="$2" '
         BEGIN{inbb=0}
         {
-            if ($0 ~ /^[[:space:]]*blocked_by:/) {
-                v=$0; sub(/^[[:space:]]*blocked_by:[[:space:]]*/,"",v); sub(/#.*/,"",v)
+            if ($0 ~ ("^[[:space:]]*" key ":")) {
+                v=$0; sub("^[[:space:]]*" key ":[[:space:]]*","",v); sub(/#.*/,"",v)
                 if (v ~ /\[/)       { gsub(/[^0-9]/," ",v); print v; inbb=0 }
                 else if (v ~ /[0-9]/){ gsub(/[^0-9]/," ",v); print v; inbb=0 }
                 else                { inbb=1 }
@@ -162,6 +182,67 @@ blocked_by_ids() {
             }
         }
     ' 2>/dev/null | tr '\n' ' ' | tr -s ' '
+}
+blocked_by_ids() { fm_ids "$1" blocked_by; }
+
+# File of an item by id (first match), empty when none.
+file_of_id() {
+    find "$ITEMS_DIR" -type f -name "$1-*.md" 2>/dev/null | head -n1
+}
+
+# park_root <id> <visited>: follow the blocker chain from item <id> and print the parked
+# subfolder (hold|future) of the first parked item it reaches, empty when none. A parked
+# item WITH parked_behind was parked by this sweep and is effectively still blocked, so
+# the chain passes through it to its own blockers; a parked item without it is a real
+# parked blocker. A 3_blocked item passes through to its blockers. <visited> is a
+# space-padded id list that stops cycles.
+park_root() {
+    local id="$1" visited="$2" f st sub r
+    case "$visited" in *" $id "*) return 0 ;; esac
+    visited="$visited$id "
+    f="$(file_of_id "$id")"
+    [ -n "$f" ] || return 0
+    st="$(classify_path "$f")"
+    case "$st" in
+        hold|future)
+            if [ -z "$(fm_ids "$f" parked_behind | tr -d ' ')" ]; then
+                printf '%s' "$st"
+                return 0
+            fi
+            ;;
+        blocked) : ;;
+        *) return 0 ;;
+    esac
+    for sub in $(blocked_by_ids "$f"); do
+        r="$(park_root "$sub" "$visited")"
+        if [ -n "$r" ]; then printf '%s' "$r"; return 0; fi
+    done
+    return 0
+}
+
+# Set a frontmatter key (replace its line, else insert before the closing ---).
+fm_set_key() {
+    local f="$1" key="$2" val="$3" tmp="$1.fmset.$$"
+    if awk -v key="$key" -v val="$val" '
+        BEGIN{infm=0; wrote=0; seen=0}
+        NR==1 && /^---[[:space:]]*$/ {print; infm=1; seen=1; next}
+        infm==1 && /^---[[:space:]]*$/ { if (wrote==0) { print key ": " val; wrote=1 }; print; infm=0; next }
+        infm==1 && $0 ~ ("^[[:space:]]*" key ":") { if (wrote==0) { print key ": " val; wrote=1 }; next }
+        {print}
+        END{ if (seen==0) exit 1 }
+    ' "$f" > "$tmp" 2>/dev/null; then
+        mv -f "$tmp" "$f" 2>/dev/null || rm -f "$tmp" 2>/dev/null
+    else
+        rm -f "$tmp" 2>/dev/null
+        return 1
+    fi
+}
+
+# "#6 #30" from "6 30".
+hash_ids() {
+    local out="" i
+    for i in $1; do out="$out #$i"; done
+    printf '%s' "${out# }"
 }
 
 # Read the unblock_to return target from a file's frontmatter (go|clarify|empty).
@@ -206,8 +287,44 @@ append_history() {
     fi
 }
 
-# --- Pass 1: auto-unblock ----------------------------------------------------
 moved_lines=()
+surface_lines=()
+notice_lines=()   # hook mode only: the park moves (CLI prints them via moved_lines)
+
+# --- Pass 0: return items parked behind a blocker that left parked (#222) ------
+for pdir in "$ITEMS_DIR/parked/hold" "$ITEMS_DIR/parked/future"; do
+    [ -d "$pdir" ] || continue
+    while IFS= read -r pf; do
+        [ -n "$pf" ] || continue
+        pb="$(fm_ids "$pf" parked_behind)"
+        # Only items this sweep parked carry parked_behind; owner-parked ones never move.
+        [ -n "$(printf '%s' "$pb" | tr -d ' ')" ] || continue
+        oid="$(own_id_of "$pf")"
+        case "$oid" in ''|*[!0-9]*) continue ;; esac
+        still=""
+        for id in $(blocked_by_ids "$pf"); do
+            still="$(park_root "$id" " $oid ")"
+            [ -n "$still" ] && break
+        done
+        if [ -n "$still" ]; then
+            surface_lines+=("#$oid parked behind $(hash_ids "$pb") (a blocker is parked; returns to 3_blocked when it leaves parked)")
+            continue
+        fi
+        ut="$(unblock_to_of "$pf")"
+        uflag=()
+        case "$ut" in go|clarify) uflag=(--unblock-to "$ut") ;; esac
+        if move_err="$(CREDO_DIR="$CREDO_DIR" "$SCRIPT_DIR/credo-item-move.sh" "$oid" blocked "${uflag[@]}" 2>&1 >/dev/null)"; then
+            nf="$(file_of_id "$oid")"
+            [ -n "$nf" ] && append_history "$nf" "- -> blocked $(date +%F) (parked blocker $(hash_ids "$pb") left parked; blocked_by kept, waits until its blockers are done)"
+            moved_lines+=("returned #$oid -> blocked (parked blocker $(hash_ids "$pb") left parked)")
+        else
+            reason="$(printf '%s\n' "$move_err" | grep -m1 '^credo-item-move: ' | sed 's/^credo-item-move: //')"
+            surface_lines+=("#$oid parked behind $(hash_ids "$pb"), blocker left parked but the return to 3_blocked was refused: ${reason:-move refused}")
+        fi
+    done < <(find "$pdir" -maxdepth 1 -type f -name '*.md' 2>/dev/null | sort)
+done
+
+# --- Pass 1: auto-unblock ----------------------------------------------------
 remaining=()
 # Refused returns (all blockers done, move refused): parallel indexed arrays, not an
 # associative array, so this also runs on bash 3.2.
@@ -262,8 +379,66 @@ if [ -d "$BLOCKED_DIR" ]; then
     done < <(find "$BLOCKED_DIR" -maxdepth 1 -type f -name '*.md' 2>/dev/null)
 fi
 
+# --- Pass 1b: park items whose blocker chain reaches a parked item (#222) ------
+# Decide for all remaining items first, then move: the chain walk passes through
+# 3_blocked and sweep-parked items alike, so the move order does not change the result.
+park_files=()
+park_dest=()
+park_ids=()
+if [ "${#remaining[@]}" -gt 0 ]; then
+    for bf in "${remaining[@]}"; do
+        i=0; refused=0
+        while [ "$i" -lt "${#refused_files[@]}" ]; do
+            [ "${refused_files[$i]}" = "$bf" ] && { refused=1; break; }
+            i=$((i + 1))
+        done
+        [ "$refused" -eq 0 ] || continue
+        oid="$(own_id_of "$bf")"
+        case "$oid" in ''|*[!0-9]*) continue ;; esac
+        dest=""; via=""
+        for id in $(blocked_by_ids "$bf"); do
+            r="$(park_root "$id" " $oid ")"
+            if [ -n "$r" ]; then
+                [ -n "$dest" ] || dest="$r"
+                via="$via $id"
+            fi
+        done
+        [ -n "$dest" ] || continue
+        park_files+=("$bf"); park_dest+=("$dest"); park_ids+=("${via# }")
+    done
+fi
+parked_now=()
+i=0
+while [ "$i" -lt "${#park_files[@]}" ]; do
+    bf="${park_files[$i]}"; dest="${park_dest[$i]}"; via="${park_ids[$i]}"
+    i=$((i + 1))
+    oid="$(own_id_of "$bf")"
+    if move_err="$(CREDO_DIR="$CREDO_DIR" "$SCRIPT_DIR/credo-item-move.sh" "$oid" "$dest" 2>&1 >/dev/null)"; then
+        nf="$(file_of_id "$oid")"
+        if [ -n "$nf" ]; then
+            fm_set_key "$nf" parked_behind "[$(printf '%s' "$via" | sed 's/ /, /g')]"
+            append_history "$nf" "- -> $dest $(date +%F) (parked behind $(hash_ids "$via"): blocker chain reaches a parked item; blocked_by kept, returns to 3_blocked when it leaves parked)"
+        fi
+        parked_now+=("$bf")
+        moved_lines+=("parked #$oid -> parked/$dest behind $(hash_ids "$via") (blocker chain reaches a parked item)")
+        notice_lines+=("#$oid moved to parked/$dest behind $(hash_ids "$via") (blocker chain reaches a parked item; blocked_by kept, returns to 3_blocked when it leaves parked)")
+    else
+        reason="$(printf '%s\n' "$move_err" | grep -m1 '^credo-item-move: ' | sed 's/^credo-item-move: //')"
+        surface_lines+=("#$oid blocked behind parked $(hash_ids "$via"), move to parked/$dest refused: ${reason:-move refused}")
+        parked_now+=("$bf")
+    fi
+done
+
 # --- Pass 2: surface stranded blocked items ----------------------------------
-surface_lines=()
+if [ "${#parked_now[@]}" -gt 0 ]; then
+    left=()
+    for bf in "${remaining[@]}"; do
+        skip=0
+        for pf in "${parked_now[@]}"; do [ "$pf" = "$bf" ] && { skip=1; break; }; done
+        [ "$skip" -eq 1 ] || left+=("$bf")
+    done
+    remaining=("${left[@]}")
+fi
 if [ "${#remaining[@]}" -gt 0 ]; then
     for bf in "${remaining[@]}"; do
         oid="$(own_id_of "$bf")"
@@ -290,7 +465,8 @@ if [ "${#remaining[@]}" -gt 0 ]; then
                 clarify)  surface_lines+=("#$oid blocked by #$id (blocker in clarify)") ;;
                 archived) surface_lines+=("#$oid blocked by #$id (stranded: blocker archived)") ;;
                 blocked)  surface_lines+=("#$oid blocked by #$id (transitive: blocker itself blocked)") ;;
-                *) : ;;   # go/hold/future/done/verified/missing -> normal wait, not surfaced
+                hold|future) surface_lines+=("#$oid blocked by #$id (blocker parked: $st)") ;;
+                *) : ;;   # go/done/verified/missing -> normal wait, not surfaced
             esac
         done
     done
@@ -302,10 +478,11 @@ CAP=15
 if [ "$HOOK_MODE" -eq 1 ]; then
     # SessionStart: only the nudge, as additionalContext JSON. Moves already happened
     # on disk and are intentionally NOT printed (they would corrupt the JSON stdout).
-    if [ "${#surface_lines[@]}" -gt 0 ] && command -v jq >/dev/null 2>&1; then
-        ctx="[credo] Unblock sweep: blocked items whose return was refused or whose blocker is not heading toward done (no auto-move - resolve the blocker or re-decide):"
+    all_lines=("${notice_lines[@]}" "${surface_lines[@]}")
+    if [ "${#all_lines[@]}" -gt 0 ] && command -v jq >/dev/null 2>&1; then
+        ctx="[credo] Unblock sweep: blocked items whose return was refused or whose blocker is not heading toward done (resolve the blocker or re-decide; only items blocked behind a parked item are moved, into parked, and they return to 3_blocked when it leaves parked):"
         n=0
-        for l in "${surface_lines[@]}"; do
+        for l in "${all_lines[@]}"; do
             ctx="$ctx"$'\n'"- $l"
             n=$((n + 1)); [ "$n" -ge "$CAP" ] && break
         done
