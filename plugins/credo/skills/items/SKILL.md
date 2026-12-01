@@ -350,7 +350,9 @@ when it actually applies, free-form in the body.
 
 The one exception is the blocker relation `blocked_by: [ids]` / `blocks: [ids]`: these are
 structured (not free-form) and are REQUIRED while an item sits in `1_todo/3_blocked` (see
-"GO-but-blocked" below). Outside that state they are omitted. They form a relational
+"GO-but-blocked" below). Outside that state they are omitted, except on an item the sweep
+parked behind a parked blocker, which keeps them next to `parked_behind: [ids]` (see
+"Blocked behind a parked item" below). They form a relational
 dependency graph, NOT a second status source, so principle "folder = status" stays intact
 and the lean-frontmatter philosophy is not broken.
 
@@ -918,11 +920,40 @@ nudge (at SessionStart, as `additionalContext`) when a blocker is not heading to
 
 - blocker in `1_clarify` - waiting on an undecided question;
 - blocker in `4_archived` - stranded: the dependency was abandoned;
-- transitive dead-end - the blocker is itself still `3_blocked`.
+- transitive dead-end - the blocker is itself still `3_blocked`;
+- blocker in `parked/*` - only when the move into parked below was refused.
 
 This is surfacing ONLY - the sweep never moves these; it just makes the dead-end visible so
-the user or agent resolves the blocker (or re-decides). A blocker still in `2_go`/`parked` is
-normal in-progress work and is NOT surfaced.
+the user or agent resolves the blocker (or re-decides). A blocker still in `2_go` is normal
+in-progress work and is NOT surfaced.
+
+### Blocked behind a parked item (moves into parked, returns to 3_blocked)
+
+A blocker in `parked/hold` or `parked/future` is not heading toward done, so an item waiting
+on it would never be unblocked. The sweep therefore moves such items too:
+
+- **Park:** an item in `3_blocked` whose blocker chain reaches a parked item - directly, or
+  through blockers that are themselves `3_blocked` (or parked by this rule) - moves into the
+  same parked subfolder as that blocker. `blocked_by` and `unblock_to` stay unchanged; the
+  frontmatter gets `parked_behind: [ids]` (the item's direct blockers on that chain) and the
+  History a line `-> hold|future <date> (parked behind #<ids>: ...)`.
+- **Return:** as soon as the chain no longer reaches a parked item (the parked blocker went
+  to `2_go`, `1_clarify`, `3_blocked`, `4_archived` or done), the item goes back to
+  `1_todo/3_blocked` - not to `2_go`, so it is not buildable yet. `blocked_by` and
+  `unblock_to` stay, `parked_behind` is removed, a History line
+  `-> blocked <date> (parked blocker #<ids> left parked; ...)` is added. When its blockers
+  are delivered, the normal auto-unblock above applies.
+- **Owner-parked items are never moved:** a parked item WITHOUT `parked_behind` (parked by
+  the owner for its own reasons, even with a `blocked_by`) stays where it is; it only counts
+  as a parked blocker. Only the sweep writes `parked_behind`; any move out of `parked/*` via
+  `credo-item-move.sh` removes it, so an item the owner takes out of parked by hand loses the
+  automatic return.
+
+Both directions run at every SessionStart and right after every `credo-item-move.sh` move
+into `parked/*`, out of `parked/*` or into `3_blocked` (the helper prints the sweep's moves),
+so the dependents of a newly parked blocker follow it at once, transitively. The SessionStart
+nudge lists the items moved into parked and the ones still waiting there
+(`#<id> parked behind #<ids> ...`).
 
 ### Decision-hub items unblock their dependents by reaching done
 
@@ -1070,6 +1101,9 @@ Valid transitions (folder = status):
   that the agent decision rule may settle, pass `--keep-owner` to keep `agent`.
 - any -> `parked/hold` (external block) or `parked/future` (deferred), or `4_archived`
   (abandoned/rejected); `3_blocked -> parked/*` or `4_archived` as usual.
+- `3_blocked -> parked/*` automatically when the blocker chain reaches a parked item, and
+  back `parked/* -> 3_blocked` when it leaves parked (only items with `parked_behind`; see
+  "Blocked behind a parked item").
 - `2_done -> 3_verified` is **human-authorized**: an agent never does it on its own
   initiative. Only the MAIN agent, and only on the user's explicit instruction, runs
   `credo-item-move.sh <id> verified --user-authorized`; subagents never (they report back,

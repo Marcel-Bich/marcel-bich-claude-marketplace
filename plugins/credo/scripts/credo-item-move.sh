@@ -73,7 +73,10 @@
 #
 # After a successful move to done OR verified, credo-unblock-sweep.sh is invoked
 # (defensively, never failing the move) so items whose blockers are now delivered
-# return to their unblock_to target immediately.
+# return to their unblock_to target immediately. A move into hold/future/blocked or out
+# of parked/* runs it too (#222): 3_blocked items whose blocker chain reaches a parked item
+# follow it into parked (parked_behind set, blocked_by kept) and return to 3_blocked when
+# it leaves parked. Every move out of parked/* drops the parked_behind marker.
 #
 # After a successful move to done, verified or archived, the entries of the session TMPDIR are
 # listed (credo-cleanup.py item-close, #174, report only), and merged+clean worktrees are
@@ -580,21 +583,60 @@ if [ "$TARGET" = "clarify" ]; then
         fi
     fi
 fi
+# --- parked_behind ends when the item leaves parked (#222) ---------------------
+# parked_behind marks an item the unblock sweep parked behind a parked blocker. Any move
+# out of parked/* ends that state, so the marker goes (the sweep adds its own History
+# line when it is the one returning the item). A failure here only warns.
+case "$TARGET" in
+    hold|future) : ;;
+    *)
+        _pb_tmp="$DEST.parkedbehind.$$"
+        if awk '
+            NR==1 && /^---[[:space:]]*$/ {print; infm=1; next}
+            infm==1 && /^---[[:space:]]*$/ {print; infm=0; skip=0; next}
+            infm==1 && /^[[:space:]]*parked_behind:/ {skip=1; next}
+            infm==1 && skip==1 && /^[[:space:]]*-[[:space:]]*[0-9]/ {next}
+            {skip=0; print}
+        ' "$DEST" > "$_pb_tmp" 2>/dev/null; then
+            if cmp -s "$_pb_tmp" "$DEST"; then
+                rm -f "$_pb_tmp"
+            else
+                mv -f "$_pb_tmp" "$DEST"
+                echo "credo-item-move: parked_behind removed (the item left parked)."
+            fi
+        else
+            rm -f "$_pb_tmp" 2>/dev/null
+            echo "credo-item-move: WARNING - could not remove parked_behind from $BASENAME; remove it by hand." >&2
+        fi
+        ;;
+esac
 echo "credo-item-move: remember to update the item's History section with this transition."
 
-# --- auto-unblock dependents (done/verified only) ----------------------------
+# --- auto-unblock dependents ---------------------------------------------------
 # A delivery (a move into 2_done or 3_verified) can satisfy the last blocker of
 # some item in 3_blocked. Run the unblock sweep (pass 1) so such dependents return
 # to their unblock_to target immediately, not only at the next SessionStart. The
 # sweep is fully defensive and idempotent; its failure must NEVER fail this move,
 # so it is fire-and-forget with output discarded. It targets THIS tree via CREDO_DIR.
-case "$TARGET" in
-    done|verified|3_verified)
-        if [ -x "$SCRIPT_DIR/credo-unblock-sweep.sh" ]; then
+# A move into parked/*, out of parked/* or into 3_blocked (#222) also runs it, so the
+# 3_blocked dependents of a newly parked blocker follow it into parked (transitively) and
+# return to 3_blocked once it leaves parked; its moves are printed. The sweep marks its
+# own runs (CREDO_UNBLOCK_SWEEP_ACTIVE), so its moves never start a nested sweep.
+if [ "${CREDO_UNBLOCK_SWEEP_ACTIVE:-}" != "1" ] && [ -x "$SCRIPT_DIR/credo-unblock-sweep.sh" ]; then
+    case "$TARGET" in
+        done|verified|3_verified)
             CREDO_DIR="$CREDO_DIR" "$SCRIPT_DIR/credo-unblock-sweep.sh" "$CREDO_DIR" >/dev/null 2>&1 || true
-        fi
-        ;;
-esac
+            ;;
+        *)
+            case "$TARGET:$SRC_DIR" in
+                hold:*|future:*|blocked:*|*:*/parked/hold|*:*/parked/future)
+                    CREDO_DIR="$CREDO_DIR" "$SCRIPT_DIR/credo-unblock-sweep.sh" "$CREDO_DIR" 2>/dev/null \
+                        | grep -E '^(parked|returned|unblocked) #' | sed 's/^/credo-item-move: unblock sweep: /' || true
+                    ;;
+            esac
+            ;;
+    esac
+fi
 
 # --- worktree cleanup at item close (done/verified/archived) -------------------
 # Closing an item is the moment its parallel-track worktree is finished. The dogma
