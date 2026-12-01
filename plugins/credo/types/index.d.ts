@@ -53,6 +53,7 @@ declare module 'claude-code' {
       shorthands: CredoShorthand[]
       restart: CredoRestart | null
       restartBlink: boolean
+      restartToastKey: string | null
     }
   }
 }
