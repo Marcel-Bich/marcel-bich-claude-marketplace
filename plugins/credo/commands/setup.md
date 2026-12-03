@@ -1192,6 +1192,32 @@ Keep the credo relay/bridge running after you log out (enable linger)?
 - "No" -> nothing is changed. The one-time SessionStart hint (`credo-linger-hint.sh`) does
   not repeat it in this profile once it was shown.
 
+## Step 12e: Remote Agent Bridge (optional)
+
+Lets a cloud agent (for example a ChatGPT agent with a custom plugin) talk to this
+machine's Claude Code sessions like any other credo peer: three tools only (list sessions,
+send a message, wait for replies), OAuth with a pairing code, mTLS against OpenAI's
+connector certificate, reached through Tailscale Funnel. Never run this step in autonomous
+mode. Skip it silently when it is already on:
+
+```bash
+python3 "${CLAUDE_PLUGIN_ROOT}/scripts/credo-remote-bridge.py" status
+```
+
+`enabled: yes` -> say nothing. Otherwise ask via AskUserQuestion:
+
+```
+Connect a cloud agent (e.g. ChatGPT) to your Claude Code sessions?
+
+- No (default) - nothing is set up; /credo:peer-remote can do it later
+- Yes - set up the remote bridge now (needs Tailscale with Funnel)
+```
+
+- "Yes" -> run `/credo:peer-remote setup` (it walks through everything, in the user's
+  language, and asks once for the agent's name, kind and aliases - default name `dot` -
+  which go into the global credo config as `remote.bridge.agents`).
+- "No" -> nothing is changed.
+
 ## Setup Complete
 
 Before the message below: if Step 2c was skipped because `project.state` was `ready` and

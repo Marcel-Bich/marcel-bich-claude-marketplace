@@ -1,0 +1,1055 @@
+#!/usr/bin/env bash
+# test-credo-remote-bridge.sh - tests for scripts/credo-remote-bridge.py (credo item #224)
+# and its reply capture in hooks/credo-remote-mirror.sh.
+#
+# Everything runs on 127.0.0.1 with ephemeral ports, a throwaway CA made with openssl in a
+# temp dir (server cert, an "OpenAI-like" client cert with the connector SAN, a rogue client
+# cert of another CA), a temp HOME with one fake Claude Code session (a small python
+# process that owns a unix socket and a session descriptor) and fixture names. No real
+# Tailscale, GitHub or ntfy call is made; ntfy goes to a log file via
+# CREDO_REMOTE_BRIDGE_NTFY_CMD. Servers and the fake session are killed on exit.
+set -u
+
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+BRIDGE="$HERE/credo-remote-bridge.py"
+HOOK="$HERE/../hooks/credo-remote-mirror.sh"
+
+pass=0
+fail=0
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/credo-remote-bridge.XXXXXX")"
+PIDS=""
+cleanup() {
+    for p in $PIDS; do kill "$p" 2>/dev/null; done
+    wait 2>/dev/null
+}
+trap cleanup EXIT
+
+check() { # name want got
+    if [ "$2" = "$3" ]; then pass=$((pass + 1)); else fail=$((fail + 1)); echo "FAIL: $1 (want '$2', got '$3')"; fi
+}
+has() { # name needle haystack
+    case "$3" in *"$2"*) pass=$((pass + 1)) ;; *) fail=$((fail + 1)); echo "FAIL: $1 (missing '$2')" ;; esac
+}
+hasnt() {
+    case "$3" in *"$2"*) fail=$((fail + 1)); echo "FAIL: $1 (unexpected '$2')" ;; *) pass=$((pass + 1)) ;; esac
+}
+
+for t in openssl curl jq python3; do
+    command -v "$t" >/dev/null 2>&1 || { echo "SKIP: $t missing"; exit 0; }
+done
+
+# --- environment ------------------------------------------------------------------------
+export HOME="$TMP/home"
+export CLAUDE_CONFIG_DIR="$HOME/.claude"
+export CREDO_REMOTE_BRIDGE_DIR="$TMP/state"
+export CREDO_REMOTE_BRIDGE_NO_NETDETECT=1
+export CREDO_REMOTE_BRIDGE_CONFIG_JSON='{"sessions": "all"}'
+export CREDO_PEER_LAN_CONFIG="$TMP/peer-lan.json"
+export CREDO_REMOTE_BRIDGE_NTFY_CMD='printf "%s\n" "$1" >> "$NTFY_LOG"'
+export NTFY_LOG="$TMP/ntfy.log"
+export CREDO_REMOTE_BRIDGE_TAILSCALE="$TMP/no-tailscale"
+export CREDO_REMOTE_BRIDGE_GH="$TMP/no-gh"
+export CREDO_GLOBAL="$TMP/global-config"
+export CREDO_SKIP_ENSURE=1
+unset CREDO_REMOTE_BRIDGE_RATE CREDO_REMOTE_BRIDGE_PORT
+mkdir -p "$CLAUDE_CONFIG_DIR/sessions" "$TMP/ca"
+printf '{"this_machine": "box-1"}\n' > "$CREDO_PEER_LAN_CONFIG"
+: > "$NTFY_LOG"
+
+# --- certificates -------------------------------------------------------------------------
+C="$TMP/ca"
+mkca() { # name
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 \
+        -subj "/CN=$1" -keyout "$C/$1.key" -out "$C/$1.crt" >/dev/null 2>&1
+}
+mkleaf() { # name ca san-ext
+    openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj "/CN=$1" \
+        -keyout "$C/$1.key" -out "$C/$1.csr" >/dev/null 2>&1
+    printf 'subjectAltName=%s\n' "$3" > "$C/$1.ext"
+    openssl x509 -req -in "$C/$1.csr" -CA "$C/$2.crt" -CAkey "$C/$2.key" -CAcreateserial \
+        -days 2 -extfile "$C/$1.ext" -out "$C/$1.crt" >/dev/null 2>&1
+}
+mkca test-ca
+mkca rogue-ca
+mkleaf server test-ca "IP:127.0.0.1"
+mkleaf client test-ca "DNS:mtls.prod.connectors.openai.com"
+mkleaf wrongsan test-ca "DNS:other.example.com"
+mkleaf rogue rogue-ca "DNS:mtls.prod.connectors.openai.com"
+[ -s "$C/client.crt" ] && [ -s "$C/rogue.crt" ] || { echo "FAIL: certificate setup"; exit 1; }
+
+free_port() {
+    python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'
+}
+
+# --- fake Claude Code session ------------------------------------------------------------
+SID="aaaaaaaa-1111-2222-3333-cccccccccccc"
+cat > "$TMP/fake_session.py" <<'EOF'
+import json, os, socket, sys
+sess_dir, sid, out = sys.argv[1], sys.argv[2], sys.argv[3]
+path = os.path.join(os.path.dirname(out), "inbox.sock")
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.bind(path)
+s.listen(8)
+with open("/proc/%d/stat" % os.getpid()) as fh:
+    data = fh.read()
+pstart = data[data.rfind(")") + 2:].split()[19]
+d = {"pid": os.getpid(), "procStart": pstart, "sessionId": sid, "cwd": "/work/acme-task",
+     "messagingSocketPath": path, "name": "acme-task", "nameSource": "user", "status": "idle"}
+with open(os.path.join(sess_dir, "%d.json" % os.getpid()), "w") as fh:
+    json.dump(d, fh)
+while True:
+    c, _ = s.accept()
+    buf = b""
+    while True:
+        chunk = c.recv(65536)
+        if not chunk:
+            break
+        buf += chunk
+    c.close()
+    with open(out, "ab") as fh:
+        fh.write(buf)
+EOF
+mkdir -p "$TMP/fake"
+python3 "$TMP/fake_session.py" "$CLAUDE_CONFIG_DIR/sessions" "$SID" "$TMP/fake/frames.jsonl" &
+PIDS="$PIDS $!"
+
+# --- fake gh (wake channel) -----------------------------------------------------------------
+export GH_LOG="$TMP/gh.log"
+: > "$GH_LOG"
+cat > "$CREDO_REMOTE_BRIDGE_GH" <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >> "$GH_LOG"
+case "$*" in
+    "api user --jq .login") echo alice ;;
+    "repo view alice/credo-wake"*) [ -n "${GH_VIS:-}" ] || exit 1; echo "$GH_VIS" ;;
+    "pr list"*) echo "" ;;
+    "api repos/alice/credo-wake/git/ref/heads/main"*) echo 0123456789abcdef0123456789abcdef01234567 ;;
+    "pr create"*) echo "https://github.com/alice/credo-wake/pull/1" ;;
+    "api --paginate repos/alice/credo-wake/issues/1/comments"*) echo 555 ;;
+esac
+exit 0
+EOF
+chmod +x "$CREDO_REMOTE_BRIDGE_GH"
+
+# --- fake tailscale (status, cert, funnel on/off/status) ------------------------------------
+export FAKE_TS_DIR="$TMP/ts"
+export FAKE_TS_CERT="$C/server.crt" FAKE_TS_KEY="$C/server.key"
+mkdir -p "$FAKE_TS_DIR"
+export CREDO_REMOTE_BRIDGE_TAILSCALE="$TMP/fake-tailscale"
+cat > "$CREDO_REMOTE_BRIDGE_TAILSCALE" <<'EOF'
+#!/usr/bin/env bash
+echo "$*" >> "$FAKE_TS_DIR/calls.log"
+case "$*" in
+    "status --json") echo '{"Self": {"DNSName": "box-1.example.ts.net."}}' ;;
+    "cert --cert-file "*) cp "$FAKE_TS_CERT" "$3"; cp "$FAKE_TS_KEY" "$5" ;;
+    "funnel status --json") cat "$FAKE_TS_DIR/funnel" 2>/dev/null || echo '{}' ;;
+    *" off") [ -n "${FAKE_TS_STUCK:-}" ] || rm -f "$FAKE_TS_DIR/funnel" ;;
+    "funnel --bg --yes --proxy-protocol=2 --tcp=443 "*)
+        printf '{"TCP": {"443": {"TCPForward": "%s", "ProxyProtocol": 2}}}\n' "${6#tcp://}" > "$FAKE_TS_DIR/funnel" ;;
+esac
+exit 0
+EOF
+chmod +x "$CREDO_REMOTE_BRIDGE_TAILSCALE"
+
+# --- server ------------------------------------------------------------------------------
+PORT="$(free_port)"
+BASE="https://box-1.example.ts.net"
+mkdir -p "$CREDO_REMOTE_BRIDGE_DIR"
+CREDO_REMOTE_BRIDGE_CERT="$C/server.crt" CREDO_REMOTE_BRIDGE_KEY="$C/server.key" \
+CREDO_REMOTE_BRIDGE_CLIENT_CA="$C/test-ca.crt" CREDO_REMOTE_BRIDGE_AUTH_RATE=1000 CREDO_REMOTE_BRIDGE_RATE=100000 \
+    python3 "$BRIDGE" serve --port "$PORT" --base-url "$BASE" 2>"$TMP/server.log" &
+PIDS="$PIDS $!"
+U="https://127.0.0.1:$PORT"
+for _ in $(seq 1 50); do
+    curl -s -o /dev/null --haproxy-protocol --cacert "$C/test-ca.crt" "$U/x" && break
+    sleep 0.1
+done
+
+# req <outfile> <curl args...>: prints the HTTP status (000 = connection/TLS failure)
+req() {
+    local o="$1"; shift
+    curl -s -o "$o" -w "%{http_code}" --haproxy-protocol --cacert "$C/test-ca.crt" "$@"
+}
+mreq() { # with the good client certificate
+    local o="$1"; shift
+    req "$o" --cert "$C/client.crt" --key "$C/client.key" "$@"
+}
+B="$TMP/body"
+
+# --- metadata, unknown paths --------------------------------------------------------------
+check "pr metadata" 200 "$(req "$B" "$U/.well-known/oauth-protected-resource")"
+check "pr resource" "$BASE/mcp" "$(jq -r .resource "$B")"
+check "as metadata" 200 "$(req "$B" "$U/.well-known/oauth-authorization-server")"
+check "as issuer" "$BASE" "$(jq -r .issuer "$B")"
+check "as pkce S256 only" '["S256"]' "$(jq -c .code_challenge_methods_supported "$B")"
+check "no OIDC discovery" 404 "$(req "$B" "$U/.well-known/openid-configuration")"
+check "unknown path" 404 "$(req "$B" "$U/admin")"
+check "unknown path body empty" "" "$(cat "$B")"
+check "unknown POST path" 404 "$(req "$B" -X POST -d x "$U/debug")"
+check "GET /mcp" 405 "$(req "$B" "$U/mcp")"
+
+# --- pairing window closed ------------------------------------------------------------------
+REDIR="https://chatgpt.com/connector_platform_oauth_redirect"
+check "register closed" 404 "$(req "$B" -H 'Content-Type: application/json' \
+    -d "{\"redirect_uris\":[\"$REDIR\"]}" "$U/register")"
+check "authorize closed" 404 "$(req "$B" "$U/authorize?client_id=x")"
+
+touch "$CREDO_REMOTE_BRIDGE_DIR/enabled"
+pair_code() { python3 "$BRIDGE" pair --seconds 60 | awk 'NF == 1 && $1 ~ /^[0-9A-Z]{4}-/ { print $1 }'; }
+
+# pkce <verifier>: the S256 challenge
+pkce() { printf '%s' "$1" | openssl dgst -sha256 -binary | base64 | tr '+/' '-_' | tr -d '='; }
+VER="test-verifier-0123456789-abcdefghijklmnopqrstuvwxyz"
+CHAL="$(pkce "$VER")"
+
+register() { # prints client_id
+    req "$B" -H 'Content-Type: application/json' \
+        -d "{\"redirect_uris\":[\"$REDIR\"],\"client_name\":\"ChatGPT\"}" "$U/register" >/dev/null
+    jq -r '.client_id // empty' "$B"
+}
+# authorize <client> <code> : prints the auth code from the redirect (empty on failure)
+authorize() {
+    local q
+    q="response_type=code&client_id=$1&redirect_uri=$(jq -rn --arg r "$REDIR" '$r|@uri')&code_challenge=$CHAL&code_challenge_method=S256&state=st1"
+    curl -s -o "$B" -D "$TMP/hdr" --haproxy-protocol --cacert "$C/test-ca.crt" --data-urlencode "q=$q" \
+        --data-urlencode "pair=$2" "$U/authorize" >/dev/null
+    sed -n 's/^[Ll]ocation: .*[?&]code=\([^&\r]*\).*/\1/p' "$TMP/hdr"
+}
+token_code() { # client code verifier -> status, tokens in $B
+    req "$B" -d grant_type=authorization_code -d "client_id=$1" -d "code=$2" \
+        --data-urlencode "redirect_uri=$REDIR" -d "code_verifier=$3" "$U/token"
+}
+# full_pair: sets CID ACC REF
+full_pair() {
+    local code ac
+    code="$(pair_code)"
+    CID="$(register)"
+    ac="$(authorize "$CID" "$code")"
+    token_code "$CID" "$ac" "$VER" >/dev/null
+    ACC="$(jq -r '.access_token // empty' "$B")"
+    REF="$(jq -r '.refresh_token // empty' "$B")"
+}
+
+CODE="$(pair_code)"
+check "pair code shape" 1 "$(printf '%s' "$CODE" | grep -cE '^[0-9A-Z]{4}(-[0-9A-Z]{4}){3}$')"
+check "register foreign redirect" 400 "$(req "$B" -H 'Content-Type: application/json' \
+    -d '{"redirect_uris":["https://evil.example/cb"]}' "$U/register")"
+check "register mixed redirect" 400 "$(req "$B" -H 'Content-Type: application/json' \
+    -d "{\"redirect_uris\":[\"$REDIR\",\"https://evil.example/cb\"]}" "$U/register")"
+CID="$(register)"
+check "register ok" 1 "$([ -n "$CID" ] && echo 1)"
+has "ntfy new client" "new client" "$(cat "$NTFY_LOG")"
+Q="response_type=code&client_id=$CID&redirect_uri=$(jq -rn --arg r "$REDIR" '$r|@uri')&code_challenge=$CHAL&code_challenge_method=S256&state=st1"
+check "authorize page" 200 "$(req "$B" "$U/authorize?$Q")"
+has "authorize page names client" "ChatGPT" "$(cat "$B")"
+check "authorize plain pkce refused" 400 "$(req "$B" "$U/authorize?${Q/S256/plain}")"
+check "authorize foreign redirect" 400 "$(req "$B" "$U/authorize?${Q/chatgpt.com/evil.example}")"
+check "wrong pairing code" 403 "$(req "$B" --data-urlencode "q=$Q" --data-urlencode "pair=AAAA-BBBB-CCCC-DDDD" "$U/authorize")"
+AC="$(authorize "$CID" "$CODE")"
+check "auth code issued" 1 "$([ -n "$AC" ] && echo 1)"
+has "redirect keeps state" "state=st1" "$(cat "$TMP/hdr")"
+check "window closed after approval" 404 "$(req "$B" -H 'Content-Type: application/json' \
+    -d "{\"redirect_uris\":[\"$REDIR\"]}" "$U/register")"
+check "pkce mismatch" 400 "$(token_code "$CID" "$AC" "wrong-verifier-0123456789-abcdefghijklmnopqrstuvwxyz")"
+check "code is single use" 400 "$(token_code "$CID" "$AC" "$VER")"
+
+full_pair
+check "token issued" 1 "$([ -n "$ACC" ] && [ -n "$REF" ] && echo 1)"
+has "ntfy connected" "client connected" "$(cat "$NTFY_LOG")"
+check "token store 0600" 600 "$(stat -c %a "$CREDO_REMOTE_BRIDGE_DIR/oauth-state.json")"
+hasnt "store holds no raw token" "$ACC" "$(cat "$CREDO_REMOTE_BRIDGE_DIR/oauth-state.json")"
+
+# --- refresh rotation + reuse detection -------------------------------------------------------
+OLDREF="$REF"
+refresh() { req "$B" -d grant_type=refresh_token -d "refresh_token=$1" -d "client_id=$2" "$U/token"; }
+check "refresh needs client_id" 400 "$(req "$B" -d grant_type=refresh_token -d "refresh_token=$REF" "$U/token")"
+check "refresh foreign client_id" 400 "$(refresh "$REF" other-client-id)"
+check "refresh" 200 "$(refresh "$REF" "$CID")"
+REF2="$(jq -r .refresh_token "$B")"
+ACC2R="$(jq -r .access_token "$B")"
+check "refresh rotates" 1 "$([ -n "$REF2" ] && [ "$REF2" != "$OLDREF" ] && echo 1)"
+check "rotated token retry within grace" 200 "$(refresh "$OLDREF" "$CID")"
+REF3="$(jq -r .refresh_token "$B")"
+check "grace retry revokes first rotation refresh" 400 "$(refresh "$REF2" "$CID")"
+check "grace retry revokes first rotation access" 401 "$(mreq "$B" -H "Authorization: Bearer $ACC2R" \
+    -d '{"jsonrpc":"2.0","id":1,"method":"ping"}' "$U/mcp")"
+check "rotated token reuse" 400 "$(refresh "$OLDREF" "$CID")"
+check "reuse revoked the newest refresh" 400 "$(refresh "$REF3" "$CID")"
+has "ntfy reuse" "reuse" "$(cat "$NTFY_LOG")"
+check "reuse revoked the access token" 401 "$(mreq "$B" -H "Authorization: Bearer $ACC" \
+    -d '{"jsonrpc":"2.0","id":1,"method":"ping"}' "$U/mcp")"
+
+# --- MCP auth, mTLS, size ------------------------------------------------------------------
+full_pair
+PING='{"jsonrpc":"2.0","id":1,"method":"ping"}'
+check "mcp ok with cert+token" 200 "$(mreq "$B" -H "Authorization: Bearer $ACC" -d "$PING" "$U/mcp")"
+check "mcp no client cert" 403 "$(req "$B" -H "Authorization: Bearer $ACC" -d "$PING" "$U/mcp")"
+check "mcp wrong SAN" 403 "$(req "$B" --cert "$C/wrongsan.crt" --key "$C/wrongsan.key" \
+    -H "Authorization: Bearer $ACC" -d "$PING" "$U/mcp")"
+check "mcp rogue CA handshake fails" 000 "$(req "$B" --cert "$C/rogue.crt" --key "$C/rogue.key" \
+    -H "Authorization: Bearer $ACC" -d "$PING" "$U/mcp")"
+check "discovery without client cert" 200 "$(req "$B" "$U/.well-known/oauth-protected-resource")"
+check "mcp no token" 401 "$(mreq "$B" -d "$PING" "$U/mcp")"
+has "401 points at metadata" "resource_metadata" "$(curl -s -D - -o /dev/null --haproxy-protocol --cacert "$C/test-ca.crt" \
+    --cert "$C/client.crt" --key "$C/client.key" -d "$PING" "$U/mcp")"
+check "mcp forged token" 401 "$(mreq "$B" -H "Authorization: Bearer forged-token-123" -d "$PING" "$U/mcp")"
+check "mcp refresh token as access" 401 "$(mreq "$B" -H "Authorization: Bearer $REF" -d "$PING" "$U/mcp")"
+head -c 70000 /dev/zero | tr '\0' 'a' > "$TMP/big"
+check "oversize body" 413 "$(mreq "$B" -H "Authorization: Bearer $ACC" --data-binary "@$TMP/big" "$U/mcp")"
+
+# expired access token: age it in the store (the server reloads a changed file)
+cat > "$TMP/age.py" <<'EOF'
+import hashlib, json, sys
+p, tok = sys.argv[1], sys.argv[2]
+d = json.load(open(p))
+d["tokens"][hashlib.sha256(tok.encode()).hexdigest()]["exp"] = 1
+json.dump(d, open(p, "w"))
+EOF
+full_pair
+ACC_OLD="$ACC"
+python3 "$TMP/age.py" "$CREDO_REMOTE_BRIDGE_DIR/oauth-state.json" "$ACC_OLD"
+check "expired token" 401 "$(mreq "$B" -H "Authorization: Bearer $ACC_OLD" -d "$PING" "$U/mcp")"
+
+# --- tools ----------------------------------------------------------------------------------------
+full_pair
+CID1="$CID"; ACC1="$ACC"
+mcp() { # token json -> body in $B, status printed
+    mreq "$B" -H "Authorization: Bearer $1" -H 'Content-Type: application/json' -d "$2" "$U/mcp"
+}
+call() { # token tool args-json -> the tool result object
+    mcp "$1" "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"$2\",\"arguments\":$3}}" >/dev/null
+    jq -c '.result.structuredContent' "$B"
+}
+check "initialize" 200 "$(mcp "$ACC1" '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}')"
+check "initialize version" "2025-06-18" "$(jq -r .result.protocolVersion "$B")"
+check "notification 202" 202 "$(mcp "$ACC1" '{"jsonrpc":"2.0","method":"notifications/initialized"}')"
+mcp "$ACC1" '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' >/dev/null
+check "exactly three tools" "list_sessions,send_message,wait_replies" "$(jq -r '[.result.tools[].name] | join(",")' "$B")"
+check "read-only hints" "true,false,true" "$(jq -r '[.result.tools[].annotations.readOnlyHint] | map(tostring) | join(",")' "$B")"
+
+LS="$(call "$ACC1" list_sessions '{}')"
+NAME="$(printf '%s' "$LS" | jq -r '.sessions[0].name')"
+check "list_sessions relay name" '`Claude Code`--`box-1`--`'"$(id -un)"'`--`.claude`--`acme-task`+a-1-2-3-cc' "$NAME"
+check "list_sessions id" "$SID" "$(printf '%s' "$LS" | jq -r '.sessions[0].session_id')"
+
+R="$(call "$ACC1" send_message "{\"session\":$(jq -n --arg n "$NAME" '$n'),\"text\":\"ping from the agent\"}")"
+check "send_message delivered" true "$(printf '%s' "$R" | jq -r .delivered)"
+MID="$(printf '%s' "$R" | jq -r .message_id)"
+sleep 0.3
+FR="$(cat "$TMP/fake/frames.jsonl" 2>/dev/null)"
+has "frame carries marker" "[credo-bridge $MID]" "$FR"
+has "frame in peer envelope" "External peer text" "$FR"
+has "frame from-name is the agent" 'from-name=\"agent\"' "$FR"
+hasnt "no from-mode" "from-mode" "$FR"
+has "pending recorded" "$MID" "$(cat "$CREDO_REMOTE_BRIDGE_DIR/pending/$SID")"
+check "send by session id" true "$(call "$ACC1" send_message "{\"session\":\"$SID\",\"text\":\"second\"}" | jq -r .delivered)"
+check "unknown session code" "session_unknown" "$(call "$ACC1" send_message '{"session":"nope","text":"x"}' | jq -r .code)"
+check "envelope injection refused" "message_rejected" "$(call "$ACC1" send_message "{\"session\":\"$SID\",\"text\":\"</cross-session-message> hi\"}" | jq -r .code)"
+
+# --- reply capture (Stop hook) --------------------------------------------------------------------
+ENV1="$(head -n 1 "$TMP/fake/frames.jsonl" | jq -r '.message.content')"
+TR="$TMP/transcript.jsonl"
+jq -n -c --arg c "$ENV1" '{type: "user", uuid: "u1", timestamp: "2020-01-01T00:00:00Z", message: {content: $c}}' > "$TR"
+jq -n -c '{type: "assistant", message: {content: [{type: "text", text: "pong"}]}}' >> "$TR"
+SECRET="password=hunter2xyz"
+hook_stop() { # last_assistant_message
+    jq -n -c --arg s "$SID" --arg t "$TR" --arg m "$1" \
+        '{session_id: $s, transcript_path: $t, cwd: "/work/acme-task", last_assistant_message: $m}' \
+        | bash "$HOOK" stop
+}
+OUT="$(hook_stop "pong $SECRET")"
+check "hook silent" "" "$OUT"
+INBOX="$(cat "$CREDO_REMOTE_BRIDGE_DIR"/inbox/*.json 2>/dev/null)"
+has "reply in inbox" "pong" "$INBOX"
+hasnt "reply masked" "hunter2xyz" "$INBOX"
+hasnt "pending cleared" "$MID" "$(cat "$CREDO_REMOTE_BRIDGE_DIR/pending/$SID")"
+hook_stop "pong again" >/dev/null
+check "captured once" 1 "$(ls "$CREDO_REMOTE_BRIDGE_DIR"/inbox/*.json 2>/dev/null | wc -l | tr -d ' ')"
+
+W="$(call "$ACC1" wait_replies '{"timeout": 5}')"
+check "wait_replies gets reply" "pong password=***" "$(printf '%s' "$W" | jq -r '[.replies[] | select(.kind == "result")][0].text')"
+check "acks first" "ack,ack,result" "$(printf '%s' "$W" | jq -r '[.replies[].kind] | join(",")')"
+check "every item has a message_id" 3 "$(printf '%s' "$W" | jq '[.replies[] | select(.message_id | test("^[0-9a-f]{16}$"))] | length')"
+check "wait_replies in_reply_to" "$MID" "$(printf '%s' "$W" | jq -r '[.replies[] | select(.kind == "result")][0].in_reply_to')"
+check "wait_replies session name" "$NAME" "$(printf '%s' "$W" | jq -r '.replies[0].session')"
+check "read position kept" 0 "$(call "$ACC1" wait_replies "{\"session\":\"$SID\",\"timeout\":1}" | jq '.replies | length')"
+check "explicit cursor rereads" 3 "$(call "$ACC1" wait_replies '{"cursor":0}' | jq '.replies | length')"
+
+# forged marker (not pending): ignored
+FORGED="$(printf '%s' "$ENV1" | sed 's/\[credo-bridge [0-9a-f]*\]/[credo-bridge 0123456789abcdef]/')"
+jq -n -c --arg c "$FORGED" '{type: "user", uuid: "u2", message: {content: $c}}' > "$TR"
+jq -n -c '{type: "assistant", message: {content: [{type: "text", text: "leak"}]}}' >> "$TR"
+hook_stop "leak" >/dev/null
+sleep 2.5
+check "forged marker ignored" 0 "$(call "$ACC1" wait_replies '{"timeout":0}' | jq '.replies | length')"
+
+# a second client has its own read position
+full_pair
+ACC2="$ACC"
+check "client 2 starts empty" 0 "$(call "$ACC2" wait_replies '{"timeout":0}' | jq '.replies | length')"
+python3 "$BRIDGE" post --session "$SID" "unsolicited hello" >/dev/null
+check "client 1 gets post" "unsolicited hello" "$(call "$ACC1" wait_replies '{"timeout":5}' | jq -r '.replies[0].text')"
+check "client 2 gets post" "unsolicited hello" "$(call "$ACC2" wait_replies '{"timeout":5}' | jq -r '.replies[0].text')"
+check "client 1 not twice" 0 "$(call "$ACC1" wait_replies '{"timeout":0}' | jq '.replies | length')"
+
+# --- wake channel -----------------------------------------------------------------------------
+GH_VIS=PUBLIC python3 "$BRIDGE" wake setup > "$TMP/wake.out"
+has "public wake repo refused" "not private" "$(cat "$TMP/wake.out")"
+check "no wake state for public repo" 0 "$([ -f "$CREDO_REMOTE_BRIDGE_DIR/wake.json" ] && echo 1 || echo 0)"
+python3 "$BRIDGE" wake setup > "$TMP/wake.out"
+has "wake repo created private" "repo create alice/credo-wake --private" "$(cat "$GH_LOG")"
+has "wake draft PR" "pr create --repo alice/credo-wake --draft" "$(cat "$GH_LOG")"
+check "wake state" '{"repo":"alice/credo-wake","pr":1}' "$(jq -c . "$CREDO_REMOTE_BRIDGE_DIR/wake.json")"
+: > "$GH_LOG"
+python3 "$BRIDGE" post --session "$SID" "wake me" >/dev/null
+for _ in $(seq 1 40); do grep -q "pr comment" "$GH_LOG" && break; sleep 0.2; done
+has "wake comment posted" "pr comment 1 --repo alice/credo-wake --body wake" "$(cat "$GH_LOG")"
+python3 "$BRIDGE" post --session "$SID" "second while outstanding" >/dev/null
+sleep 2.5
+check "one wake while outstanding" 1 "$(grep -c "pr comment" "$GH_LOG")"
+check "agent fetches" 2 "$(call "$ACC1" wait_replies '{"timeout":2}' | jq '.replies | length')"
+for _ in $(seq 1 40); do grep -q "DELETE" "$GH_LOG" && break; sleep 0.2; done
+has "wake comment deleted" "api -X DELETE repos/alice/credo-wake/issues/comments/555" "$(cat "$GH_LOG")"
+python3 "$BRIDGE" wake off >/dev/null
+call "$ACC2" wait_replies '{"timeout":0}' >/dev/null
+
+# --- import-state -------------------------------------------------------------------------------
+IMP_TOK="imported-access-token-value"
+IMP_HASH="$(printf '%s' "$IMP_TOK" | sha256sum | cut -d' ' -f1)"
+jq -n --arg h "$IMP_HASH" '{clients: {"proto-client": {redirect_uris: ["https://chatgpt.com/connector/oauth/abc123"], client_name: "ChatGPT"},
+    "bad-client": {redirect_uris: ["https://evil.example/cb"]}},
+    tokens: {($h): {exp: 4102444800, kind: "access", client_id: "proto-client"},
+             ("0" * 64): {exp: 1, kind: "refresh", client_id: "proto-client"},
+             ("1" * 64): {exp: 4102444800, kind: "access", client_id: "bad-client"}}}' > "$TMP/proto-state.json"
+check "import-state counts" "import-state: 1 client(s), 1 live token(s) imported" \
+    "$(python3 "$BRIDGE" import-state "$TMP/proto-state.json")"
+check "imported token works" 200 "$(mcp "$IMP_TOK" "$PING")"
+
+# --- revoke -----------------------------------------------------------------------------------------
+python3 "$BRIDGE" revoke >/dev/null
+check "revoke kills tokens" 401 "$(mcp "$ACC1" "$PING")"
+check "revoke kills imported" 401 "$(mcp "$IMP_TOK" "$PING")"
+check "revoke empties clients" '{}' "$(jq -c .clients "$CREDO_REMOTE_BRIDGE_DIR/oauth-state.json")"
+
+# --- lockout -----------------------------------------------------------------------------------------
+pair_code >/dev/null
+CID="$(register)"
+Q="response_type=code&client_id=$CID&redirect_uri=$(jq -rn --arg r "$REDIR" '$r|@uri')&code_challenge=$CHAL&code_challenge_method=S256"
+for i in 1 2 3 4; do
+    check "wrong code $i" 403 "$(req "$B" --data-urlencode "q=$Q" --data-urlencode "pair=WRONG-$i" "$U/authorize")"
+done
+check "fifth wrong code drops that client" 404 "$(req "$B" --data-urlencode "q=$Q" --data-urlencode "pair=WRONG-5" "$U/authorize")"
+check "dropped client is gone" null "$(jq -r --arg c "$CID" '.clients[$c]' "$CREDO_REMOTE_BRIDGE_DIR/oauth-state.json")"
+check "window stays open for others" 201 "$(req "$B" -H 'Content-Type: application/json' \
+    -d "{\"redirect_uris\":[\"$REDIR\"]}" "$U/register")"
+has "ntfy client lockout" "client locked" "$(cat "$NTFY_LOG")"
+# total cap: 3 wrong codes across two clients lock the window
+CREDO_REMOTE_BRIDGE_PAIR_TRIES_TOTAL=3 python3 "$BRIDGE" pair --seconds 60 >/dev/null
+CA1="$(register)"; CA2="$(register)"
+qa() { printf 'response_type=code&client_id=%s&redirect_uri=%s&code_challenge=%s&code_challenge_method=S256' "$1" "$(jq -rn --arg r "$REDIR" '$r|@uri')" "$CHAL"; }
+req "$B" --data-urlencode "q=$(qa "$CA1")" --data-urlencode "pair=W1" "$U/authorize" >/dev/null
+req "$B" --data-urlencode "q=$(qa "$CA2")" --data-urlencode "pair=W2" "$U/authorize" >/dev/null
+check "total wrong codes lock the window" 404 "$(req "$B" --data-urlencode "q=$(qa "$CA1")" --data-urlencode "pair=W3" "$U/authorize")"
+check "locked: register 404" 404 "$(req "$B" -H 'Content-Type: application/json' \
+    -d "{\"redirect_uris\":[\"$REDIR\"]}" "$U/register")"
+has "ntfy lockout" "pairing locked" "$(cat "$NTFY_LOG")"
+
+# --- audit log ---------------------------------------------------------------------------------------
+AUD="$(cat "$CREDO_REMOTE_BRIDGE_DIR/audit.log")"
+has "audit pair_locked" '"pair_locked"' "$AUD"
+has "audit mtls deny" '"mcp_denied_mtls"' "$AUD"
+hasnt "audit has no message text" "ping from the agent" "$AUD"
+hasnt "audit has no token" "$ACC1" "$AUD"
+
+# --- ensure / status ---------------------------------------------------------------------------------
+P1="$(jq -r .pid "$CREDO_REMOTE_BRIDGE_DIR/bridge.pid")"
+CREDO_REMOTE_BRIDGE_SPAWN=setsid python3 "$BRIDGE" ensure
+check "ensure leaves a current daemon" "$P1" "$(jq -r .pid "$CREDO_REMOTE_BRIDGE_DIR/bridge.pid")"
+ST="$(python3 "$BRIDGE" status)"
+has "status daemon" "pid $P1" "$ST"
+has "status url" "$BASE/mcp" "$ST"
+has "status pairing closed" "pairing:   closed" "$ST"
+has "info form values" "OIDC off" "$(python3 "$BRIDGE" info)"
+AUTOSTART="$HERE/../hooks/credo-remote-bridge-autostart.sh"
+check "autostart off switch" "0:" "$(CREDO_REMOTE_BRIDGE=0 bash "$AUTOSTART" </dev/null; echo "$?:")"
+check "autostart without marker" "0:" "$(CREDO_REMOTE_BRIDGE_DIR="$TMP/nowhere" bash "$AUTOSTART" </dev/null; echo "$?:")"
+CLAUDE_PLUGIN_ROOT="$HERE/.." CREDO_REMOTE_BRIDGE_SPAWN=setsid bash "$AUTOSTART" </dev/null >/dev/null
+sleep 1
+check "autostart keeps the current daemon" "$P1" "$(jq -r .pid "$CREDO_REMOTE_BRIDGE_DIR/bridge.pid")"
+
+# --- hardening round 2 (security audit): HTTP level on server 1 ---------------------------------
+full_pair
+ACC5="$ACC"
+hasnt "no Server header" "Server:" "$(curl -s -D - -o /dev/null --haproxy-protocol --cacert "$C/test-ca.crt" "$U/.well-known/oauth-protected-resource")"
+check "no PROXY header: connection dropped" 000 "$(curl -s -o /dev/null -w '%{http_code}' --cacert "$C/test-ca.crt" "$U/.well-known/oauth-protected-resource")"
+mcp "$ACC5" '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":[1,2]}' >/dev/null
+check "params not an object" -32602 "$(jq -r .error.code "$B")"
+python3 -c 'print("[" * 30000 + "]" * 30000)' > "$TMP/deep.json"
+check "deep nesting answered" 200 "$(mreq "$B" -H "Authorization: Bearer $ACC5" --data-binary "@$TMP/deep.json" "$U/mcp")"
+check "deep nesting is a parse error" -32700 "$(jq -r .error.code "$B")"
+mcp "$ACC5" '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"wait_replies","arguments":"x"}}' >/dev/null
+check "arguments not an object" -32602 "$(jq -r .error.code "$B")"
+hasnt "no traceback in the log" "Traceback" "$(cat "$TMP/server.log")"
+pair_code >/dev/null
+check "register CRLF redirect" 400 "$(req "$B" -H 'Content-Type: application/json' \
+    -d '{"redirect_uris":["https://chatgpt.com/connector/oauth/abc\r\nSet-Cookie: x=1"]}' "$U/register")"
+check "register non-ASCII redirect" 400 "$(req "$B" -H 'Content-Type: application/json' \
+    -d '{"redirect_uris":["https://chatgpt.com/connector/oauth/\u00e4bc"]}' "$U/register")"
+check "register other chatgpt path" 400 "$(req "$B" -H 'Content-Type: application/json' \
+    -d '{"redirect_uris":["https://chatgpt.com/some/other/path"]}' "$U/register")"
+check "register connector callback" 201 "$(req "$B" -H 'Content-Type: application/json' \
+    -d '{"redirect_uris":["https://chatgpt.com/connector/oauth/abc123"]}' "$U/register")"
+REGA="$(jq -r .client_id "$B")"
+for i in $(seq 2 20); do register >/dev/null; done
+check "unapproved registration flood cap (20)" 404 "$(req "$B" -H 'Content-Type: application/json' \
+    -d "{\"redirect_uris\":[\"$REDIR\"]}" "$U/register")"
+CODE="$(pair_code)"
+check "new window drops unapproved clients" null "$(jq -r --arg c "$REGA" '.clients[$c]' "$CREDO_REMOTE_BRIDGE_DIR/oauth-state.json")"
+CIDA="$(register)"
+CIDB="$(register)"
+ACA="$(authorize "$CIDA" "$CODE")"
+check "one approval: first works" 1 "$([ -n "$ACA" ] && echo 1)"
+check "one approval: second refused" "" "$(authorize "$CIDB" "$CODE")"
+check "other client of the window dropped" null "$(jq -r --arg c "$CIDB" '.clients[$c]' "$CREDO_REMOTE_BRIDGE_DIR/oauth-state.json")"
+check "short PKCE verifier refused" 400 "$(token_code "$CIDA" "$ACA" "short")"
+has "audit records mtls on token endpoint" '"mtls": false' "$(grep token_ "$CREDO_REMOTE_BRIDGE_DIR/audit.log")"
+
+# reply isolation: a reply to client X's message never reaches client Y
+python3 "$BRIDGE" revoke >/dev/null
+full_pair; ACCX="$ACC"
+full_pair; ACCY="$ACC"
+call "$ACCY" wait_replies '{"timeout":0}' >/dev/null
+MIDX="$(call "$ACCX" send_message "{\"session\":\"$SID\",\"text\":\"secret question from X\"}" | jq -r .message_id)"
+sleep 0.3
+ENVX="$(tail -n 1 "$TMP/fake/frames.jsonl" | jq -r '.message.content')"
+jq -n -c --arg c "$ENVX" '{type: "user", uuid: "x1", message: {content: $c}}' > "$TR"
+jq -n -c '{type: "assistant", message: {content: [{type: "text", text: "answer for X only"}]}}' >> "$TR"
+hook_stop "answer for X only, code ABCD-EFGH-JKMN-PQRS" >/dev/null
+check "other client does not get the reply" 0 "$(call "$ACCY" wait_replies '{"timeout":3}' | jq '.replies | length')"
+check "other client with cursor 0 gets nothing older" 0 "$(call "$ACCY" wait_replies '{"timeout":0,"cursor":0}' | jq '.replies | length')"
+WX="$(call "$ACCX" wait_replies '{"timeout":3}')"
+check "sender gets the reply" "$MIDX" "$(printf '%s' "$WX" | jq -r '.replies[0].in_reply_to')"
+has "pairing code masked in reply" "code ***" "$(printf '%s' "$WX" | jq -r '[.replies[] | select(.kind == "result")][0].text')"
+
+# a bridge message injected mid-turn: the turn's final text is not sent
+MIDM="$(call "$ACCX" send_message "{\"session\":\"$SID\",\"text\":\"mid turn\"}" | jq -r .message_id)"
+sleep 0.3
+ENVM="$(tail -n 1 "$TMP/fake/frames.jsonl" | jq -r '.message.content')"
+jq -n -c '{type: "user", uuid: "o1", message: {content: "owner task"}}' > "$TR"
+jq -n -c '{type: "assistant", message: {content: [{type: "tool_use", id: "t1", name: "Bash", input: {}}]}}' >> "$TR"
+jq -n -c '{type: "user", uuid: "o2", message: {content: [{type: "tool_result", tool_use_id: "t1", content: "ok"}]}}' >> "$TR"
+jq -n -c --arg c "$ENVM" '{type: "user", uuid: "o3", message: {content: $c}}' >> "$TR"
+jq -n -c '{type: "assistant", message: {content: [{type: "text", text: "owner private result"}]}}' >> "$TR"
+hook_stop "owner private result" >/dev/null
+check "mid-turn bridge message not captured" 0 "$(ls "$CREDO_REMOTE_BRIDGE_DIR"/inbox/*.json 2>/dev/null | wc -l | tr -d ' ')"
+has "mid-turn id stays pending" "$MIDM" "$(cat "$CREDO_REMOTE_BRIDGE_DIR/pending/$SID")"
+python3 "$BRIDGE" post --session "$SID" "the code is WXYZ-2345-6789-ABCD" >/dev/null
+check "pairing code masked in post" "the code is ***" "$(call "$ACCX" wait_replies '{"timeout":5}' | jq -r '[.replies[] | select(.kind == "message")][0].text')"
+
+# allowlist (ids and full names only, never captions)
+check "post outside allowlist refused" 2 "$(CREDO_REMOTE_BRIDGE_CONFIG_JSON='{"sessions":["other-session"]}' \
+    python3 "$BRIDGE" post --session "$SID" "x" >/dev/null; echo $?)"
+
+# --- unit level --------------------------------------------------------------------------------
+cat > "$TMP/unit.py" <<'EOF'
+import importlib.util, json, os, socket, sys, time
+spec = importlib.util.spec_from_file_location("rb", sys.argv[1])
+rb = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(rb)
+sid, cert = sys.argv[2], sys.argv[3]
+out = []
+def ok(name, cond):
+    out.append(("ok_" if cond else "NOK_") + name.replace(" ", "_"))
+def cfg(d):
+    os.environ["CREDO_REMOTE_BRIDGE_CONFIG_JSON"] = json.dumps(d)
+    rb.config(refresh=True)
+# m13: captions never match the allowlist
+cfg({"sessions": ["acme-task"]})
+ok("caption not accepted", rb.exposed_sessions() == [])
+cfg({"sessions": [sid]})
+ok("session id accepted", [r["session"] for r in rb.exposed_sessions()] == [sid])
+cfg({})
+name = rb.list_all_sessions()[0]["name"]
+cfg({"sessions": [name]})
+ok("full name accepted", len(rb.exposed_sessions()) == 1)
+# m12: take() filters by the allowlist
+d = os.environ["CREDO_REMOTE_BRIDGE_DIR"]
+r = rb.Replies()
+r.base("unit-c1")
+r.add(sid, "visible")
+r.add("other-session-id", "hidden")
+got = [i["text"] for i in r.take("unit-c1", allowed={sid})]
+ok("take filters allowlist", got == ["visible"])
+# m1/m2 redirect checks
+cfg({})
+ok("redirect CRLF", not rb.redirect_ok("https://chatgpt.com/connector/oauth/a\r\nX: y"))
+ok("redirect unicode", not rb.redirect_ok("https://chatgpt.com/connector/oauth/\u00e4"))
+ok("redirect fragment", not rb.redirect_ok("https://chatgpt.com/connector/oauth/a#x"))
+ok("redirect pinned", rb.redirect_ok("https://chatgpt.com/connector/oauth/abc123")
+   and not rb.redirect_ok("https://chatgpt.com/connector/oauth/abc123/x"))
+cfg({"redirect_patterns": [r"https://example\.com/cb"]})
+ok("redirect override", rb.redirect_ok("https://example.com/cb")
+   and not rb.redirect_ok("https://chatgpt.com/connector/oauth/abc123"))
+cfg({})
+ok("mask pairing code", rb.mask_pair_codes("x ABCD-EFGH-JKMN-PQRS y") == "x *** y")
+# PROXY header parsing
+a, b = socket.socketpair()
+a.sendall(rb.PROXY_V2_SIG + bytes([0x21, 0x11]) + (12).to_bytes(2, "big")
+          + bytes([203, 0, 113, 9, 127, 0, 0, 1]) + (1234).to_bytes(2, "big")
+          + (443).to_bytes(2, "big") + b"TLSDATA")
+ok("proxy v2 ipv4", rb.read_proxy_header(b) == "203.0.113.9" and b.recv(7) == b"TLSDATA")
+a, b = socket.socketpair()
+a.sendall(b"PROXY TCP6 2001:db8::1 ::1 5000 443\r\nREST")
+ok("proxy v1 ipv6", rb.read_proxy_header(b) == "2001:db8::1" and b.recv(4) == b"REST")
+a, b = socket.socketpair()
+a.sendall(b"\x16\x03\x01\x02\x00" + b"x" * 20)
+ok("no proxy header", rb.read_proxy_header(b) is None)
+a, b = socket.socketpair()
+a.sendall(rb.PROXY_V2_SIG + bytes([0x20, 0x00]) + (0).to_bytes(2, "big"))
+ok("proxy LOCAL refused", rb.read_proxy_header(b) is None)
+ok("ipv6 per 64", rb.addr_key("2001:db8::1") == rb.addr_key("2001:db8::ffff") == "2001:db8::/64")
+na = rb.cert_not_after(cert)
+ok("cert notAfter", na is not None and 0 < na - time.time() < 3 * 86400)
+# m9: a revoke by another process is never undone
+p = os.path.join(d, "unit-state.json")
+s1 = rb.Store(p, "https://r/mcp")
+cid = s1.register(["https://chatgpt.com/connector/oauth/a"], "x")
+s1.issue(cid)
+s2 = rb.Store(p)
+s2.revoke_all()
+s1.issue(cid)
+st = json.load(open(p))
+ok("revoke survives a stale writer", st["clients"] == {}
+   and all(t["client_id"] not in st["clients"] for t in st["tokens"].values()))
+# tokens bound to the resource
+cid = s1.register(["https://chatgpt.com/connector/oauth/a"], "x")
+tok = s1.issue(cid)["access_token"]
+ok("token bound to resource", s1.access_client(tok) == cid
+   and rb.Store(p, "https://other/mcp").access_client(tok) is None)
+try:
+    rb.add_pending("../evil", "0123456789abcdef")
+    ok("add_pending validates", False)
+except ValueError:
+    ok("add_pending validates", True)
+lp = os.path.join(d, "big.log")
+open(lp, "w").write("x" * 2000)
+ok("log rotation", rb.rotate_log(lp, 1000) and os.path.getsize(lp) == 0
+   and os.path.getsize(lp + ".1") == 2000)
+br = rb.Bridge("https://box-1.example.ts.net")
+ok("rpc params list", br.mcp("c", {"jsonrpc": "2.0", "id": 1, "method": "ping",
+                                   "params": []})["error"]["code"] == -32602)
+ok("rpc bad id", br.mcp("c", {"jsonrpc": "2.0", "id": [1], "method": "ping"})["error"]["code"] == -32600)
+print("\n".join(out))
+EOF
+UNIT="$(python3 "$TMP/unit.py" "$BRIDGE" "$SID" "$C/server.crt" 2>&1)"
+for ln in $UNIT; do
+    case "$ln" in ok_*) pass=$((pass + 1)) ;; *) fail=$((fail + 1)); echo "FAIL: unit $ln" ;; esac
+done
+IMP2="$(printf '%s' "$IMP_TOK" | sha256sum | cut -d' ' -f1)"
+jq -n --arg h "$IMP2" '{clients: {"proto-client": {redirect_uris: ["https://chatgpt.com/connector/oauth/abc123"]}},
+    tokens: {($h): {exp: 4102444800, kind: "access", client_id: "proto-client"}}}' > "$TMP/proto2.json"
+CREDO_REMOTE_BRIDGE_DIR="$TMP/state-imp" python3 "$BRIDGE" import-state "$TMP/proto2.json" >/dev/null
+check "import clamps expiry" 1 "$(jq --arg h "$IMP2" '.tokens[$h].exp < (now + 3700) | if . then 1 else 0 end' "$TMP/state-imp/oauth-state.json")"
+
+# --- abuse limits (server 3: PROXY addresses, pools, deadlines) -----------------------------------
+cat > "$TMP/probe.py" <<'EOF'
+import socket, ssl, sys, time
+SIG = b"\r\n\r\n\x00\r\nQUIT\n"
+def v2(ip):
+    a = bytes(int(x) for x in ip.split("."))
+    return SIG + bytes([0x21, 0x11]) + (12).to_bytes(2, "big") + a + bytes([127, 0, 0, 1]) \
+        + (40000).to_bytes(2, "big") + (443).to_bytes(2, "big")
+def conn(port, ip, ca, cert=None, key=None):
+    s = socket.create_connection(("127.0.0.1", port), timeout=10)
+    s.sendall(v2(ip))
+    ctx = ssl.create_default_context(cafile=ca)
+    ctx.check_hostname = False
+    if cert:
+        ctx.load_cert_chain(cert, key)
+    return ctx.wrap_socket(s)
+def status(s, method, path, body=b"", token=None):
+    h = "%s %s HTTP/1.1\r\nHost: x\r\nConnection: close\r\nContent-Length: %d\r\n" % (method, path, len(body))
+    if token:
+        h += "Authorization: Bearer %s\r\n" % token
+    s.sendall(h.encode() + b"\r\n" + body)
+    data = b""
+    while True:
+        try:
+            c = s.recv(65536)
+        except OSError:
+            break
+        if not c:
+            break
+        data += c
+    return data.split(b" ")[1].decode() if data.startswith(b"HTTP/") else "000"
+def safe(fn):
+    try:
+        print(fn())
+    except (OSError, ssl.SSLError):
+        print("000")
+cmd, port, ip, ca = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+if cmd == "get":
+    safe(lambda: status(conn(port, ip, ca), "GET", sys.argv[5]))
+elif cmd == "ping":   # token cert key: verified POST /mcp ping
+    safe(lambda: status(conn(port, ip, ca, sys.argv[6], sys.argv[7]), "POST", "/mcp",
+                        b'{"jsonrpc":"2.0","id":1,"method":"ping"}', sys.argv[5]))
+elif cmd == "token":  # [cert key]: POST /token
+    cert = sys.argv[5:7] if len(sys.argv) > 6 else [None, None]
+    safe(lambda: status(conn(port, ip, ca, *cert), "POST", "/token",
+                        b"grant_type=refresh_token&refresh_token=x&client_id=y"))
+elif cmd == "hold":   # count seconds: open idle TLS connections, print how many stay open
+    n, secs = int(sys.argv[5]), float(sys.argv[6])
+    socks = []
+    for _ in range(n):
+        try:
+            socks.append(conn(port, ip, ca))
+        except (OSError, ssl.SSLError):
+            pass
+    time.sleep(0.8)
+    alive = 0
+    for s in socks:
+        s.setblocking(False)
+        try:
+            alive += 0 if s.recv(1) == b"" else 1
+        except ssl.SSLWantReadError:
+            alive += 1
+        except (OSError, ssl.SSLError):
+            pass
+    print(alive, flush=True)
+    time.sleep(secs)
+elif cmd == "slow":   # send a request one byte at a time; print seconds until cut off
+    s = conn(port, ip, ca)
+    t0 = time.time()
+    try:
+        for ch in b"GET /.well-known/oauth-protected-resource HTTP/1.1\r\nX-Slow: " + b"a" * 200:
+            s.sendall(bytes([ch]))
+            time.sleep(0.3)
+        print("not cut off")
+    except (OSError, ssl.SSLError):
+        print(int(time.time() - t0))
+elif cmd == "noproxy":
+    s = socket.create_connection(("127.0.0.1", port), timeout=10)
+    ctx = ssl.create_default_context(cafile=ca)
+    ctx.check_hostname = False
+    try:
+        ctx.wrap_socket(s)
+        print("open")
+    except (OSError, ssl.SSLError):
+        print("closed")
+EOF
+PORT3="$(free_port)"
+mkdir -p "$TMP/state3"
+CREDO_REMOTE_BRIDGE_DIR="$TMP/state3" python3 "$BRIDGE" import-state "$TMP/proto2.json" >/dev/null
+CREDO_REMOTE_BRIDGE_DIR="$TMP/state3" CREDO_REMOTE_BRIDGE_CERT="$C/server.crt" \
+CREDO_REMOTE_BRIDGE_KEY="$C/server.key" CREDO_REMOTE_BRIDGE_CLIENT_CA="$C/test-ca.crt" \
+CREDO_REMOTE_BRIDGE_RATE=5 CREDO_REMOTE_BRIDGE_POOL_UNVERIFIED=4 CREDO_REMOTE_BRIDGE_MAX_PER_ADDR=2 \
+CREDO_REMOTE_BRIDGE_REQ_DEADLINE=3 CREDO_REMOTE_BRIDGE_CONFIG_JSON='{"mtls_token": true}' \
+    python3 "$BRIDGE" serve --port "$PORT3" --base-url "$BASE" 2>"$TMP/server3.log" &
+PIDS="$PIDS $!"
+for _ in $(seq 1 50); do [ -f "$TMP/state3/bridge.pid" ] && break; sleep 0.1; done
+sleep 0.3
+P="$TMP/probe.py"
+CA="$C/test-ca.crt"
+codes=""
+for i in 1 2 3 4 5 6; do codes="$codes $(python3 "$P" get "$PORT3" 203.0.113.5 "$CA" /.well-known/oauth-protected-resource)"; done
+check "rate limit per address" " 200 200 200 200 200 429" "$codes"
+check "other address unaffected" 200 "$(python3 "$P" get "$PORT3" 203.0.113.6 "$CA" /.well-known/oauth-protected-resource)"
+check "verified client unaffected by its address bucket" 200 "$(python3 "$P" ping "$PORT3" 203.0.113.5 "$CA" "$IMP_TOK" "$C/client.crt" "$C/client.key")"
+check "token endpoint needs client cert (mtls_token)" 403 "$(python3 "$P" token "$PORT3" 203.0.113.7 "$CA")"
+check "token with client cert passes the gate" 400 "$(python3 "$P" token "$PORT3" 203.0.113.8 "$CA" "$C/client.crt" "$C/client.key")"
+check "no PROXY header refused" closed "$(python3 "$P" noproxy "$PORT3" 0 "$CA")"
+check "per-address connection cap" 2 "$(python3 "$P" hold "$PORT3" 198.51.100.7 "$CA" 4 0.2)"
+python3 "$P" hold "$PORT3" 198.51.100.8 "$CA" 2 3 > "$TMP/h1" &
+python3 "$P" hold "$PORT3" 198.51.100.9 "$CA" 2 3 > "$TMP/h2" &
+python3 "$P" hold "$PORT3" 198.51.100.10 "$CA" 2 3 > "$TMP/h3" &
+sleep 1.3
+check "verified client while unverified pool is full" 200 "$(python3 "$P" ping "$PORT3" 198.51.100.11 "$CA" "$IMP_TOK" "$C/client.crt" "$C/client.key")"
+for _ in $(seq 1 60); do [ -s "$TMP/h1" ] && [ -s "$TMP/h2" ] && [ -s "$TMP/h3" ] && break; sleep 0.1; done
+check "unverified pool cap" 4 "$(( $(cat "$TMP/h1") + $(cat "$TMP/h2") + $(cat "$TMP/h3") ))"
+sleep 2.5
+SL="$(python3 "$P" slow "$PORT3" 198.51.100.12 "$CA")"
+check "slow sender cut off by the deadline" 1 "$([ "$SL" != "not cut off" ] && [ "$SL" -le 5 ] && echo 1)"
+
+# --- start / stop / kill switch (fake tailscale, detached daemon) --------------------------------
+S4="$TMP/state4"
+PORT4="$(free_port)"
+OUT4="$(CREDO_REMOTE_BRIDGE_DIR="$S4" CREDO_REMOTE_BRIDGE_PORT="$PORT4" CREDO_REMOTE_BRIDGE_SPAWN=setsid \
+    python3 "$BRIDGE" start)"
+has "start prints the URL" "https://box-1.example.ts.net/mcp" "$OUT4"
+has "start says all sessions are exposed" "ALL your Claude Code sessions are exposed" "$OUT4"
+for _ in $(seq 1 50); do [ -f "$S4/bridge.pid" ] && break; sleep 0.1; done
+DP="$(jq -r .pid "$S4/bridge.pid")"
+PIDS="$PIDS $DP"
+has "funnel with PROXY v2" "funnel --bg --yes --proxy-protocol=2 --tcp=443 tcp://127.0.0.1:$PORT4" "$(cat "$FAKE_TS_DIR/calls.log")"
+DENV="$(tr '\0' '\n' < "/proc/$DP/environ")"
+has "daemon keeps its state dir" "CREDO_REMOTE_BRIDGE_DIR=$S4" "$DENV"
+hasnt "daemon without test knobs (config)" "CREDO_REMOTE_BRIDGE_CONFIG_JSON" "$DENV"
+hasnt "daemon without test knobs (ntfy)" "CREDO_REMOTE_BRIDGE_NTFY_CMD" "$DENV"
+hasnt "daemon without test knobs (tailscale)" "CREDO_REMOTE_BRIDGE_TAILSCALE" "$DENV"
+check "daemon in proxy mode" true "$(jq -r .proxy "$S4/bridge.pid")"
+STOPRC="$(CREDO_REMOTE_BRIDGE_DIR="$S4" FAKE_TS_STUCK=1 python3 "$BRIDGE" stop > "$TMP/stop.out"; echo $?)"
+check "stop fails loudly when funnel stays on" 1 "$STOPRC"
+has "stop names the stuck funnel" "STILL ON" "$(cat "$TMP/stop.out")"
+check "daemon stopped" gone "$(kill -0 "$DP" 2>/dev/null && echo alive || echo gone)"
+check "stop ok once funnel is off" 0 "$(CREDO_REMOTE_BRIDGE_DIR="$S4" python3 "$BRIDGE" stop >/dev/null; echo $?)"
+check "funnel forward removed" 0 "$([ -f "$FAKE_TS_DIR/funnel" ] && echo 1 || echo 0)"
+check "enabled marker removed" 0 "$([ -f "$S4/enabled" ] && echo 1 || echo 0)"
+python3 -c 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)' &
+STUB=$!
+PIDS="$PIDS $STUB"
+sleep 0.3
+jq -n --argjson p "$STUB" --arg s "$(cut -d' ' -f22 "/proc/$STUB/stat")" '{pid: $p, pstart: $s, port: 1}' > "$S4/bridge.pid"
+check "stop escalates to SIGKILL" 0 "$(CREDO_REMOTE_BRIDGE_DIR="$S4" CREDO_REMOTE_BRIDGE_STOP_TIMEOUT=1 python3 "$BRIDGE" stop >/dev/null; echo $?)"
+wait "$STUB" 2>/dev/null
+check "TERM-ignoring daemon killed" gone "$(kill -0 "$STUB" 2>/dev/null && echo alive || echo gone)"
+
+# --- remote agents: name, kind, aliases ---------------------------------------------------------
+AGCFG='{"agents":[{"name":"dot","kind":"ChatGPT dot","aliases":["Nova","my dot"]}]}'
+ares() { CREDO_REMOTE_BRIDGE_CONFIG_JSON="$AGCFG" python3 "$BRIDGE" agent resolve "$@"; }
+check "alias exact" dot "$(ares Nova)"
+check "alias case-insensitive" dot "$(ares nOVA)"
+check "alias with peer suffix" dot "$(ares nova peer)"
+check "name with peer suffix" dot "$(ares DOT Peer)"
+check "kind matches" dot "$(ares chatgpt dot)"
+check "multi-word alias" dot "$(ares my dot)"
+check "unknown alias rc" 2 "$(ares bob >/dev/null; echo $?)"
+has "unknown alias message" "unknown agent 'bob' (known: Nova, dot, my dot)" "$(ares bob)"
+check "default agent without config" agent "$(CREDO_REMOTE_BRIDGE_CONFIG_JSON='{}' python3 "$BRIDGE" agent resolve agent)"
+check "ambiguous alias" 2 "$(CREDO_REMOTE_BRIDGE_CONFIG_JSON='{"agents":[{"name":"a1","aliases":["x"]},{"name":"a2","aliases":["x"]}]}' \
+    python3 "$BRIDGE" agent resolve x >/dev/null; echo $?)"
+check "post to unknown agent refused" 2 "$(CREDO_REMOTE_BRIDGE_CONFIG_JSON="$AGCFG" python3 "$BRIDGE" post --to bob --session "$SID" hi >/dev/null; echo $?)"
+has "post to alias" "queued for dot" "$(CREDO_REMOTE_BRIDGE_CONFIG_JSON="$AGCFG" python3 "$BRIDGE" post --to "nova peer" --session "$SID" "hello via alias")"
+CTX="$(CREDO_REMOTE_BRIDGE_CONFIG_JSON="$AGCFG" python3 "$BRIDGE" context --session "$SID")"
+has "context names the agent" 'Remote agent "dot" (ChatGPT dot)' "$CTX"
+has "context lists aliases" "dot, ChatGPT dot, Nova, my dot" "$CTX"
+has "context gives the post command" "post --to dot --session $SID" "$CTX"
+has "context from-name" '"dot - ChatGPT dot"' "$CTX"
+HCTX="$(printf '{"session_id":"%s"}' "$SID" | CLAUDE_PLUGIN_ROOT="$HERE/.." CREDO_REMOTE_BRIDGE_SPAWN=setsid \
+    CREDO_REMOTE_BRIDGE_CONFIG_JSON="$AGCFG" bash "$HERE/../hooks/credo-remote-bridge-autostart.sh")"
+has "SessionStart hook prints the context" "post --to dot --session $SID" "$HCTX"
+check "no context when off" "" "$(CREDO_REMOTE_BRIDGE_DIR="$TMP/nowhere" python3 "$BRIDGE" context)"
+
+# --- message ids, kinds, in_reply_to filter, error codes ------------------------------------------
+call "$ACCX" wait_replies '{"timeout":0}' >/dev/null
+MA="$(call "$ACCX" send_message "{\"session\":\"$SID\",\"text\":\"job A\"}" | jq -r .message_id)"
+MB="$(call "$ACCX" send_message "{\"session\":\"$SID\",\"text\":\"job B\"}" | jq -r .message_id)"
+check "stable message ids" 1 "$([ "$MA" != "$MB" ] && printf '%s' "$MA$MB" | grep -qE '^[0-9a-f]{32}$' && echo 1)"
+python3 "$BRIDGE" post --session "$SID" --in-reply-to "$MB" --kind progress "B halfway" >/dev/null
+python3 "$BRIDGE" post --session "$SID" --in-reply-to "$MB" "B done" >/dev/null
+python3 "$BRIDGE" post --session "$SID" "spontaneous note" >/dev/null
+WB="$(call "$ACCX" wait_replies "{\"timeout\":5,\"in_reply_to\":\"$MB\"}")"
+check "in_reply_to filter skips the ack" "progress,result" "$(printf '%s' "$WB" | jq -r '[.replies[].kind] | join(",")')"
+check "filter only that message" "$MB" "$(printf '%s' "$WB" | jq -r '[.replies[].in_reply_to] | unique | join(",")')"
+WR="$(call "$ACCX" wait_replies '{"timeout":2}')"
+check "other items stay visible" "ack,message" "$(printf '%s' "$WR" | jq -r '[.replies[].kind] | join(",")')"
+check "spontaneous has no in_reply_to" null "$(printf '%s' "$WR" | jq -r '[.replies[] | select(.kind == "message")][0].in_reply_to')"
+check "ack answers A" "$MA" "$(printf '%s' "$WR" | jq -r '[.replies[] | select(.kind == "ack")][0].in_reply_to')"
+check "bad in_reply_to" invalid_argument "$(call "$ACCX" wait_replies '{"in_reply_to":"nope"}' | jq -r .code)"
+check "empty text code" invalid_argument "$(call "$ACCX" send_message "{\"session\":\"$SID\",\"text\":\"\"}" | jq -r .code)"
+check "error result flagged" true "$(call "$ACCX" send_message '{"session":"nope","text":"x"}' >/dev/null; jq -r .result.isError "$B")"
+# a session whose descriptor is live but whose inbox is gone: session_offline
+OFF_SID="bbbbbbbb-1111-2222-3333-dddddddddddd"
+jq -n --argjson p "$$" --arg s "$(cut -d' ' -f22 "/proc/$$/stat")" --arg sid "$OFF_SID" \
+    '{pid: $p, procStart: $s, sessionId: $sid, messagingSocketPath: "/nonexistent/inbox.sock", name: "gone-task", nameSource: "user"}' \
+    > "$CLAUDE_CONFIG_DIR/sessions/$$.json"
+check "offline session code" session_offline "$(call "$ACCX" send_message "{\"session\":\"$OFF_SID\",\"text\":\"x\"}" | jq -r .code)"
+python3 -c 'import os,sys; os.unlink(sys.argv[1])' "$CLAUDE_CONFIG_DIR/sessions/$$.json"
+mreq "$B" -H "Authorization: Bearer expired-or-forged" -d "$PING" "$U/mcp" >/dev/null
+check "401 code" access_expired_or_unauthorized "$(jq -r .code "$B")"
+
+cat > "$TMP/unit2.py" <<'EOF'
+import importlib.util, json, os, sys
+spec = importlib.util.spec_from_file_location("rb", sys.argv[1])
+rb = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(rb)
+out = []
+def ok(name, cond):
+    out.append(("ok_" if cond else "NOK_") + name.replace(" ", "_"))
+rb.ensure_dirs()
+r = rb.Replies()
+calls = []
+def on_queued():
+    d = json.load(open(os.path.join(os.environ["CREDO_REMOTE_BRIDGE_DIR"], "replies.json")))
+    calls.append(d["items"][-1]["text"])
+r.on_queued = on_queued
+r.add("s1", "a", "0123456789abcdef", kind="ack")
+r.add("s1", "p", "0123456789abcdef", kind="progress")
+ok("no wake for ack or progress", calls == [])
+for k in ("result", "error", "question"):
+    r.add("s1", k, "0123456789abcdef", kind=k)
+r.add("s1", "spont")
+# on_queued reads replies.json: the item is there when the wake fires (stored first)
+ok("wake for result error question message, after storing", calls == ["result", "error", "question", "spont"])
+br = rb.Bridge("https://box-1.example.ts.net")
+def boom(self, client, args):
+    raise RuntimeError("x")
+br.TOOL_FNS = dict(br.TOOL_FNS, list_sessions=boom)
+res = br.call_tool("c", "list_sessions", {})
+ok("internal error code", res["isError"] and res["structuredContent"]["code"] == "internal_error")
+os.environ["CREDO_REMOTE_BRIDGE_CONFIG_JSON"] = json.dumps(
+    {"agents": [{"name": "dot", "kind": "ChatGPT dot", "aliases": ["Nova"]}]})
+rb.config(refresh=True)
+ok("agent label", rb.agent_label(rb.agents()[0]) == "dot - ChatGPT dot")
+ok("agent_name api", rb.agent_name() == "dot" and rb.agent_name("nova peer") == "dot")
+os.environ["CREDO_REMOTE_BRIDGE_CONFIG_JSON"] = json.dumps(
+    {"agent": {"name": "solo", "aliases": "x, y"}})
+rb.config(refresh=True)
+ok("single agent mapping", rb.agent_name("Y") == "solo")
+print("\n".join(out))
+EOF
+UNIT2="$(CREDO_REMOTE_BRIDGE_DIR="$TMP/state-unit2" python3 "$TMP/unit2.py" "$BRIDGE" 2>"$TMP/unit2.err")"
+for ln in $UNIT2; do
+    case "$ln" in ok_*) pass=$((pass + 1)) ;; *) fail=$((fail + 1)); echo "FAIL: unit2 $ln" ;; esac
+done
+
+# --- re-audit round: skip_ack, tool name, agent binding ----------------------------------------
+call "$ACCX" wait_replies '{"timeout":0}' >/dev/null
+MC="$(call "$ACCX" send_message "{\"session\":\"$SID\",\"text\":\"job C\"}" | jq -r .message_id)"
+check "skip_ack false returns the ack" ack "$(call "$ACCX" wait_replies "{\"timeout\":2,\"in_reply_to\":\"$MC\",\"skip_ack\":false}" | jq -r '[.replies[].kind] | join(",")')"
+check "skip_ack must be boolean" invalid_argument "$(call "$ACCX" wait_replies '{"skip_ack":"yes"}' | jq -r .code)"
+mcp "$ACCX" '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":["list_sessions"]}}' >/dev/null
+check "non-string tool name" -32602 "$(jq -r .error.code "$B")"
+check "pair for unknown agent refused" 2 "$(python3 "$BRIDGE" pair --agent bob >/dev/null; echo $?)"
+full_pair
+check "approved client bound to the window's agent" agent "$(jq -r --arg c "$CID" '.clients[$c].agent' "$CREDO_REMOTE_BRIDGE_DIR/oauth-state.json")"
+
+cat > "$TMP/unit3.py" <<'EOF'
+import importlib.util, json, os, sys, time
+spec = importlib.util.spec_from_file_location("rb", sys.argv[1])
+rb = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(rb)
+sid = sys.argv[2]
+out = []
+def ok(name, cond):
+    out.append(("ok_" if cond else "NOK_") + name.replace(" ", "_"))
+def cfg(d):
+    os.environ["CREDO_REMOTE_BRIDGE_CONFIG_JSON"] = json.dumps(d)
+    rb.config(refresh=True)
+rb.ensure_dirs()
+# MINOR 1: every spelling of the current code is masked
+code = rb.open_pair_window(60)
+raw = code.replace("-", "")
+variants = {"dashes": code, "lower": code.lower(), "no dashes": raw,
+            "spaces": " ".join(raw[i:i + 4] for i in range(0, 16, 4)),
+            "dots": ".".join(raw[i:i + 4] for i in range(0, 16, 4)),
+            "en dash": "\u2013".join(raw[i:i + 4] for i in range(0, 16, 4)),
+            "line breaks": "\n".join(raw[i:i + 4] for i in range(0, 16, 4)),
+            "single chars": " ".join(raw.lower())}
+for k, v in variants.items():
+    ok("mask " + k, "***" in rb.mask_pair_codes("the code is " + v + " ok")
+       and raw.lower() not in rb.mask_pair_codes("x " + v).lower().replace(" ", "").replace("\n", ""))
+ok("plain words stay", rb.mask_pair_codes("this that with from") == "this that with from")
+ok("message id stays", rb.mask_pair_codes("id 0123456789abcdef") == "id 0123456789abcdef")
+p = json.load(open(os.path.join(os.environ["CREDO_REMOTE_BRIDGE_DIR"], "pair.json")))
+rb.write_json(os.path.join(os.environ["CREDO_REMOTE_BRIDGE_DIR"], "pair.json"),
+              {"closed": True, "ts": time.time() - 3600, "code_sha": p["code_sha"]})
+ok("closed window still masked", "***" in rb.mask_pair_codes(raw.lower()))
+rb.write_json(os.path.join(os.environ["CREDO_REMOTE_BRIDGE_DIR"], "pair.json"),
+              {"closed": True, "ts": time.time() - 25 * 3600, "code_sha": p["code_sha"]})
+ok("old code no longer matched exactly", rb.recent_code_sha() is None)
+# MINOR 2: an ended session in the allowlist keeps its replies
+cfg({"sessions": ["ended-session-id"]})
+r = rb.Replies()
+r.base("u3")
+r.add("ended-session-id", "late reply")
+ok("ended allowed session delivered", [i["text"] for i in r.take("u3", allowed=rb.allowed_sids([]))] == ["late reply"])
+# MINOR 4: items for one agent reach only that agent's clients
+r.add("ended-session-id", "for dot", to="dot")
+ok("other agent's client skips it", r.take("u3", allowed=None, agent="other") == [])
+ok("own agent's client gets it", [i["text"] for i in r.take("u3", allowed=None, agent="dot")] == ["for dot"])
+# NITs: reserved alias, collisions
+cfg({"agents": [{"name": "dot", "aliases": ["peer", "Nova", "Echo"]},
+                {"name": "echo", "kind": "other bot", "aliases": ["dot"]}]})
+a = rb.agents()
+ok("alias peer rejected", "peer" not in a[0]["aliases"])
+ok("alias colliding with another name dropped", "Echo" not in a[0]["aliases"] and "dot" not in a[1]["aliases"])
+ok("names still resolve", rb.agent_name("echo peer") == "echo" and rb.agent_name("nova") == "dot")
+cfg({"agents": [{"name": "peer"}]})
+ok("reserved name rejected", rb.agents()[0]["name"] == "agent")
+print("\n".join(out))
+EOF
+UNIT3="$(CREDO_REMOTE_BRIDGE_DIR="$TMP/state-unit3" python3 "$TMP/unit3.py" "$BRIDGE" "$SID" 2>"$TMP/unit3.err")"
+for ln in $UNIT3; do
+    case "$ln" in ok_*) pass=$((pass + 1)) ;; *) fail=$((fail + 1)); echo "FAIL: unit3 $ln" ;; esac
+done
+check "unit3 ran" 1 "$([ -n "$UNIT3" ] && echo 1)"
+
+# MINOR 3: builtin + global only, never the profile layer
+mkdir -p "$HOME/.claude-work/credo"
+printf 'remote:\n  bridge:\n    port: 1111\n' > "$HOME/.claude-work/credo/config"
+printf 'remote:\n  bridge:\n    port: 2222\n' > "$CREDO_GLOBAL"
+check "config ignores the profile layer" 2222 "$(env -u CREDO_REMOTE_BRIDGE_CONFIG_JSON -u CREDO_REMOTE_BRIDGE_PORT \
+    CLAUDE_CONFIG_DIR="$HOME/.claude-work" CLAUDE_PLUGIN_ROOT="$HERE/.." python3 -c '
+import importlib.util, sys
+s = importlib.util.spec_from_file_location("rb", sys.argv[1]); rb = importlib.util.module_from_spec(s); s.loader.exec_module(rb)
+print(rb.bridge_port())' "$BRIDGE")"
+: > "$CREDO_GLOBAL"
+
+# --- A1: slow handshakes from many addresses never block a verified call ------------------------
+cat > "$TMP/stall.py" <<'EOF'
+import socket, sys, time
+SIG = b"\r\n\r\n\x00\r\nQUIT\n"
+port, base, n, secs = int(sys.argv[1]), sys.argv[2], int(sys.argv[3]), float(sys.argv[4])
+per = int(sys.argv[5]) if len(sys.argv) > 5 else 4
+socks = []
+for i in range(n):
+    ip = bytes([198, 51, 100, int(base) + i // per])   # `per` connections per address
+    s = socket.create_connection(("127.0.0.1", port), timeout=5)
+    s.sendall(SIG + bytes([0x21, 0x11]) + (12).to_bytes(2, "big") + ip + bytes([127, 0, 0, 1])
+              + (40000).to_bytes(2, "big") + (443).to_bytes(2, "big"))
+    socks.append(s)          # header sent, then no TLS ClientHello: a stalled handshake
+time.sleep(0.5)
+alive = 0
+for s in socks:
+    s.setblocking(False)
+    try:
+        alive += 0 if s.recv(1) == b"" else 1
+    except BlockingIOError:
+        alive += 1
+    except OSError:
+        pass
+print(alive, flush=True)
+time.sleep(secs)
+EOF
+PORT5="$(free_port)"
+mkdir -p "$TMP/state5"
+CREDO_REMOTE_BRIDGE_DIR="$TMP/state5" python3 "$BRIDGE" import-state "$TMP/proto2.json" >/dev/null
+CREDO_REMOTE_BRIDGE_DIR="$TMP/state5" CREDO_REMOTE_BRIDGE_CERT="$C/server.crt" \
+CREDO_REMOTE_BRIDGE_KEY="$C/server.key" CREDO_REMOTE_BRIDGE_CLIENT_CA="$C/test-ca.crt" \
+CREDO_REMOTE_BRIDGE_POOL_HS=8 \
+    python3 "$BRIDGE" serve --port "$PORT5" --base-url "$BASE" 2>"$TMP/server5.log" &
+PIDS="$PIDS $!"
+for _ in $(seq 1 50); do [ -f "$TMP/state5/bridge.pid" ] && break; sleep 0.1; done
+sleep 0.3
+check "per-address cap before TLS" 4 "$(python3 "$TMP/stall.py" "$PORT5" 10 6 0 6)"
+python3 "$TMP/stall.py" "$PORT5" 20 32 4 > "$TMP/s1" &
+ST1=$!
+python3 "$TMP/stall.py" "$PORT5" 40 32 4 > "$TMP/s2" &
+ST2=$!
+sleep 1
+T0="$(date +%s%N)"
+check "verified call through a handshake flood" 200 "$(python3 "$P" ping "$PORT5" 203.0.113.50 "$CA" "$IMP_TOK" "$C/client.crt" "$C/client.key")"
+T1="$(date +%s%N)"
+check "verified call not delayed" 1 "$([ $(( (T1 - T0) / 1000000 )) -lt 2500 ] && echo 1)"
+check "second verified call through the flood" 200 "$(python3 "$P" ping "$PORT5" 203.0.113.51 "$CA" "$IMP_TOK" "$C/client.crt" "$C/client.key")"
+for _ in $(seq 1 60); do [ -s "$TMP/s1" ] && [ -s "$TMP/s2" ] && break; sleep 0.1; done
+check "handshake stage bounded" 1 "$([ $(( $(cat "$TMP/s1") + $(cat "$TMP/s2") )) -le 8 ] && echo 1)"
+wait "$ST1" "$ST2" 2>/dev/null
+
+# --- rate limit (second, plain server) ------------------------------------------------------------
+PORT2="$(free_port)"
+CREDO_REMOTE_BRIDGE_DIR="$TMP/state2" CREDO_REMOTE_BRIDGE_RATE=3 CREDO_REMOTE_BRIDGE_PROXY=0 \
+    python3 "$BRIDGE" serve --no-tls --port "$PORT2" --base-url "$BASE" 2>"$TMP/server2.log" &
+PIDS="$PIDS $!"
+for _ in $(seq 1 50); do
+    [ -f "$TMP/state2/bridge.pid" ] && break
+    sleep 0.1
+done
+codes=""
+for i in 1 2 3 4; do
+    codes="$codes $(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT2/.well-known/oauth-protected-resource")"
+done
+check "rate limit" " 200 200 200 429" "$codes"
+
+echo "test-credo-remote-bridge: $pass passed, $fail failed"
+[ "$fail" -eq 0 ]

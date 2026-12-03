@@ -403,6 +403,49 @@ remote:
   # likely away: the session runs autonomously (not paused), or the owner typed nothing in
   # it for this many minutes; 0 = always mirror. Replies to the app are always mirrored.
   mirror_idle_minutes: 10
+  # Remote agent bridge (/credo:peer-remote, scripts/credo-remote-bridge.py): an MCP server
+  # that lets a cloud agent (e.g. a ChatGPT agent) talk to the local sessions like a credo
+  # peer. Off until /credo:peer-remote start; then it starts with every session
+  # (SessionStart) until stop. Same layers as above: a project config is never read.
+  bridge:
+    # local port (127.0.0.1 only; Tailscale Funnel forwards public port 443 to it in raw
+    # TCP mode, the bridge terminates TLS itself and checks OpenAI's client certificate)
+    port: 48620
+    # the remote agent(s) and how sessions address them: name (canonical, e.g. "dot"),
+    # kind (e.g. "ChatGPT dot") and aliases; matched case-insensitively, also with a
+    # trailing "peer" ("tell Nova ...", "tell dot peer ..."). Empty = one agent "agent".
+    # Example (global config ~/.claude/credo/config; the bridge never reads the profile or
+    # project layer):
+    #   agents:
+    #     - name: dot
+    #       kind: ChatGPT dot
+    #       aliases: [Nova]
+    agents: []
+    # public host name; empty = this device's Tailscale name (tailscale status)
+    host: ""
+    # which sessions the agent may see and message: "all" (default), or a list of session
+    # ids or full names (captions are not accepted: they are not unique)
+    sessions: all
+    # parts of the session name the agent sees (they reach the agent's provider); drop
+    # entries to hide them. The session caption and short id are always shown.
+    name_fields: [harness, network, device, user, profile]
+    # network label in the name; empty = the LAN relay's bound network, if any
+    network: ""
+    # requests per minute per client address without an OpenAI client certificate (the
+    # OAuth endpoints are also capped at 30); verified agent calls have their own budget
+    rate_per_minute: 120
+    # switch the bridge and Funnel off after this many minutes without an agent call;
+    # 0 = never (default)
+    idle_off_minutes: 0
+    # Funnel sends a PROXY protocol v2 header with the real client address (start sets
+    # --proxy-protocol=2); connections without it are refused
+    proxy_protocol: true
+    # allowed OAuth redirect URIs as regexes (full match); empty = ChatGPT's connector
+    # callbacks https://chatgpt.com/connector/oauth/<id> and .../connector_platform_oauth_redirect
+    redirect_patterns: []
+    # true: /token also requires OpenAI's client certificate (enable once the audit log shows
+    # "mtls": true on token events)
+    mtls_token: false
 
 # --- self-restart plugin update allowlist (/credo:self-restart run --update) --
 # Which plugins `run --update` may update before the session restarts. A mapping
