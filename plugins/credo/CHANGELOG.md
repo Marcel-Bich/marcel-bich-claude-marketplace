@@ -6,6 +6,14 @@ Changelog of the credo plugin. Newest first. Months group releases; no day dates
 
 ### v0.94
 
+#### v0.94.2
+
+##### Fixed
+
+- Remote bridge: a client's read position now starts at the client's creation
+  (registration or `import-state`), not at its first `wait_replies` call, so a message
+  queued between pairing/import and the agent's first call is no longer lost.
+
 #### v0.94.1
 
 ##### Fixed
