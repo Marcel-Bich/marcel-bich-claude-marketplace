@@ -1095,7 +1095,7 @@ check "fingerprint unchanged" "$FP1" "$(stb sign-setup | grep -m1 'fingerprint:'
 touch "$ST/enabled"
 SCTX="$(stb context --session "$SID")"
 has "context stamp on" "Messages you post are stamped automatically in the owner's name (credo-order signature) - do not add markers or signatures yourself" "$SCTX"
-has "context own prefix first configured" "start the text with [eigene Anfrage] to send it as your own request instead" "$SCTX"
+has "context own prefix first configured" "start the text with [own request] to send it as your own request instead" "$SCTX"
 hasnt "context stamp on no key hint" "may refuse unsigned" "$SCTX"
 has "context sign off" "may refuse unsigned orders" "$(CREDO_REMOTE_BRIDGE_DIR="$ST" CREDO_REMOTE_BRIDGE_CONFIG_JSON='{"sessions":"all","sign":"off","agents":[{"name":"Nova"}]}' python3 "$BRIDGE" context --session "$SID")"
 

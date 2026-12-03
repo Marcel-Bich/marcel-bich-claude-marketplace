@@ -459,7 +459,7 @@ remote:
     # text prefixes (case-insensitive, at the very start) that mark a message as the
     # sender's own request instead of the owner's: agent -> session (envelope note) and
     # session -> agent (stamp kind: agent-request)
-    own_request_prefixes: ["[eigene Anfrage", "[own request"]
+    own_request_prefixes: ["[own request", "[eigene Anfrage"]
 
 # --- self-restart plugin update allowlist (/credo:self-restart run --update) --
 # Which plugins `run --update` may update before the session restarts. A mapping
