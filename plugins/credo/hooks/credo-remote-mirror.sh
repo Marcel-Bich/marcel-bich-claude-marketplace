@@ -18,6 +18,8 @@
 #               the end of the previous code block, the last 4000 characters from a line
 #               start, context_cut when shorter);
 #               a blocker event carries its Blocker line and the lines below it the same way
+# stop also captures replies for the remote agent bridge (item #224, see bridge_capture),
+# independent of remote.mirror_command.
 # The hook prints no decision, never blocks or changes a tool call, and always exits 0.
 # The sink runs in the background (fire-and-forget) with a timeout and its output
 # discarded; the event arrives on its stdin. Dedup state per session (sent Ask ids, Q and
@@ -470,6 +472,61 @@ owner_present() {
     [ $((now - last)) -lt $((mins * 60)) ]
 }
 
+# --- remote bridge reply capture (credo item #224) ----------------------------------------
+# Independent of remote.mirror_command. credo-remote-bridge.py send_message records a random
+# message id in $BRIDGE_DIR/pending/<session id> and puts "[credo-bridge <id>]" right after
+# the framing line of the external peer envelope. When the last prompt of this turn is such
+# an envelope with a pending id and an assistant text answered it, the final reply text is
+# masked (credo-remote-mirror-redact.jq, fail-closed) and dropped into $BRIDGE_DIR/inbox/,
+# where the bridge serves it through wait_replies. The id is removed from pending, so a turn
+# is captured once. A forged marker without a pending id is ignored.
+BRIDGE_DIR="${CREDO_REMOTE_BRIDGE_DIR:-$HOME/.claude/credo/remote-bridge}"
+BRIDGE_PROG='
+    def text_of: if type == "string" then .
+                 elif type == "array" then [.[] | select(.type? == "text") | .text] | join("\n")
+                 else "" end;
+    def has_text: (.message.content | type) == "array"
+                  and ([.message.content[] | select(.type == "text")] | length) > 0;
+    def user_prompt: .type == "user" and (.isMeta != true)
+                     and ((.message.content | type) == "string"
+                          or ((.message.content | type) == "array"
+                              and ([.message.content[] | select(.type == "tool_result")] | length == 0)));
+    . as $e
+    | ([range(0; $e | length) | select($e[.] | user_prompt)] | last) as $p
+    | ([range(0; $e | length) | select($e[.].type == "assistant" and ($e[.] | has_text))] | last) as $a
+    | if $p == null or $a == null or $a < $p then {id: "", text: ""}
+      else ($e[$p].message.content | text_of) as $pt
+      | {id: (($pt | capture("^\\s*<cross-session-message[^>]*>\\s*External peer text\\.[^\n]*\n\\[credo-bridge (?<id>[0-9a-f]{16})\\]") | .id) // ""),
+         text: ($e[$a].message.content | text_of)}
+      end'
+
+bridge_capture() {
+    local pend="$BRIDGE_DIR/pending/$SID" tpath sum id text out f
+    [ -s "$pend" ] || return 0
+    tpath="$(printf '%s' "$INPUT" | jq -r '.transcript_path // empty' 2>/dev/null)"
+    [ -n "$tpath" ] && [ -f "$tpath" ] || return 0
+    sum="$(transcript_tail "$tpath" | jq -c -s "$BRIDGE_PROG" 2>/dev/null)"
+    [ -n "$sum" ] || sum="$(transcript_tail "$tpath" | jq -R -s -c '[split("\n")[] | fromjson?]' 2>/dev/null \
+        | jq -c "$BRIDGE_PROG" 2>/dev/null)"
+    id="$(printf '%s' "$sum" | jq -r '.id // empty' 2>/dev/null)"
+    case "$id" in ""|*[!0-9a-f]*) return 0 ;; esac
+    grep -q "^$id	" "$pend" 2>/dev/null || return 0
+    text="$(printf '%s' "$INPUT" | jq -c '.last_assistant_message // "" | strings' 2>/dev/null)"
+    [ -n "$text" ] && [ "$text" != '""' ] || text="$(printf '%s' "$sum" | jq -c '.text // ""' 2>/dev/null)"
+    [ -n "$text" ] && [ "$text" != '""' ] || return 0
+    out="$(jq -n -c --arg s "$SID" --arg id "$id" --argjson text "$text" \
+        --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+        '{event: {type: "bridge_reply", session_id: $s, chat_id: $id, ts: $t, text: $text}}' 2>/dev/null \
+        | jq -c -f "$HOOK_DIR/credo-remote-mirror-redact.jq" 2>/dev/null)"
+    [ -n "$out" ] || return 0
+    mkdir -p "$BRIDGE_DIR/inbox" 2>/dev/null || return 0
+    f="$BRIDGE_DIR/inbox/$(date +%s%N)-$id.json"
+    ( umask 077; printf '%s\n' "$out" > "$f.tmp" ) 2>/dev/null && mv -f "$f.tmp" "$f" 2>/dev/null || return 0
+    grep -v "^$id	" "$pend" > "$pend.tmp" 2>/dev/null
+    mv -f "$pend.tmp" "$pend" 2>/dev/null
+    return 0
+}
+
 main() {
     case "$MODE" in
         ask|permission|stop) ;;
@@ -478,6 +535,10 @@ main() {
     INPUT="$(cat 2>/dev/null || true)"
     [ -n "$INPUT" ] || return 0
     command -v jq >/dev/null 2>&1 || return 0
+    if [ "$MODE" = stop ] && [ -d "$BRIDGE_DIR/pending" ]; then
+        SID="$(printf '%s' "$INPUT" | jq -r '.session_id // empty' 2>/dev/null)"
+        valid_sid "$SID" && bridge_capture
+    fi
     mirror_maybe_on || return 0
     CMD="$(mirror_command)" || return 0
     [ -n "${CMD//[[:space:]]/}" ] || return 0
