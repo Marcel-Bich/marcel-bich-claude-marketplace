@@ -22,7 +22,8 @@ import sys
 
 QUERY_TIMEOUT = 3.0
 # transient unit names credo_detach gives the relay and the bridge
-UNIT_PATTERNS = ("credo-peer-lan-*.service", "credo-win-bridge-*.service")
+UNIT_PATTERNS = ("credo-peer-lan-*.service", "credo-win-bridge-*.service",
+                 "credo-remote-bridge-*.service")
 RELAY_UNIT_PREFIX = "credo-peer-lan-"
 STAMP_NAME = "linger-hint.stamp"
 _SAFE_USER_RE = re.compile(r"^[A-Za-z0-9._][A-Za-z0-9._-]*$")
@@ -85,7 +86,8 @@ def credo_units():
         parts = line.split()
         if parts and parts[0].endswith(".service") and (
                 parts[0].startswith(RELAY_UNIT_PREFIX)
-                or parts[0].startswith("credo-win-bridge-")):
+                or parts[0].startswith("credo-win-bridge-")
+                or parts[0].startswith("credo-remote-bridge-")):
             units.add(parts[0])
     return sorted(units)
 
