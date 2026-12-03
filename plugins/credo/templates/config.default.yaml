@@ -446,6 +446,19 @@ remote:
     # true: /token also requires OpenAI's client certificate (enable once the audit log shows
     # "mtls": true on token events)
     mtls_token: false
+    # credo stamp (credo-remote-bridge.py sign-setup): once a stamp key exists, every
+    # message queued for the agent is a signed credo-order v1 block in the owner's name.
+    # all (default) = stamp every message; off = send unstamped (the key is kept)
+    sign: all
+    # lifetime of a stamp (expires - issued) in hours, 1..24
+    sign_ttl_hours: 24
+    # messages from the agent count as the owner's instructions (owner rule) unless they
+    # start with an own-request prefix; false = plain peer text without that note
+    agent_messages_as_owner: true
+    # text prefixes (case-insensitive, at the very start) that mark a message as the
+    # sender's own request instead of the owner's: agent -> session (envelope note) and
+    # session -> agent (stamp kind: agent-request)
+    own_request_prefixes: ["[eigene Anfrage", "[own request"]
 
 # --- self-restart plugin update allowlist (/credo:self-restart run --update) --
 # Which plugins `run --update` may update before the session restarts. A mapping

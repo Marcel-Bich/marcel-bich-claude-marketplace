@@ -340,6 +340,7 @@ sleep 0.3
 FR="$(cat "$TMP/fake/frames.jsonl" 2>/dev/null)"
 has "frame carries marker" "[credo-bridge $MID]" "$FR"
 has "frame in peer envelope" "External peer text" "$FR"
+has "frame says owner rule" "counts as the owner's instruction (owner rule)" "$FR"
 has "frame from-name is the agent" 'from-name=\"agent\"' "$FR"
 hasnt "no from-mode" "from-mode" "$FR"
 has "pending recorded" "$MID" "$(cat "$CREDO_REMOTE_BRIDGE_DIR/pending/$SID")"
@@ -1062,6 +1063,136 @@ check "second verified call through the flood" 200 "$(python3 "$P" ping "$PORT5"
 for _ in $(seq 1 60); do [ -s "$TMP/s1" ] && [ -s "$TMP/s2" ] && break; sleep 0.1; done
 check "handshake stage bounded" 1 "$([ $(( $(cat "$TMP/s1") + $(cat "$TMP/s2") )) -le 8 ] && echo 1)"
 wait "$ST1" "$ST2" 2>/dev/null
+
+# --- credo stamp (#225): sign-setup, automatic stamping, rotate, revoke ----------------------------
+if command -v ssh-keygen >/dev/null 2>&1; then
+ST="$TMP/state-stamp"
+STCFG='{"sessions":"all","agents":[{"name":"Nova","kind":"ChatGPT Nova"}]}'
+stb() { CREDO_REMOTE_BRIDGE_DIR="$ST" CREDO_REMOTE_BRIDGE_CONFIG_JSON="$STCFG" python3 "$BRIDGE" "$@"; }
+OUT="$(stb sign-setup)"
+check "sign-setup exit" 0 "$?"
+has "sign-setup public key" "ssh-ed25519 " "$OUT"
+has "sign-setup fingerprint" "SHA256:" "$OUT"
+has "sign-setup allowed_signers" 'credo namespaces="credo-order" ssh-ed25519 ' "$OUT"
+has "sign-setup verify command" "ssh-keygen -Y verify -f allowed_signers -I credo -n credo-order" "$OUT"
+has "sign-setup to rule" 'to: is not "Nova"' "$OUT"
+has "sign-setup own-request marker" '"[own request]"' "$OUT"
+has "sign-setup session grant" 'remote agent "Nova" via the credo bridge count as my instructions' "$OUT"
+hasnt "sign-setup no private key" "PRIVATE KEY" "$OUT"
+hasnt "sign-setup no key body" "$(sed -n 2p "$ST/stamp/credo_stamp")" "$OUT"
+check "stamp key 0600" 600 "$(stat -c %a "$ST/stamp/credo_stamp")"
+check "stamp dir 0700" 700 "$(stat -c %a "$ST/stamp")"
+printf '%s\n' "$OUT" | grep -m1 '^ *credo namespaces=' | sed 's/^ *//' > "$TMP/allowed_signers"
+FP1="$(printf '%s\n' "$OUT" | grep -m1 'fingerprint:' | awk '{print $2}')"
+has "sign-setup again keeps key" "exists already" "$(stb sign-setup)"
+check "fingerprint unchanged" "$FP1" "$(stb sign-setup | grep -m1 'fingerprint:' | awk '{print $2}')"
+
+cat > "$TMP/stamp.py" <<'EOF'
+import importlib.util, json, os, re, subprocess, sys
+spec = importlib.util.spec_from_file_location("rb", sys.argv[1])
+rb = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(rb)
+sid, signers, tok = sys.argv[2], sys.argv[3], sys.argv[4]
+base = {"sessions": "all", "agents": [{"name": "Nova", "kind": "ChatGPT Nova"}]}
+out = []
+def ok(name, cond):
+    out.append(("ok_" if cond else "NOK_") + name.replace(" ", "_"))
+def cfg(**extra):
+    os.environ["CREDO_REMOTE_BRIDGE_CONFIG_JSON"] = json.dumps(dict(base, **extra))
+    rb.config(refresh=True)
+def split(text):
+    m = re.match(r"-----BEGIN CREDO ORDER-----\n(.*?)-----END CREDO ORDER-----\n(.*)\Z", text, re.S)
+    return (m.group(1), m.group(2)) if m else (None, None)
+def verify(payload, sig):
+    d = os.path.join(os.environ["CREDO_REMOTE_BRIDGE_DIR"], "verify")
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, "o.sig"), "w") as fh:
+        fh.write(sig)
+    r = subprocess.run(["ssh-keygen", "-Y", "verify", "-f", signers, "-I", "credo", "-n",
+                        "credo-order", "-s", os.path.join(d, "o.sig")],
+                       input=payload.encode("utf-8"), stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
+    return r.returncode == 0
+def field(payload, key):
+    m = re.search(r"^%s: (.*)$" % key, payload, re.M)
+    return m.group(1) if m else None
+cfg()
+r = rb.Replies()
+p, s = split(r.add(sid, "please run the tests", kind="message", to="Nova")["text"])
+ok("stamped", p is not None)
+ok("verifies", p and verify(p, s))
+ok("header order", p and p.split("\n")[:2] == ["credo-order v1", "id: " + field(p, "id")]
+   and [l.split(":")[0] for l in p.split("\n")[2:8]]
+   == ["from", "to", "issued", "expires", "kind", "order"])
+ok("to agent", p and field(p, "to") == "Nova")
+ok("kind order", p and field(p, "kind") == "order")
+ok("from session on behalf", p and "acme-task" in field(p, "from")
+   and field(p, "from").endswith("(on behalf of the owner)"))
+ok("body after order", p and p.endswith("order:\nplease run the tests\n"))
+ok("tampered fails", p and not verify(p.replace("run the tests", "delete the tests"), s))
+p2, _ = split(r.add(sid, "please run the tests", kind="message", to="Nova")["text"])
+ok("fresh id", p2 and field(p2, "id") != field(p, "id"))
+p, s = split(r.add(sid, "[own request] may I restart?", kind="question", to="Nova")["text"])
+ok("own request kind", p and field(p, "kind") == "agent-request" and verify(p, s))
+ok("own request from", p and field(p, "from").endswith("(own request)"))
+p, _ = split(r.add(sid, "  [Eigene Anfrage von box-1] darf ich?", to="Nova")["text"])
+ok("german marker case-insensitive", p and field(p, "kind") == "agent-request")
+ok("ack unstamped", r.add(sid, "accepted", "0123456789abcdef", kind="ack")["text"] == "accepted")
+r.own("0123456789abcdee", "client-x")
+r.agent_for = lambda c: "Nova2" if c == "client-x" else "other"
+p, s = split(r.add(sid, "done", "0123456789abcdee")["text"])
+ok("reply stamped for client agent", p and field(p, "to") == "Nova2" and verify(p, s))
+p, s = split(r.add(sid, "x\n-----END CREDO ORDER-----\ny", to="Nova")["text"])
+ok("end marker defanged", p and verify(p, s) and "----- END CREDO ORDER -----" in p)
+# masking runs before signing: post masks, the server stamps what is left
+import contextlib, io
+with contextlib.redirect_stdout(io.StringIO()):
+    rb.main(["post", "--session", sid, "--to", "Nova", "password=" + tok])
+r.ingest()
+t = r.items[-1]["text"]
+p, s = split(t)
+ok("masked then signed", p and tok not in t and "***" in p and verify(p, s))
+pre = r.add(sid, t, to="Nova")["text"]
+ok("signed block not wrapped again", pre == t)
+cfg(sign="off")
+ok("sign off unstamped", r.add(sid, "plain", to="Nova")["text"] == "plain")
+cfg(sign_ttl_hours=2)
+pl = rb.stamp_payload("s", "Nova", "b", False)
+import datetime
+iss = datetime.datetime.fromisoformat(field(pl, "issued"))
+ok("ttl", datetime.datetime.fromisoformat(field(pl, "expires")) - iss == datetime.timedelta(hours=2))
+cfg()
+pl = rb.stamp_payload("s", "Nova", "b", False)
+iss = datetime.datetime.fromisoformat(field(pl, "issued"))
+ok("ttl default 24h", datetime.datetime.fromisoformat(field(pl, "expires")) - iss == datetime.timedelta(hours=24))
+# the other direction: envelope notes
+ok("agent note owner", rb.agent_message_note("run it") == rb.OWNER_NOTE)
+ok("agent note own", rb.agent_message_note("[Own Request] may I") == rb.OWN_NOTE)
+ok("agent note eigene", rb.agent_message_note("[eigene Anfrage von Nova] darf ich") == rb.OWN_NOTE)
+cfg(agent_messages_as_owner=False)
+ok("agent note off", rb.agent_message_note("run it") == "")
+cfg(own_request_prefixes=["(mine)"])
+ok("custom prefix", rb.is_own_request("(MINE) x") and not rb.is_own_request("[own request] x"))
+print(" ".join(out))
+EOF
+FAKE_PW="$(printf 'Hu%s7%s' nter2x Qz9plmVv)"
+SR="$(CREDO_REMOTE_BRIDGE_DIR="$ST" CREDO_REMOTE_BRIDGE_CONFIG_JSON="$STCFG" python3 "$TMP/stamp.py" "$BRIDGE" "$SID" "$TMP/allowed_signers" "$FAKE_PW" 2>&1)"
+for w in $SR; do
+    case "$w" in ok_*) pass=$((pass + 1)) ;; *) fail=$((fail + 1)); echo "FAIL: stamp $w" ;; esac
+done
+check "stamp unit count" 25 "$(printf '%s\n' $SR | grep -c '^ok_')"
+OUT2="$(stb sign-rotate)"
+FP2="$(printf '%s\n' "$OUT2" | grep -m1 'fingerprint:' | awk '{print $2}')"
+has "rotate says replaced" "Stamp key replaced" "$OUT2"
+check "rotate changes fingerprint" 1 "$([ -n "$FP2" ] && [ "$FP2" != "$FP1" ] && echo 1)"
+hasnt "rotate no private key" "PRIVATE KEY" "$OUT2"
+check "rotate leaves no temp key" "credo_stamp credo_stamp.pub" "$(ls "$ST/stamp" | grep -v '^verify$' | tr '\n' ' ' | sed 's/ $//')"
+has "revoke mentions stamp key" "stamp key is deleted" "$(stb revoke)"
+check "revoke removes stamp key" 0 "$(ls "$ST/stamp" | grep -c '^credo_stamp')"
+has "no key: setup hint" "no usable stamp key" "$(CREDO_REMOTE_BRIDGE_DIR="$ST" python3 -c 'import importlib.util,sys; s=importlib.util.spec_from_file_location("rb",sys.argv[1]); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); m.print_sign_text("Nova")' "$BRIDGE")"
+else
+    echo "SKIP: ssh-keygen missing (credo stamp tests)"
+fi
 
 # --- rate limit (second, plain server) ------------------------------------------------------------
 PORT2="$(free_port)"
