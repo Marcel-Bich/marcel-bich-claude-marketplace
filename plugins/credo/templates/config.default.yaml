@@ -413,19 +413,29 @@ remote:
     port: 48620
     # public host name; empty = this device's Tailscale name (tailscale status)
     host: ""
-    # which sessions the agent may see and message: "all", or a list of session ids,
-    # session captions or full names
+    # which sessions the agent may see and message: "all" (default), or a list of session
+    # ids or full names (captions are not accepted: they are not unique)
     sessions: all
     # parts of the session name the agent sees (they reach the agent's provider); drop
     # entries to hide them. The session caption and short id are always shown.
     name_fields: [harness, network, device, user, profile]
     # network label in the name; empty = the LAN relay's bound network, if any
     network: ""
-    # requests per minute (all endpoints together; the OAuth endpoints are also capped at 30)
+    # requests per minute per client address without an OpenAI client certificate (the
+    # OAuth endpoints are also capped at 30); verified agent calls have their own budget
     rate_per_minute: 120
     # switch the bridge and Funnel off after this many minutes without an agent call;
     # 0 = never (default)
     idle_off_minutes: 0
+    # Funnel sends a PROXY protocol v2 header with the real client address (start sets
+    # --proxy-protocol=2); connections without it are refused
+    proxy_protocol: true
+    # allowed OAuth redirect URIs as regexes (full match); empty = ChatGPT's connector
+    # callbacks https://chatgpt.com/connector/oauth/<id> and .../connector_platform_oauth_redirect
+    redirect_patterns: []
+    # true: /token also requires OpenAI's client certificate (enable once the audit log shows
+    # "mtls": true on token events)
+    mtls_token: false
 
 # --- self-restart plugin update allowlist (/credo:self-restart run --update) --
 # Which plugins `run --update` may update before the session restarts. A mapping

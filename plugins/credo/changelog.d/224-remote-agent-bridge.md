@@ -13,3 +13,11 @@ bump: minor
   alerts, `revoke`, `import-state`, autostart on session start, optional idle switch-off
   and an optional private GitHub wake channel. Replies are captured by the Stop hook and
   masked. `/credo:setup` offers it as an optional step; config under `remote.bridge.*`.
+
+### Security
+
+- Remote bridge hardening: PROXY protocol v2 from Funnel for per-address rate limits and
+  connection caps, separate pools and budget for verified OpenAI connections, absolute
+  request deadlines, one approval and at most 3 registrations per pairing window, pairing
+  codes masked in replies, exact ChatGPT callback URIs, per-client reply isolation,
+  resource-bound tokens, locked token store, verified kill switch.

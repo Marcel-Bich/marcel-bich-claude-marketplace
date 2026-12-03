@@ -479,7 +479,9 @@ owner_present() {
 # an envelope with a pending id and an assistant text answered it, the final reply text is
 # masked (credo-remote-mirror-redact.jq, fail-closed) and dropped into $BRIDGE_DIR/inbox/,
 # where the bridge serves it through wait_replies. The id is removed from pending, so a turn
-# is captured once. A forged marker without a pending id is ignored.
+# is captured once. A forged marker without a pending id is ignored, and so is a bridge
+# message injected mid-turn (only a turn the bridge message started is captured). Anything
+# shaped like a pairing code (XXXX-XXXX-XXXX-XXXX) is masked before it leaves.
 BRIDGE_DIR="${CREDO_REMOTE_BRIDGE_DIR:-$HOME/.claude/credo/remote-bridge}"
 BRIDGE_PROG='
     def text_of: if type == "string" then .
@@ -491,10 +493,21 @@ BRIDGE_PROG='
                      and ((.message.content | type) == "string"
                           or ((.message.content | type) == "array"
                               and ([.message.content[] | select(.type == "tool_result")] | length == 0)));
+    def has_tool_use: (.message.content | type) == "array"
+                      and ([.message.content[] | select(.type? == "tool_use")] | length) > 0;
     . as $e
     | ([range(0; $e | length) | select($e[.] | user_prompt)] | last) as $p
     | ([range(0; $e | length) | select($e[.].type == "assistant" and ($e[.] | has_text))] | last) as $a
-    | if $p == null or $a == null or $a < $p then {id: "", text: ""}
+    # the bridge message must have started the turn: the entry before it (assistant or a
+    # non-meta user entry) is none or a finished assistant answer (no tool_use). A message
+    # injected mid-turn follows a tool call or tool result; then the final text answers the
+    # owner, not the bridge, and nothing is captured.
+    | (if $p == null then null
+       else ([range(0; $p) | select($e[.].type == "assistant"
+                                    or ($e[.].type == "user" and $e[.].isMeta != true))] | last)
+       end) as $q
+    | ($q == null or ($e[$q].type == "assistant" and ($e[$q] | has_tool_use | not))) as $start
+    | if $p == null or $a == null or $a < $p or ($start | not) then {id: "", text: ""}
       else ($e[$p].message.content | text_of) as $pt
       | {id: (($pt | capture("^\\s*<cross-session-message[^>]*>\\s*External peer text\\.[^\n]*\n\\[credo-bridge (?<id>[0-9a-f]{16})\\]") | .id) // ""),
          text: ($e[$a].message.content | text_of)}
@@ -516,7 +529,8 @@ bridge_capture() {
     [ -n "$text" ] && [ "$text" != '""' ] || return 0
     out="$(jq -n -c --arg s "$SID" --arg id "$id" --argjson text "$text" \
         --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-        '{event: {type: "bridge_reply", session_id: $s, chat_id: $id, ts: $t, text: $text}}' 2>/dev/null \
+        '{event: {type: "bridge_reply", session_id: $s, chat_id: $id, ts: $t,
+                  text: ($text | gsub("[0-9A-Z]{4}(-[0-9A-Z]{4}){3}"; "***"))}}' 2>/dev/null \
         | jq -c -f "$HOOK_DIR/credo-remote-mirror-redact.jq" 2>/dev/null)"
     [ -n "$out" ] || return 0
     mkdir -p "$BRIDGE_DIR/inbox" 2>/dev/null || return 0
