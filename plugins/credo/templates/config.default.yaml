@@ -411,6 +411,16 @@ remote:
     # local port (127.0.0.1 only; Tailscale Funnel forwards public port 443 to it in raw
     # TCP mode, the bridge terminates TLS itself and checks OpenAI's client certificate)
     port: 48620
+    # the remote agent(s) and how sessions address them: name (canonical, e.g. "dot"),
+    # kind (e.g. "ChatGPT dot") and aliases; matched case-insensitively, also with a
+    # trailing "peer" ("tell Nova ...", "tell dot peer ..."). Empty = one agent "agent".
+    # Example (global config ~/.claude/credo/config; the bridge never reads the profile or
+    # project layer):
+    #   agents:
+    #     - name: dot
+    #       kind: ChatGPT dot
+    #       aliases: [Nova]
+    agents: []
     # public host name; empty = this device's Tailscale name (tailscale status)
     host: ""
     # which sessions the agent may see and message: "all" (default), or a list of session

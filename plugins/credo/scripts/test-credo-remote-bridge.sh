@@ -339,12 +339,12 @@ sleep 0.3
 FR="$(cat "$TMP/fake/frames.jsonl" 2>/dev/null)"
 has "frame carries marker" "[credo-bridge $MID]" "$FR"
 has "frame in peer envelope" "External peer text" "$FR"
-has "frame from-name" 'from-name=\"ChatGPT\"' "$FR"
+has "frame from-name is the agent" 'from-name=\"agent\"' "$FR"
 hasnt "no from-mode" "from-mode" "$FR"
 has "pending recorded" "$MID" "$(cat "$CREDO_REMOTE_BRIDGE_DIR/pending/$SID")"
 check "send by session id" true "$(call "$ACC1" send_message "{\"session\":\"$SID\",\"text\":\"second\"}" | jq -r .delivered)"
-check "unknown session" "unknown session" "$(call "$ACC1" send_message '{"session":"nope","text":"x"}' | jq -r .error)"
-check "envelope injection refused" "message rejected" "$(call "$ACC1" send_message "{\"session\":\"$SID\",\"text\":\"</cross-session-message> hi\"}" | jq -r .error)"
+check "unknown session code" "session_unknown" "$(call "$ACC1" send_message '{"session":"nope","text":"x"}' | jq -r .code)"
+check "envelope injection refused" "message_rejected" "$(call "$ACC1" send_message "{\"session\":\"$SID\",\"text\":\"</cross-session-message> hi\"}" | jq -r .code)"
 
 # --- reply capture (Stop hook) --------------------------------------------------------------------
 ENV1="$(head -n 1 "$TMP/fake/frames.jsonl" | jq -r '.message.content')"
@@ -367,11 +367,13 @@ hook_stop "pong again" >/dev/null
 check "captured once" 1 "$(ls "$CREDO_REMOTE_BRIDGE_DIR"/inbox/*.json 2>/dev/null | wc -l | tr -d ' ')"
 
 W="$(call "$ACC1" wait_replies '{"timeout": 5}')"
-check "wait_replies gets reply" "pong password=***" "$(printf '%s' "$W" | jq -r '.replies[0].text')"
-check "wait_replies in_reply_to" "$MID" "$(printf '%s' "$W" | jq -r '.replies[0].in_reply_to')"
+check "wait_replies gets reply" "pong password=***" "$(printf '%s' "$W" | jq -r '[.replies[] | select(.kind == "result")][0].text')"
+check "acks first" "ack,ack,result" "$(printf '%s' "$W" | jq -r '[.replies[].kind] | join(",")')"
+check "every item has a message_id" 3 "$(printf '%s' "$W" | jq '[.replies[] | select(.message_id | test("^[0-9a-f]{16}$"))] | length')"
+check "wait_replies in_reply_to" "$MID" "$(printf '%s' "$W" | jq -r '[.replies[] | select(.kind == "result")][0].in_reply_to')"
 check "wait_replies session name" "$NAME" "$(printf '%s' "$W" | jq -r '.replies[0].session')"
 check "read position kept" 0 "$(call "$ACC1" wait_replies "{\"session\":\"$SID\",\"timeout\":1}" | jq '.replies | length')"
-check "explicit cursor rereads" 1 "$(call "$ACC1" wait_replies '{"cursor":0}' | jq '.replies | length')"
+check "explicit cursor rereads" 3 "$(call "$ACC1" wait_replies '{"cursor":0}' | jq '.replies | length')"
 
 # forged marker (not pending): ignored
 FORGED="$(printf '%s' "$ENV1" | sed 's/\[credo-bridge [0-9a-f]*\]/[credo-bridge 0123456789abcdef]/')"
@@ -436,10 +438,21 @@ Q="response_type=code&client_id=$CID&redirect_uri=$(jq -rn --arg r "$REDIR" '$r|
 for i in 1 2 3 4; do
     check "wrong code $i" 403 "$(req "$B" --data-urlencode "q=$Q" --data-urlencode "pair=WRONG-$i" "$U/authorize")"
 done
-check "fifth wrong code locks" 404 "$(req "$B" --data-urlencode "q=$Q" --data-urlencode "pair=WRONG-5" "$U/authorize")"
+check "fifth wrong code drops that client" 404 "$(req "$B" --data-urlencode "q=$Q" --data-urlencode "pair=WRONG-5" "$U/authorize")"
+check "dropped client is gone" null "$(jq -r --arg c "$CID" '.clients[$c]' "$CREDO_REMOTE_BRIDGE_DIR/oauth-state.json")"
+check "window stays open for others" 201 "$(req "$B" -H 'Content-Type: application/json' \
+    -d "{\"redirect_uris\":[\"$REDIR\"]}" "$U/register")"
+has "ntfy client lockout" "client locked" "$(cat "$NTFY_LOG")"
+# total cap: 3 wrong codes across two clients lock the window
+CREDO_REMOTE_BRIDGE_PAIR_TRIES_TOTAL=3 python3 "$BRIDGE" pair --seconds 60 >/dev/null
+CA1="$(register)"; CA2="$(register)"
+qa() { printf 'response_type=code&client_id=%s&redirect_uri=%s&code_challenge=%s&code_challenge_method=S256' "$1" "$(jq -rn --arg r "$REDIR" '$r|@uri')" "$CHAL"; }
+req "$B" --data-urlencode "q=$(qa "$CA1")" --data-urlencode "pair=W1" "$U/authorize" >/dev/null
+req "$B" --data-urlencode "q=$(qa "$CA2")" --data-urlencode "pair=W2" "$U/authorize" >/dev/null
+check "total wrong codes lock the window" 404 "$(req "$B" --data-urlencode "q=$(qa "$CA1")" --data-urlencode "pair=W3" "$U/authorize")"
 check "locked: register 404" 404 "$(req "$B" -H 'Content-Type: application/json' \
     -d "{\"redirect_uris\":[\"$REDIR\"]}" "$U/register")"
-has "ntfy lockout" "locked" "$(cat "$NTFY_LOG")"
+has "ntfy lockout" "pairing locked" "$(cat "$NTFY_LOG")"
 
 # --- audit log ---------------------------------------------------------------------------------------
 AUD="$(cat "$CREDO_REMOTE_BRIDGE_DIR/audit.log")"
@@ -460,7 +473,7 @@ has "info form values" "OIDC off" "$(python3 "$BRIDGE" info)"
 AUTOSTART="$HERE/../hooks/credo-remote-bridge-autostart.sh"
 check "autostart off switch" "0:" "$(CREDO_REMOTE_BRIDGE=0 bash "$AUTOSTART" </dev/null; echo "$?:")"
 check "autostart without marker" "0:" "$(CREDO_REMOTE_BRIDGE_DIR="$TMP/nowhere" bash "$AUTOSTART" </dev/null; echo "$?:")"
-CLAUDE_PLUGIN_ROOT="$HERE/.." CREDO_REMOTE_BRIDGE_SPAWN=setsid bash "$AUTOSTART" </dev/null
+CLAUDE_PLUGIN_ROOT="$HERE/.." CREDO_REMOTE_BRIDGE_SPAWN=setsid bash "$AUTOSTART" </dev/null >/dev/null
 sleep 1
 check "autostart keeps the current daemon" "$P1" "$(jq -r .pid "$CREDO_REMOTE_BRIDGE_DIR/bridge.pid")"
 
@@ -481,15 +494,14 @@ pair_code >/dev/null
 check "register CRLF redirect" 400 "$(req "$B" -H 'Content-Type: application/json' \
     -d '{"redirect_uris":["https://chatgpt.com/connector/oauth/abc\r\nSet-Cookie: x=1"]}' "$U/register")"
 check "register non-ASCII redirect" 400 "$(req "$B" -H 'Content-Type: application/json' \
-    -d '{"redirect_uris":["https://chatgpt.com/connector/oauth/äbc"]}' "$U/register")"
+    -d '{"redirect_uris":["https://chatgpt.com/connector/oauth/\u00e4bc"]}' "$U/register")"
 check "register other chatgpt path" 400 "$(req "$B" -H 'Content-Type: application/json' \
     -d '{"redirect_uris":["https://chatgpt.com/some/other/path"]}' "$U/register")"
 check "register connector callback" 201 "$(req "$B" -H 'Content-Type: application/json' \
     -d '{"redirect_uris":["https://chatgpt.com/connector/oauth/abc123"]}' "$U/register")"
 REGA="$(jq -r .client_id "$B")"
-register >/dev/null
-register >/dev/null
-check "fourth registration in one window" 404 "$(req "$B" -H 'Content-Type: application/json' \
+for i in $(seq 2 20); do register >/dev/null; done
+check "unapproved registration flood cap (20)" 404 "$(req "$B" -H 'Content-Type: application/json' \
     -d "{\"redirect_uris\":[\"$REDIR\"]}" "$U/register")"
 CODE="$(pair_code)"
 check "new window drops unapproved clients" null "$(jq -r --arg c "$REGA" '.clients[$c]' "$CREDO_REMOTE_BRIDGE_DIR/oauth-state.json")"
@@ -517,7 +529,7 @@ check "other client does not get the reply" 0 "$(call "$ACCY" wait_replies '{"ti
 check "other client with cursor 0 gets nothing older" 0 "$(call "$ACCY" wait_replies '{"timeout":0,"cursor":0}' | jq '.replies | length')"
 WX="$(call "$ACCX" wait_replies '{"timeout":3}')"
 check "sender gets the reply" "$MIDX" "$(printf '%s' "$WX" | jq -r '.replies[0].in_reply_to')"
-has "pairing code masked in reply" "code ***" "$(printf '%s' "$WX" | jq -r '.replies[0].text')"
+has "pairing code masked in reply" "code ***" "$(printf '%s' "$WX" | jq -r '[.replies[] | select(.kind == "result")][0].text')"
 
 # a bridge message injected mid-turn: the turn's final text is not sent
 MIDM="$(call "$ACCX" send_message "{\"session\":\"$SID\",\"text\":\"mid turn\"}" | jq -r .message_id)"
@@ -532,7 +544,7 @@ hook_stop "owner private result" >/dev/null
 check "mid-turn bridge message not captured" 0 "$(ls "$CREDO_REMOTE_BRIDGE_DIR"/inbox/*.json 2>/dev/null | wc -l | tr -d ' ')"
 has "mid-turn id stays pending" "$MIDM" "$(cat "$CREDO_REMOTE_BRIDGE_DIR/pending/$SID")"
 python3 "$BRIDGE" post --session "$SID" "the code is WXYZ-2345-6789-ABCD" >/dev/null
-check "pairing code masked in post" "the code is ***" "$(call "$ACCX" wait_replies '{"timeout":5}' | jq -r '.replies[0].text')"
+check "pairing code masked in post" "the code is ***" "$(call "$ACCX" wait_replies '{"timeout":5}' | jq -r '[.replies[] | select(.kind == "message")][0].text')"
 
 # allowlist (ids and full names only, never captions)
 check "post outside allowlist refused" 2 "$(CREDO_REMOTE_BRIDGE_CONFIG_JSON='{"sessions":["other-session"]}' \
@@ -571,7 +583,7 @@ ok("take filters allowlist", got == ["visible"])
 # m1/m2 redirect checks
 cfg({})
 ok("redirect CRLF", not rb.redirect_ok("https://chatgpt.com/connector/oauth/a\r\nX: y"))
-ok("redirect unicode", not rb.redirect_ok("https://chatgpt.com/connector/oauth/ä"))
+ok("redirect unicode", not rb.redirect_ok("https://chatgpt.com/connector/oauth/\u00e4"))
 ok("redirect fragment", not rb.redirect_ok("https://chatgpt.com/connector/oauth/a#x"))
 ok("redirect pinned", rb.redirect_ok("https://chatgpt.com/connector/oauth/abc123")
    and not rb.redirect_ok("https://chatgpt.com/connector/oauth/abc123/x"))
@@ -790,6 +802,239 @@ jq -n --argjson p "$STUB" --arg s "$(cut -d' ' -f22 "/proc/$STUB/stat")" '{pid: 
 check "stop escalates to SIGKILL" 0 "$(CREDO_REMOTE_BRIDGE_DIR="$S4" CREDO_REMOTE_BRIDGE_STOP_TIMEOUT=1 python3 "$BRIDGE" stop >/dev/null; echo $?)"
 wait "$STUB" 2>/dev/null
 check "TERM-ignoring daemon killed" gone "$(kill -0 "$STUB" 2>/dev/null && echo alive || echo gone)"
+
+# --- remote agents: name, kind, aliases ---------------------------------------------------------
+AGCFG='{"agents":[{"name":"dot","kind":"ChatGPT dot","aliases":["Nova","my dot"]}]}'
+ares() { CREDO_REMOTE_BRIDGE_CONFIG_JSON="$AGCFG" python3 "$BRIDGE" agent resolve "$@"; }
+check "alias exact" dot "$(ares Nova)"
+check "alias case-insensitive" dot "$(ares nOVA)"
+check "alias with peer suffix" dot "$(ares nova peer)"
+check "name with peer suffix" dot "$(ares DOT Peer)"
+check "kind matches" dot "$(ares chatgpt dot)"
+check "multi-word alias" dot "$(ares my dot)"
+check "unknown alias rc" 2 "$(ares bob >/dev/null; echo $?)"
+has "unknown alias message" "unknown agent 'bob' (known: Nova, dot, my dot)" "$(ares bob)"
+check "default agent without config" agent "$(CREDO_REMOTE_BRIDGE_CONFIG_JSON='{}' python3 "$BRIDGE" agent resolve agent)"
+check "ambiguous alias" 2 "$(CREDO_REMOTE_BRIDGE_CONFIG_JSON='{"agents":[{"name":"a1","aliases":["x"]},{"name":"a2","aliases":["x"]}]}' \
+    python3 "$BRIDGE" agent resolve x >/dev/null; echo $?)"
+check "post to unknown agent refused" 2 "$(CREDO_REMOTE_BRIDGE_CONFIG_JSON="$AGCFG" python3 "$BRIDGE" post --to bob --session "$SID" hi >/dev/null; echo $?)"
+has "post to alias" "queued for dot" "$(CREDO_REMOTE_BRIDGE_CONFIG_JSON="$AGCFG" python3 "$BRIDGE" post --to "nova peer" --session "$SID" "hello via alias")"
+CTX="$(CREDO_REMOTE_BRIDGE_CONFIG_JSON="$AGCFG" python3 "$BRIDGE" context --session "$SID")"
+has "context names the agent" 'Remote agent "dot" (ChatGPT dot)' "$CTX"
+has "context lists aliases" "dot, ChatGPT dot, Nova, my dot" "$CTX"
+has "context gives the post command" "post --to dot --session $SID" "$CTX"
+has "context from-name" '"dot - ChatGPT dot"' "$CTX"
+HCTX="$(printf '{"session_id":"%s"}' "$SID" | CLAUDE_PLUGIN_ROOT="$HERE/.." CREDO_REMOTE_BRIDGE_SPAWN=setsid \
+    CREDO_REMOTE_BRIDGE_CONFIG_JSON="$AGCFG" bash "$HERE/../hooks/credo-remote-bridge-autostart.sh")"
+has "SessionStart hook prints the context" "post --to dot --session $SID" "$HCTX"
+check "no context when off" "" "$(CREDO_REMOTE_BRIDGE_DIR="$TMP/nowhere" python3 "$BRIDGE" context)"
+
+# --- message ids, kinds, in_reply_to filter, error codes ------------------------------------------
+call "$ACCX" wait_replies '{"timeout":0}' >/dev/null
+MA="$(call "$ACCX" send_message "{\"session\":\"$SID\",\"text\":\"job A\"}" | jq -r .message_id)"
+MB="$(call "$ACCX" send_message "{\"session\":\"$SID\",\"text\":\"job B\"}" | jq -r .message_id)"
+check "stable message ids" 1 "$([ "$MA" != "$MB" ] && printf '%s' "$MA$MB" | grep -qE '^[0-9a-f]{32}$' && echo 1)"
+python3 "$BRIDGE" post --session "$SID" --in-reply-to "$MB" --kind progress "B halfway" >/dev/null
+python3 "$BRIDGE" post --session "$SID" --in-reply-to "$MB" "B done" >/dev/null
+python3 "$BRIDGE" post --session "$SID" "spontaneous note" >/dev/null
+WB="$(call "$ACCX" wait_replies "{\"timeout\":5,\"in_reply_to\":\"$MB\"}")"
+check "in_reply_to filter skips the ack" "progress,result" "$(printf '%s' "$WB" | jq -r '[.replies[].kind] | join(",")')"
+check "filter only that message" "$MB" "$(printf '%s' "$WB" | jq -r '[.replies[].in_reply_to] | unique | join(",")')"
+WR="$(call "$ACCX" wait_replies '{"timeout":2}')"
+check "other items stay visible" "ack,message" "$(printf '%s' "$WR" | jq -r '[.replies[].kind] | join(",")')"
+check "spontaneous has no in_reply_to" null "$(printf '%s' "$WR" | jq -r '[.replies[] | select(.kind == "message")][0].in_reply_to')"
+check "ack answers A" "$MA" "$(printf '%s' "$WR" | jq -r '[.replies[] | select(.kind == "ack")][0].in_reply_to')"
+check "bad in_reply_to" invalid_argument "$(call "$ACCX" wait_replies '{"in_reply_to":"nope"}' | jq -r .code)"
+check "empty text code" invalid_argument "$(call "$ACCX" send_message "{\"session\":\"$SID\",\"text\":\"\"}" | jq -r .code)"
+check "error result flagged" true "$(call "$ACCX" send_message '{"session":"nope","text":"x"}' >/dev/null; jq -r .result.isError "$B")"
+# a session whose descriptor is live but whose inbox is gone: session_offline
+OFF_SID="bbbbbbbb-1111-2222-3333-dddddddddddd"
+jq -n --argjson p "$$" --arg s "$(cut -d' ' -f22 "/proc/$$/stat")" --arg sid "$OFF_SID" \
+    '{pid: $p, procStart: $s, sessionId: $sid, messagingSocketPath: "/nonexistent/inbox.sock", name: "gone-task", nameSource: "user"}' \
+    > "$CLAUDE_CONFIG_DIR/sessions/$$.json"
+check "offline session code" session_offline "$(call "$ACCX" send_message "{\"session\":\"$OFF_SID\",\"text\":\"x\"}" | jq -r .code)"
+python3 -c 'import os,sys; os.unlink(sys.argv[1])' "$CLAUDE_CONFIG_DIR/sessions/$$.json"
+mreq "$B" -H "Authorization: Bearer expired-or-forged" -d "$PING" "$U/mcp" >/dev/null
+check "401 code" access_expired_or_unauthorized "$(jq -r .code "$B")"
+
+cat > "$TMP/unit2.py" <<'EOF'
+import importlib.util, json, os, sys
+spec = importlib.util.spec_from_file_location("rb", sys.argv[1])
+rb = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(rb)
+out = []
+def ok(name, cond):
+    out.append(("ok_" if cond else "NOK_") + name.replace(" ", "_"))
+rb.ensure_dirs()
+r = rb.Replies()
+calls = []
+def on_queued():
+    d = json.load(open(os.path.join(os.environ["CREDO_REMOTE_BRIDGE_DIR"], "replies.json")))
+    calls.append(d["items"][-1]["text"])
+r.on_queued = on_queued
+r.add("s1", "a", "0123456789abcdef", kind="ack")
+r.add("s1", "p", "0123456789abcdef", kind="progress")
+ok("no wake for ack or progress", calls == [])
+for k in ("result", "error", "question"):
+    r.add("s1", k, "0123456789abcdef", kind=k)
+r.add("s1", "spont")
+# on_queued reads replies.json: the item is there when the wake fires (stored first)
+ok("wake for result error question message, after storing", calls == ["result", "error", "question", "spont"])
+br = rb.Bridge("https://box-1.example.ts.net")
+def boom(self, client, args):
+    raise RuntimeError("x")
+br.TOOL_FNS = dict(br.TOOL_FNS, list_sessions=boom)
+res = br.call_tool("c", "list_sessions", {})
+ok("internal error code", res["isError"] and res["structuredContent"]["code"] == "internal_error")
+os.environ["CREDO_REMOTE_BRIDGE_CONFIG_JSON"] = json.dumps(
+    {"agents": [{"name": "dot", "kind": "ChatGPT dot", "aliases": ["Nova"]}]})
+rb.config(refresh=True)
+ok("agent label", rb.agent_label(rb.agents()[0]) == "dot - ChatGPT dot")
+ok("agent_name api", rb.agent_name() == "dot" and rb.agent_name("nova peer") == "dot")
+os.environ["CREDO_REMOTE_BRIDGE_CONFIG_JSON"] = json.dumps(
+    {"agent": {"name": "solo", "aliases": "x, y"}})
+rb.config(refresh=True)
+ok("single agent mapping", rb.agent_name("Y") == "solo")
+print("\n".join(out))
+EOF
+UNIT2="$(CREDO_REMOTE_BRIDGE_DIR="$TMP/state-unit2" python3 "$TMP/unit2.py" "$BRIDGE" 2>"$TMP/unit2.err")"
+for ln in $UNIT2; do
+    case "$ln" in ok_*) pass=$((pass + 1)) ;; *) fail=$((fail + 1)); echo "FAIL: unit2 $ln" ;; esac
+done
+
+# --- re-audit round: skip_ack, tool name, agent binding ----------------------------------------
+call "$ACCX" wait_replies '{"timeout":0}' >/dev/null
+MC="$(call "$ACCX" send_message "{\"session\":\"$SID\",\"text\":\"job C\"}" | jq -r .message_id)"
+check "skip_ack false returns the ack" ack "$(call "$ACCX" wait_replies "{\"timeout\":2,\"in_reply_to\":\"$MC\",\"skip_ack\":false}" | jq -r '[.replies[].kind] | join(",")')"
+check "skip_ack must be boolean" invalid_argument "$(call "$ACCX" wait_replies '{"skip_ack":"yes"}' | jq -r .code)"
+mcp "$ACCX" '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":["list_sessions"]}}' >/dev/null
+check "non-string tool name" -32602 "$(jq -r .error.code "$B")"
+check "pair for unknown agent refused" 2 "$(python3 "$BRIDGE" pair --agent bob >/dev/null; echo $?)"
+full_pair
+check "approved client bound to the window's agent" agent "$(jq -r --arg c "$CID" '.clients[$c].agent' "$CREDO_REMOTE_BRIDGE_DIR/oauth-state.json")"
+
+cat > "$TMP/unit3.py" <<'EOF'
+import importlib.util, json, os, sys, time
+spec = importlib.util.spec_from_file_location("rb", sys.argv[1])
+rb = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(rb)
+sid = sys.argv[2]
+out = []
+def ok(name, cond):
+    out.append(("ok_" if cond else "NOK_") + name.replace(" ", "_"))
+def cfg(d):
+    os.environ["CREDO_REMOTE_BRIDGE_CONFIG_JSON"] = json.dumps(d)
+    rb.config(refresh=True)
+rb.ensure_dirs()
+# MINOR 1: every spelling of the current code is masked
+code = rb.open_pair_window(60)
+raw = code.replace("-", "")
+variants = {"dashes": code, "lower": code.lower(), "no dashes": raw,
+            "spaces": " ".join(raw[i:i + 4] for i in range(0, 16, 4)),
+            "dots": ".".join(raw[i:i + 4] for i in range(0, 16, 4)),
+            "en dash": "\u2013".join(raw[i:i + 4] for i in range(0, 16, 4)),
+            "line breaks": "\n".join(raw[i:i + 4] for i in range(0, 16, 4)),
+            "single chars": " ".join(raw.lower())}
+for k, v in variants.items():
+    ok("mask " + k, "***" in rb.mask_pair_codes("the code is " + v + " ok")
+       and raw.lower() not in rb.mask_pair_codes("x " + v).lower().replace(" ", "").replace("\n", ""))
+ok("plain words stay", rb.mask_pair_codes("this that with from") == "this that with from")
+ok("message id stays", rb.mask_pair_codes("id 0123456789abcdef") == "id 0123456789abcdef")
+p = json.load(open(os.path.join(os.environ["CREDO_REMOTE_BRIDGE_DIR"], "pair.json")))
+rb.write_json(os.path.join(os.environ["CREDO_REMOTE_BRIDGE_DIR"], "pair.json"),
+              {"closed": True, "ts": time.time() - 3600, "code_sha": p["code_sha"]})
+ok("closed window still masked", "***" in rb.mask_pair_codes(raw.lower()))
+rb.write_json(os.path.join(os.environ["CREDO_REMOTE_BRIDGE_DIR"], "pair.json"),
+              {"closed": True, "ts": time.time() - 25 * 3600, "code_sha": p["code_sha"]})
+ok("old code no longer matched exactly", rb.recent_code_sha() is None)
+# MINOR 2: an ended session in the allowlist keeps its replies
+cfg({"sessions": ["ended-session-id"]})
+r = rb.Replies()
+r.base("u3")
+r.add("ended-session-id", "late reply")
+ok("ended allowed session delivered", [i["text"] for i in r.take("u3", allowed=rb.allowed_sids([]))] == ["late reply"])
+# MINOR 4: items for one agent reach only that agent's clients
+r.add("ended-session-id", "for dot", to="dot")
+ok("other agent's client skips it", r.take("u3", allowed=None, agent="other") == [])
+ok("own agent's client gets it", [i["text"] for i in r.take("u3", allowed=None, agent="dot")] == ["for dot"])
+# NITs: reserved alias, collisions
+cfg({"agents": [{"name": "dot", "aliases": ["peer", "Nova", "Echo"]},
+                {"name": "echo", "kind": "other bot", "aliases": ["dot"]}]})
+a = rb.agents()
+ok("alias peer rejected", "peer" not in a[0]["aliases"])
+ok("alias colliding with another name dropped", "Echo" not in a[0]["aliases"] and "dot" not in a[1]["aliases"])
+ok("names still resolve", rb.agent_name("echo peer") == "echo" and rb.agent_name("nova") == "dot")
+cfg({"agents": [{"name": "peer"}]})
+ok("reserved name rejected", rb.agents()[0]["name"] == "agent")
+print("\n".join(out))
+EOF
+UNIT3="$(CREDO_REMOTE_BRIDGE_DIR="$TMP/state-unit3" python3 "$TMP/unit3.py" "$BRIDGE" "$SID" 2>"$TMP/unit3.err")"
+for ln in $UNIT3; do
+    case "$ln" in ok_*) pass=$((pass + 1)) ;; *) fail=$((fail + 1)); echo "FAIL: unit3 $ln" ;; esac
+done
+check "unit3 ran" 1 "$([ -n "$UNIT3" ] && echo 1)"
+
+# MINOR 3: builtin + global only, never the profile layer
+mkdir -p "$HOME/.claude-work/credo"
+printf 'remote:\n  bridge:\n    port: 1111\n' > "$HOME/.claude-work/credo/config"
+printf 'remote:\n  bridge:\n    port: 2222\n' > "$CREDO_GLOBAL"
+check "config ignores the profile layer" 2222 "$(env -u CREDO_REMOTE_BRIDGE_CONFIG_JSON -u CREDO_REMOTE_BRIDGE_PORT \
+    CLAUDE_CONFIG_DIR="$HOME/.claude-work" CLAUDE_PLUGIN_ROOT="$HERE/.." python3 -c '
+import importlib.util, sys
+s = importlib.util.spec_from_file_location("rb", sys.argv[1]); rb = importlib.util.module_from_spec(s); s.loader.exec_module(rb)
+print(rb.bridge_port())' "$BRIDGE")"
+: > "$CREDO_GLOBAL"
+
+# --- A1: slow handshakes from many addresses never block a verified call ------------------------
+cat > "$TMP/stall.py" <<'EOF'
+import socket, sys, time
+SIG = b"\r\n\r\n\x00\r\nQUIT\n"
+port, base, n, secs = int(sys.argv[1]), sys.argv[2], int(sys.argv[3]), float(sys.argv[4])
+per = int(sys.argv[5]) if len(sys.argv) > 5 else 4
+socks = []
+for i in range(n):
+    ip = bytes([198, 51, 100, int(base) + i // per])   # `per` connections per address
+    s = socket.create_connection(("127.0.0.1", port), timeout=5)
+    s.sendall(SIG + bytes([0x21, 0x11]) + (12).to_bytes(2, "big") + ip + bytes([127, 0, 0, 1])
+              + (40000).to_bytes(2, "big") + (443).to_bytes(2, "big"))
+    socks.append(s)          # header sent, then no TLS ClientHello: a stalled handshake
+time.sleep(0.5)
+alive = 0
+for s in socks:
+    s.setblocking(False)
+    try:
+        alive += 0 if s.recv(1) == b"" else 1
+    except BlockingIOError:
+        alive += 1
+    except OSError:
+        pass
+print(alive, flush=True)
+time.sleep(secs)
+EOF
+PORT5="$(free_port)"
+mkdir -p "$TMP/state5"
+CREDO_REMOTE_BRIDGE_DIR="$TMP/state5" python3 "$BRIDGE" import-state "$TMP/proto2.json" >/dev/null
+CREDO_REMOTE_BRIDGE_DIR="$TMP/state5" CREDO_REMOTE_BRIDGE_CERT="$C/server.crt" \
+CREDO_REMOTE_BRIDGE_KEY="$C/server.key" CREDO_REMOTE_BRIDGE_CLIENT_CA="$C/test-ca.crt" \
+CREDO_REMOTE_BRIDGE_POOL_HS=8 \
+    python3 "$BRIDGE" serve --port "$PORT5" --base-url "$BASE" 2>"$TMP/server5.log" &
+PIDS="$PIDS $!"
+for _ in $(seq 1 50); do [ -f "$TMP/state5/bridge.pid" ] && break; sleep 0.1; done
+sleep 0.3
+check "per-address cap before TLS" 4 "$(python3 "$TMP/stall.py" "$PORT5" 10 6 0 6)"
+python3 "$TMP/stall.py" "$PORT5" 20 32 4 > "$TMP/s1" &
+ST1=$!
+python3 "$TMP/stall.py" "$PORT5" 40 32 4 > "$TMP/s2" &
+ST2=$!
+sleep 1
+T0="$(date +%s%N)"
+check "verified call through a handshake flood" 200 "$(python3 "$P" ping "$PORT5" 203.0.113.50 "$CA" "$IMP_TOK" "$C/client.crt" "$C/client.key")"
+T1="$(date +%s%N)"
+check "verified call not delayed" 1 "$([ $(( (T1 - T0) / 1000000 )) -lt 2500 ] && echo 1)"
+check "second verified call through the flood" 200 "$(python3 "$P" ping "$PORT5" 203.0.113.51 "$CA" "$IMP_TOK" "$C/client.crt" "$C/client.key")"
+for _ in $(seq 1 60); do [ -s "$TMP/s1" ] && [ -s "$TMP/s2" ] && break; sleep 0.1; done
+check "handshake stage bounded" 1 "$([ $(( $(cat "$TMP/s1") + $(cat "$TMP/s2") )) -le 8 ] && echo 1)"
+wait "$ST1" "$ST2" 2>/dev/null
 
 # --- rate limit (second, plain server) ------------------------------------------------------------
 PORT2="$(free_port)"

@@ -1214,7 +1214,8 @@ Connect a cloud agent (e.g. ChatGPT) to your Claude Code sessions?
 ```
 
 - "Yes" -> run `/credo:peer-remote setup` (it walks through everything, in the user's
-  language).
+  language, and asks once for the agent's name, kind and aliases - default name `dot` -
+  which go into the global credo config as `remote.bridge.agents`).
 - "No" -> nothing is changed.
 
 ## Setup Complete

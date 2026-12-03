@@ -9,6 +9,7 @@
 # a plugin update. The daemon gets its own transient systemd user service (else a double
 # fork + setsid, scripts/credo_detach.py), the same pattern as the LAN relay.
 #
+# It also prints one context line per remote agent (name, kind, aliases, the post command).
 # Off: no marker (the default until the owner starts the bridge) or CREDO_REMOTE_BRIDGE=0.
 # Always exits 0.
 
@@ -30,4 +31,10 @@ if command -v setsid >/dev/null 2>&1; then
 else
   nohup "$CREDO_PYTHON" "$script" ensure </dev/null >/dev/null 2>&1 &
 fi
+
+# Context for the session (SessionStart stdout): who the remote agent is, its aliases and
+# the exact command to message it, with this session's id filled in.
+input="$(cat 2>/dev/null || true)"
+sid="$(printf '%s' "$input" | sed -n 's/.*"session_id"[[:space:]]*:[[:space:]]*"\([A-Za-z0-9._-]*\)".*/\1/p' | head -n 1)"
+"$CREDO_PYTHON" "$script" context ${sid:+--session "$sid"} 2>/dev/null
 exit 0
