@@ -19,4 +19,5 @@ bump: minor
   defanged, answers to an agent message are stamped `kind: result` with `in-reply-to`, an item
   fetched again through an older `cursor` carries `redelivered: true`, own-request prefixes
   ignore zero-width characters, `sign-rotate` never leaves a mismatched key pair, and the paste
-  text plus the docs spell out the agent-side verify rules
+  text plus the docs spell out the agent-side verify rules; the SessionStart bridge line says
+  whether posts are stamped automatically or the agent may refuse them until `sign-setup`

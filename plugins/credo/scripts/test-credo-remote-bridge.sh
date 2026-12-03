@@ -852,6 +852,8 @@ has "context names the agent" 'Remote agent "dot" (ChatGPT dot)' "$CTX"
 has "context lists aliases" "dot, ChatGPT dot, Nova, my dot" "$CTX"
 has "context gives the post command" "post --to dot --session $SID" "$CTX"
 has "context from-name" '"dot - ChatGPT dot"' "$CTX"
+has "context no stamp key hint" "may refuse unsigned orders until the owner runs /credo:peer-remote sign-setup" "$CTX"
+hasnt "context no stamp claim without key" "stamped automatically" "$CTX"
 HCTX="$(printf '{"session_id":"%s"}' "$SID" | CLAUDE_PLUGIN_ROOT="$HERE/.." CREDO_REMOTE_BRIDGE_SPAWN=setsid \
     CREDO_REMOTE_BRIDGE_CONFIG_JSON="$AGCFG" bash "$HERE/../hooks/credo-remote-bridge-autostart.sh")"
 has "SessionStart hook prints the context" "post --to dot --session $SID" "$HCTX"
@@ -1090,6 +1092,12 @@ printf '%s\n' "$OUT" | grep -m1 '^ *credo namespaces=' | sed 's/^ *//' > "$TMP/a
 FP1="$(printf '%s\n' "$OUT" | grep -m1 'fingerprint:' | awk '{print $2}')"
 has "sign-setup again keeps key" "exists already" "$(stb sign-setup)"
 check "fingerprint unchanged" "$FP1" "$(stb sign-setup | grep -m1 'fingerprint:' | awk '{print $2}')"
+touch "$ST/enabled"
+SCTX="$(stb context --session "$SID")"
+has "context stamp on" "Messages you post are stamped automatically in the owner's name (credo-order signature) - do not add markers or signatures yourself" "$SCTX"
+has "context own prefix first configured" "start the text with [eigene Anfrage] to send it as your own request instead" "$SCTX"
+hasnt "context stamp on no key hint" "may refuse unsigned" "$SCTX"
+has "context sign off" "may refuse unsigned orders" "$(CREDO_REMOTE_BRIDGE_DIR="$ST" CREDO_REMOTE_BRIDGE_CONFIG_JSON='{"sessions":"all","sign":"off","agents":[{"name":"Nova"}]}' python3 "$BRIDGE" context --session "$SID")"
 
 cat > "$TMP/stamp.py" <<'EOF'
 import importlib.util, json, os, re, subprocess, sys
@@ -1253,8 +1261,8 @@ ok("agent note off", rb.agent_message_note("run it") == "")
 cfg(own_request_prefixes=["(mine)"])
 ok("custom prefix", rb.is_own_request("(MINE) x") and not rb.is_own_request("[own request] x"))
 cfg()
-ok("zero-width prefix", rb.is_own_request("​[own request] x")
-   and rb.is_own_request("﻿ [own⁠ request] x") and rb.is_own_request("‌‍[own request]"))
+ok("zero-width prefix", rb.is_own_request("\u200b[own request] x")
+   and rb.is_own_request("\ufeff [own\u2060 request] x") and rb.is_own_request("\u200c\u200d[own request]"))
 # sign-rotate: a failed second rename never leaves a mismatched pair (runs last: new key)
 def pubpart(path):
     with open(path) as fh:

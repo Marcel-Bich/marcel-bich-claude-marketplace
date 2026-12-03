@@ -132,7 +132,11 @@ lines inside the text (`-----BEGIN/END CREDO ORDER-----`, `-----BEGIN/END SSH SI
 are defanged. A text that is exactly one signed block (blanks around it aside) is passed on
 as it is; a text that merely contains one (extra text before or after, two blocks) is stamped
 as a whole, its inner markers defanged. If signing fails, the message goes out unstamped
-(logged, audit `stamp_failed`) - the agent then treats it as normal peer text.
+(logged, audit `stamp_failed`) - the agent then treats it as normal peer text. The
+SessionStart `[credo-bridge]` line tells each session about this: with signing on and a key,
+its posts are stamped automatically (no own markers or signatures; the first configured
+own-request prefix sends a post as its own request); without a key or with `sign: off`, the
+agent may refuse unsigned orders until the owner runs `sign-setup`.
 
 **Agent side: the verify rules** (the `sign-setup` paste text tells the agent these, the
 tests run them locally with `ssh-keygen`):
