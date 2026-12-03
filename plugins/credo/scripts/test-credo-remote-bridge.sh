@@ -121,10 +121,11 @@ cat > "$CREDO_REMOTE_BRIDGE_GH" <<'EOF'
 echo "$*" >> "$GH_LOG"
 case "$*" in
     "api user --jq .login") echo alice ;;
-    "repo view alice/credo-wake"*) [ -n "${GH_VIS:-}" ] || exit 1; echo "$GH_VIS" ;;
-    "pr list"*) echo "" ;;
+    "api repos/alice/credo-wake --jq .private") [ -n "${GH_PRIV:-}" ] || exit 1; echo "$GH_PRIV" ;;
+    "api repos/alice/credo-wake --jq .default_branch") echo main ;;
+    "api repos/alice/credo-wake/pulls?state=open"*) echo "" ;;
     "api repos/alice/credo-wake/git/ref/heads/main"*) echo 0123456789abcdef0123456789abcdef01234567 ;;
-    "pr create"*) echo "https://github.com/alice/credo-wake/pull/1" ;;
+    "api -X POST repos/alice/credo-wake/pulls"*) echo 1 ;;
     "api --paginate repos/alice/credo-wake/issues/1/comments"*) echo 555 ;;
 esac
 exit 0
@@ -393,20 +394,21 @@ check "client 2 gets post" "unsolicited hello" "$(call "$ACC2" wait_replies '{"t
 check "client 1 not twice" 0 "$(call "$ACC1" wait_replies '{"timeout":0}' | jq '.replies | length')"
 
 # --- wake channel -----------------------------------------------------------------------------
-GH_VIS=PUBLIC python3 "$BRIDGE" wake setup > "$TMP/wake.out"
+GH_PRIV=false python3 "$BRIDGE" wake setup > "$TMP/wake.out"
 has "public wake repo refused" "not private" "$(cat "$TMP/wake.out")"
 check "no wake state for public repo" 0 "$([ -f "$CREDO_REMOTE_BRIDGE_DIR/wake.json" ] && echo 1 || echo 0)"
 python3 "$BRIDGE" wake setup > "$TMP/wake.out"
-has "wake repo created private" "repo create alice/credo-wake --private" "$(cat "$GH_LOG")"
-has "wake draft PR" "pr create --repo alice/credo-wake --draft" "$(cat "$GH_LOG")"
+has "wake repo created private" "api -X POST user/repos -f name=credo-wake -F private=true" "$(cat "$GH_LOG")"
+has "wake draft PR" "api -X POST repos/alice/credo-wake/pulls -f head=wake -f base=main" "$(cat "$GH_LOG")"
+has "wake draft PR is draft" "-F draft=true" "$(cat "$GH_LOG")"
 check "wake state" '{"repo":"alice/credo-wake","pr":1}' "$(jq -c . "$CREDO_REMOTE_BRIDGE_DIR/wake.json")"
 : > "$GH_LOG"
 python3 "$BRIDGE" post --session "$SID" "wake me" >/dev/null
-for _ in $(seq 1 40); do grep -q "pr comment" "$GH_LOG" && break; sleep 0.2; done
-has "wake comment posted" "pr comment 1 --repo alice/credo-wake --body wake" "$(cat "$GH_LOG")"
+for _ in $(seq 1 40); do grep -q "issues/1/comments -f body=wake" "$GH_LOG" && break; sleep 0.2; done
+has "wake comment posted" "api -X POST repos/alice/credo-wake/issues/1/comments -f body=wake" "$(cat "$GH_LOG")"
 python3 "$BRIDGE" post --session "$SID" "second while outstanding" >/dev/null
 sleep 2.5
-check "one wake while outstanding" 1 "$(grep -c "pr comment" "$GH_LOG")"
+check "one wake while outstanding" 1 "$(grep -c "issues/1/comments -f body=wake" "$GH_LOG")"
 check "agent fetches" 2 "$(call "$ACC1" wait_replies '{"timeout":2}' | jq '.replies | length')"
 for _ in $(seq 1 40); do grep -q "DELETE" "$GH_LOG" && break; sleep 0.2; done
 has "wake comment deleted" "api -X DELETE repos/alice/credo-wake/issues/comments/555" "$(cat "$GH_LOG")"

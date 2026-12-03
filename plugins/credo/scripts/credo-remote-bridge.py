@@ -1112,7 +1112,8 @@ class Wake(object):
         return True
 
     def _post(self, w):
-        rc, _, _ = gh(["pr", "comment", str(w["pr"]), "--repo", w["repo"], "--body", "wake"])
+        rc, _, _ = gh(["api", "-X", "POST", "repos/%s/issues/%s/comments" % (w["repo"], w["pr"]),
+                         "-f", "body=wake"])
         audit("wake_posted" if rc == 0 else "wake_failed", repo_pr=str(w["pr"]))
         if rc != 0:
             with self.lock:
@@ -2692,7 +2693,8 @@ def run_wake(args):
         if not w:
             print("wake channel: off")
             return 2
-        rc, _, _ = gh(["pr", "comment", str(w["pr"]), "--repo", w["repo"], "--body", "wake"])
+        rc, _, _ = gh(["api", "-X", "POST", "repos/%s/issues/%s/comments" % (w["repo"], w["pr"]),
+                         "-f", "body=wake"])
         print("wake test: %s" % ("posted" if rc == 0 else "failed"))
         return 0 if rc == 0 else 2
     return wake_setup()
@@ -2705,23 +2707,29 @@ def wake_setup():
         print("wake setup: gh is not logged in (run gh auth login)")
         return 2
     repo = "%s/%s" % (user, WAKE_REPO_NAME)
-    rc, vis, _ = gh(["repo", "view", repo, "--json", "visibility", "--jq", ".visibility"])
+    # REST API only (gh api), so old gh releases without newer subcommand flags work too
+    rc, priv, _ = gh(["api", "repos/%s" % repo, "--jq", ".private"])
     if rc != 0:
-        rc, _, err = gh(["repo", "create", repo, "--private", "--add-readme",
-                         "--description", "credo remote bridge wake channel (keep private)"])
+        rc, _, err = gh(["api", "-X", "POST", "user/repos", "-f", "name=" + WAKE_REPO_NAME,
+                         "-F", "private=true", "-F", "auto_init=true", "-f",
+                         "description=credo remote bridge wake channel (keep private)"])
         if rc != 0:
             print("wake setup: creating %s failed: %s" % (repo, err.strip()[:200]))
             return 2
-        vis = "PRIVATE"
-    if vis.strip().upper() != "PRIVATE":
+        priv = "true"
+    if priv.strip().lower() != "true":
         print("wake setup: %s is not private. Refused: in a public repo anyone could wake "
               "your agent and put text in front of it. Make it private first." % repo)
         return 2
-    rc, out, _ = gh(["pr", "list", "--repo", repo, "--state", "open", "--head", "wake",
-                     "--json", "number", "--jq", ".[0].number"])
+    rc, out, _ = gh(["api", "repos/%s/pulls?state=open&head=%s:wake" % (repo, user),
+                     "--jq", ".[0].number"])
     pr = out.strip()
     if rc != 0 or not pr.isdigit():
-        rc, sha, _ = gh(["api", "repos/%s/git/ref/heads/main" % repo, "--jq", ".object.sha"])
+        rc, base, _ = gh(["api", "repos/%s" % repo, "--jq", ".default_branch"])
+        base = base.strip() or "main"
+        if not re.fullmatch(r"[A-Za-z0-9._/-]{1,100}", base):
+            base = "main"
+        rc, sha, _ = gh(["api", "repos/%s/git/ref/heads/%s" % (repo, base), "--jq", ".object.sha"])
         sha = sha.strip()
         if rc != 0 or not re.fullmatch(r"[0-9a-f]{40}", sha):
             print("wake setup: cannot read the main branch of %s" % repo)
@@ -2731,14 +2739,15 @@ def wake_setup():
         content = base64.b64encode(b"credo remote bridge wake channel\n").decode()
         gh(["api", "-X", "PUT", "repos/%s/contents/wake.md" % repo, "-f",
             "message=wake channel", "-f", "content=" + content, "-f", "branch=wake"])
-        rc, out, err = gh(["pr", "create", "--repo", repo, "--draft", "--head", "wake",
-                           "--base", "main", "--title", "credo wake channel",
-                           "--body", "Comments here wake the remote agent. Keep this repo private."])
-        m = re.search(r"/pull/(\d+)", out)
-        if rc != 0 or not m:
+        rc, out, err = gh(["api", "-X", "POST", "repos/%s/pulls" % repo, "-f", "head=wake",
+                           "-f", "base=" + base, "-f", "title=credo wake channel",
+                           "-F", "draft=true", "-f",
+                           "body=Comments here wake the remote agent. Keep this repo private.",
+                           "--jq", ".number"])
+        pr = out.strip()
+        if rc != 0 or not pr.isdigit():
             print("wake setup: creating the draft PR failed: %s" % err.strip()[:200])
             return 2
-        pr = m.group(1)
     write_json(sp("wake.json"), {"repo": repo, "pr": int(pr)})
     audit("wake_setup", repo_pr=pr)
     print("wake channel: %s PR #%s" % (repo, pr))
