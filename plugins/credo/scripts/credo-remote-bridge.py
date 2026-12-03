@@ -1025,11 +1025,20 @@ class Replies(object):
             n += 1
         return n
 
-    def base(self, client):
+    def _start(self, since):
+        """Read start for a new client: the last item queued before the client existed
+        (since = its creation time), so messages queued between pairing/import and the
+        client's first call are not lost; without a creation time: now."""
+        if not since:
+            return self.seq
+        older = [i["seq"] for i in self.items if i.get("t", 0) < since]
+        return max(older) if older else (self.items[0]["seq"] - 1 if self.items else self.seq)
+
+    def base(self, client, since=None):
         with self.cond:
             c = self.cursors.setdefault(client, {})
             if "_base" not in c:
-                c["_base"] = self.seq
+                c["_base"] = self._start(since)
                 write_json(sp("cursors.json"), self.cursors)
             return c
 
@@ -1329,7 +1338,7 @@ class Bridge(object):
             return tool_error(ERR_MESSAGE_REJECTED, "the text contains a peer envelope tag")
         from_name = agent_label(agent_by_name(self.client_agent(client)))
         sid = row["session"]
-        self.replies.base(client)
+        self.replies.base(client, self.client_created(client))
         if row["kind"] == "local":
             add_pending(sid, msg_id)
             self.replies.own(msg_id, client)
@@ -1376,7 +1385,7 @@ class Bridge(object):
         cursor = cursor if isinstance(cursor, int) and not isinstance(cursor, bool) and cursor >= 0 \
             else None
         deadline = time.time() + timeout
-        self.replies.base(client)
+        self.replies.base(client, self.client_created(client))
         with self.replies.cond:
             self.replies.waiters += 1
         try:
@@ -1416,6 +1425,14 @@ class Bridge(object):
         """The agent an OAuth client was paired for (default: the first agent)."""
         c = self.store.clients.get(client) or {}
         return c.get("agent") or agents()[0]["name"]
+
+    def client_created(self, client):
+        """Creation time of an OAuth client (registration or import), or None."""
+        c = self.store.clients.get(client) or {}
+        try:
+            return float(c.get("created")) or None
+        except (TypeError, ValueError):
+            return None
 
     def call_tool(self, client, name, args):
         fn = self.TOOL_FNS.get(name)

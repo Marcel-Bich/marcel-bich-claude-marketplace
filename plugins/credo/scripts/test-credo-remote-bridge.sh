@@ -426,6 +426,11 @@ jq -n --arg h "$IMP_HASH" '{clients: {"proto-client": {redirect_uris: ["https://
 check "import-state counts" "import-state: 1 client(s), 1 live token(s) imported" \
     "$(python3 "$BRIDGE" import-state "$TMP/proto-state.json")"
 check "imported token works" 200 "$(mcp "$IMP_TOK" "$PING")"
+# a message queued after the import but before the client's first wait_replies must arrive
+sleep 1.1
+python3 "$BRIDGE" post --session "$SID" "queued before first call" >/dev/null
+check "imported client gets message queued before its first call" "queued before first call" \
+    "$(call "$IMP_TOK" wait_replies '{"timeout":5}' | jq -r '[.replies[].text] | join("|")')"
 
 # --- revoke -----------------------------------------------------------------------------------------
 python3 "$BRIDGE" revoke >/dev/null
