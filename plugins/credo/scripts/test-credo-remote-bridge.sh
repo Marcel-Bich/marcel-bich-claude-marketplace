@@ -713,6 +713,11 @@ if cmd == "get":
 elif cmd == "ping":   # token cert key: verified POST /mcp ping
     safe(lambda: status(conn(port, ip, ca, sys.argv[6], sys.argv[7]), "POST", "/mcp",
                         b'{"jsonrpc":"2.0","id":1,"method":"ping"}', sys.argv[5]))
+elif cmd == "longwait":   # token cert key secs: verified wait_replies long poll
+    body = ('{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"wait_replies",'
+            '"arguments":{"timeout":%s}}}' % sys.argv[8]).encode()
+    safe(lambda: status(conn(port, ip, ca, sys.argv[6], sys.argv[7]), "POST", "/mcp", body,
+                        sys.argv[5]))
 elif cmd == "token":  # [cert key]: POST /token
     cert = sys.argv[5:7] if len(sys.argv) > 6 else [None, None]
     safe(lambda: status(conn(port, ip, ca, *cert), "POST", "/token",
@@ -763,7 +768,8 @@ CREDO_REMOTE_BRIDGE_DIR="$TMP/state3" python3 "$BRIDGE" import-state "$TMP/proto
 CREDO_REMOTE_BRIDGE_DIR="$TMP/state3" CREDO_REMOTE_BRIDGE_CERT="$C/server.crt" \
 CREDO_REMOTE_BRIDGE_KEY="$C/server.key" CREDO_REMOTE_BRIDGE_CLIENT_CA="$C/test-ca.crt" \
 CREDO_REMOTE_BRIDGE_RATE=5 CREDO_REMOTE_BRIDGE_POOL_UNVERIFIED=4 CREDO_REMOTE_BRIDGE_MAX_PER_ADDR=2 \
-CREDO_REMOTE_BRIDGE_REQ_DEADLINE=3 CREDO_REMOTE_BRIDGE_CONFIG_JSON='{"mtls_token": true}' \
+CREDO_REMOTE_BRIDGE_REQ_DEADLINE=3 CREDO_REMOTE_BRIDGE_REQ_DEADLINE_VERIFIED=2 \
+CREDO_REMOTE_BRIDGE_CONFIG_JSON='{"mtls_token": true}' \
     python3 "$BRIDGE" serve --port "$PORT3" --base-url "$BASE" 2>"$TMP/server3.log" &
 PIDS="$PIDS $!"
 for _ in $(seq 1 50); do [ -f "$TMP/state3/bridge.pid" ] && break; sleep 0.1; done
@@ -775,6 +781,7 @@ for i in 1 2 3 4 5 6; do codes="$codes $(python3 "$P" get "$PORT3" 203.0.113.5 "
 check "rate limit per address" " 200 200 200 200 200 429" "$codes"
 check "other address unaffected" 200 "$(python3 "$P" get "$PORT3" 203.0.113.6 "$CA" /.well-known/oauth-protected-resource)"
 check "verified client unaffected by its address bucket" 200 "$(python3 "$P" ping "$PORT3" 203.0.113.5 "$CA" "$IMP_TOK" "$C/client.crt" "$C/client.key")"
+check "verified long poll outlives the receive deadline" 200 "$(python3 "$P" longwait "$PORT3" 203.0.113.9 "$CA" "$IMP_TOK" "$C/client.crt" "$C/client.key" 4)"
 check "token endpoint needs client cert (mtls_token)" 403 "$(python3 "$P" token "$PORT3" 203.0.113.7 "$CA")"
 check "token with client cert passes the gate" 400 "$(python3 "$P" token "$PORT3" 203.0.113.8 "$CA" "$C/client.crt" "$C/client.key")"
 check "no PROXY header refused" closed "$(python3 "$P" noproxy "$PORT3" 0 "$CA")"

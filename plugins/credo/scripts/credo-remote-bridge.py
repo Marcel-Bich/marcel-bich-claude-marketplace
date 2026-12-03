@@ -1553,7 +1553,9 @@ class Handler(BaseHTTPRequestHandler):
     def handle_one_request(self):
         # an absolute deadline for receiving the next request (slow senders are cut off,
         # also while idle on a keep-alive connection); released once the body is read
-        self.server.watch(self.connection, REQ_DEADLINE_VERIFIED if self.verified
+        self.server.watch(self.connection,
+                          envnum("CREDO_REMOTE_BRIDGE_REQ_DEADLINE_VERIFIED", REQ_DEADLINE_VERIFIED)
+                          if self.verified
                           else envnum("CREDO_REMOTE_BRIDGE_REQ_DEADLINE", REQ_DEADLINE_UNVERIFIED))
         try:
             BaseHTTPRequestHandler.handle_one_request(self)
@@ -1627,6 +1629,9 @@ class Handler(BaseHTTPRequestHandler):
         data = self.rfile.read(n)
         if len(data) != n:
             return None
+        # the request is fully received: from here the slow-sender deadline no longer
+        # applies (a wait_replies long poll may legitimately take up to WAIT_MAX seconds)
+        self.server.unwatch(self.connection)
         return data
 
     def _html(self, code, page):
@@ -1940,6 +1945,7 @@ class Server(ThreadingHTTPServer):
         self.hs_per_addr = envnum("CREDO_REMOTE_BRIDGE_HS_PER_ADDR", HS_PER_ADDR)
         self.addr_lock = threading.Lock()
         self.per_addr = {}                    # ("hs" | "unv", address key) -> count
+        self.drops = {}                       # reason -> (count since report, last report)
         self.dl_lock = threading.Lock()
         self.deadlines = {}
         ThreadingHTTPServer.__init__(self, addr, Handler)
@@ -2006,6 +2012,18 @@ class Server(ThreadingHTTPServer):
         with self.hs_lock:
             self.hs.pop(sock, None)
 
+    def _drop(self, why):
+        """Count a silently dropped connection; log at most one line per reason a minute
+        (so a flood cannot fill the log, but a real failure is visible)."""
+        now = time.time()
+        with self.hs_lock:
+            n, last = self.drops.get(why, (0, 0.0))
+            n += 1
+            show = now - last >= 60
+            self.drops[why] = (0 if show else n, now if show else last)
+        if show:
+            log("connection dropped: %s (%d since last report)" % (why, n))
+
     def _conn(self, sock, client_address):
         conn, held, pool = sock, [], None
         try:
@@ -2015,32 +2033,32 @@ class Server(ThreadingHTTPServer):
             if self.proxy:
                 ip = read_proxy_header(sock)
                 if ip is None:
-                    return
+                    return self._drop("no or bad PROXY header")
             key = addr_key(ip)
             # the per-address cap applies as soon as the address is known, before TLS
             if not self.addr_acquire("hs", key, self.hs_per_addr):
-                return
+                return self._drop("per-address handshake cap")
             held.append(("hs", key))
             verified = False
             if self.ctx is not None:
                 try:
                     conn = self.ctx.wrap_socket(sock, server_side=True)
-                except (ssl.SSLError, OSError, ValueError):
-                    return
+                except (ssl.SSLError, OSError, ValueError) as exc:
+                    return self._drop("TLS handshake failed: %s" % type(exc).__name__)
                 verified = self.cert_ok(conn)
             self.unwatch(sock)
             self._hs_done(sock)
             self.addr_release(*held.pop())
             if verified:
                 if not self.pool_ver.acquire(blocking=False):
-                    return
+                    return self._drop("verified pool full")
                 pool = self.pool_ver
             else:
                 if not self.addr_acquire("unv", key, self.max_per_addr):
-                    return
+                    return self._drop("per-address cap (unverified)")
                 held.append(("unv", key))
                 if not self.pool_unv.acquire(blocking=False):
-                    return
+                    return self._drop("unverified pool full")
                 pool = self.pool_unv
             conn.settimeout(Handler.timeout)
             self.RequestHandlerClass(conn, (ip, client_address[1], verified), self)
