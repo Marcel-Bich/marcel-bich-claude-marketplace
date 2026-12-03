@@ -2620,7 +2620,7 @@ def run_post(args):
     if args.in_reply_to and not MSG_ID_RE.match(args.in_reply_to):
         print("post: --in-reply-to must be a message_id (16 hex characters)")
         return 2
-    text = mask_pair_codes(" ".join(args.text))
+    text = " ".join(args.text)
     if not text.strip():
         print("post: empty text")
         return 2
@@ -2630,17 +2630,38 @@ def run_post(args):
                     "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}}
     if args.in_reply_to:
         ev["event"]["chat_id"] = args.in_reply_to
-    redact = os.path.join(HERE, "..", "hooks", "credo-remote-mirror-redact.jq")
-    try:
-        r = subprocess.run(["jq", "-c", "-f", redact], input=json.dumps(ev).encode("utf-8"),
-                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30)
-    except (OSError, subprocess.SubprocessError):
-        print("post: jq is needed for masking")
-        return 2
-    out = r.stdout.decode("utf-8").strip()
-    if r.returncode != 0 or not out:
+    # A signed credo-order block (payload + SSH signature) must reach the agent byte for
+    # byte, or the signature and the order id break. Its free-text body is still checked
+    # with the redact filter; if masking would change it, the post is refused instead.
+    blocks = []
+
+    def keep(m):
+        blocks.append(m.group(0))
+        return "CREDOSIGNEDBLOCK%dX" % (len(blocks) - 1)
+
+    text = mask_pair_codes(SIGNED_BLOCK_RE.sub(keep, text))
+    for blk in blocks:
+        body = blk.split("\norder:\n", 1)[-1].split("-----END CREDO ORDER-----", 1)[0]
+        masked = redact_text(mask_pair_codes(body))
+        if masked is None:
+            print("post: masking failed, nothing queued")
+            return 2
+        if masked != body:
+            print("post: the signed order contains secret-like text; remove it and sign again")
+            return 2
+    ev["event"]["text"] = text
+    out = redact_json(ev)
+    if out is None:
         print("post: masking failed, nothing queued")
         return 2
+    if blocks:
+        d = json.loads(out)
+        e = d.get("event") or d   # the filter emits the event object itself
+        t = e["text"]
+        for n, blk in enumerate(blocks):
+            t = t.replace("CREDOSIGNEDBLOCK%dX" % n, blk)
+        e["text"] = t
+        out = json.dumps(d)
     ensure_dirs()
     path = sp("inbox", "%d-%s.json" % (time.time_ns(), secrets.token_hex(4)))
     tmp = path + ".tmp"
@@ -2650,6 +2671,36 @@ def run_post(args):
     os.replace(tmp, path)
     print("post: queued for %s" % agent["name"])
     return 0
+
+
+SIGNED_BLOCK_RE = re.compile(
+    r"-----BEGIN CREDO ORDER-----\ncredo-order v1\nid: [0-9a-f-]{36}\n.*?\norder:\n.*?"
+    r"-----END CREDO ORDER-----\n-----BEGIN SSH SIGNATURE-----\n[A-Za-z0-9+/=\n]+"
+    r"-----END SSH SIGNATURE-----\n?", re.S)
+
+
+def redact_json(obj):
+    """obj masked by the shared redact filter (JSON string), or None when jq fails."""
+    redact = os.path.join(HERE, "..", "hooks", "credo-remote-mirror-redact.jq")
+    try:
+        r = subprocess.run(["jq", "-c", "-f", redact], input=json.dumps(obj).encode("utf-8"),
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    out = r.stdout.decode("utf-8").strip()
+    return out if r.returncode == 0 and out else None
+
+
+def redact_text(text):
+    """text masked by the redact filter (as an event text field), or None on failure."""
+    out = redact_json({"event": {"type": "bridge_post", "text": text}})
+    if out is None:
+        return None
+    try:
+        d = json.loads(out)
+        return (d.get("event") or d)["text"]   # the filter emits the event object itself
+    except (ValueError, KeyError, TypeError, AttributeError):
+        return None
 
 
 def run_agent(args):

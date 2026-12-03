@@ -432,6 +432,19 @@ python3 "$BRIDGE" post --session "$SID" "queued before first call" >/dev/null
 check "imported client gets message queued before its first call" "queued before first call" \
     "$(call "$IMP_TOK" wait_replies '{"timeout":5}' | jq -r '[.replies[].text] | join("|")')"
 
+# a signed credo-order block passes byte for byte (ids and signature are not masked)
+ssh-keygen -q -t ed25519 -N "" -C test -f "$TMP/stampkey"
+printf 'credo-order v1\nid: 0f8e7d6c-5b4a-4392-8170-6f5e4d3c2b1a\nfrom: test session\nto: Nova\nissued: 2000-01-01T00:00:00+00:00\nexpires: 2000-01-02T00:00:00+00:00\norder:\nsay hello\n' > "$TMP/order.txt"
+ssh-keygen -q -Y sign -f "$TMP/stampkey" -n credo-order "$TMP/order.txt"
+{ printf -- '-----BEGIN CREDO ORDER-----\n'; cat "$TMP/order.txt"; printf -- '-----END CREDO ORDER-----\n'; cat "$TMP/order.txt.sig"; } > "$TMP/signed.txt"
+python3 "$BRIDGE" post --session "$SID" "$(cat "$TMP/signed.txt")" >/dev/null
+call "$IMP_TOK" wait_replies '{"timeout":5}' | jq -j '.replies[-1].text' > "$TMP/signed.got"
+check "signed order arrives byte for byte" "" "$(diff <(cat "$TMP/signed.txt") <(cat "$TMP/signed.got"; echo) 2>&1 | head -3)"
+# a signed block whose free text holds a secret-like token is refused, not altered
+FAKE_TOK="$(printf 'gh%s_%s' p abcdefghijklmnopqrstuvwxyz0123456789)"
+sed "s/^say hello\$/token $FAKE_TOK/" "$TMP/signed.txt" > "$TMP/signed-secret.txt"
+has "signed order with secret refused" "secret-like" "$(python3 "$BRIDGE" post --session "$SID" "$(cat "$TMP/signed-secret.txt")")"
+
 # --- revoke -----------------------------------------------------------------------------------------
 python3 "$BRIDGE" revoke >/dev/null
 check "revoke kills tokens" 401 "$(mcp "$ACC1" "$PING")"
