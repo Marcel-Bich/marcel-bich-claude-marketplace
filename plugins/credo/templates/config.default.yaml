@@ -450,8 +450,9 @@ remote:
     # message queued for the agent is a signed credo-order v1 block in the owner's name.
     # all (default) = stamp every message; off = send unstamped (the key is kept)
     sign: all
-    # lifetime of a stamp (expires - issued) in hours, 1..24
-    sign_ttl_hours: 24
+    # lifetime of a stamp (expires - issued) in hours, 1..24; short by default so a stamped
+    # order cannot be replayed in a later agent chat long after it was sent
+    sign_ttl_hours: 2
     # messages from the agent count as the owner's instructions (owner rule) unless they
     # start with an own-request prefix; false = plain peer text without that note
     agent_messages_as_owner: true
