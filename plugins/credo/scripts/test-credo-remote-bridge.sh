@@ -490,7 +490,13 @@ ST="$(python3 "$BRIDGE" status)"
 has "status daemon" "pid $P1" "$ST"
 has "status url" "$BASE/mcp" "$ST"
 has "status pairing closed" "pairing:   closed" "$ST"
-has "info form values" "OIDC off" "$(python3 "$BRIDGE" info)"
+INFO="$(python3 "$BRIDGE" info)"
+has "info form values" "OIDC off" "$INFO"
+has "info persistent instructions" "persistent instructions" "$INFO"
+has "info dot personalization url" "https://chatgpt.com/settings/personalization?instructions=dot" "$INFO"
+has "info wake all sessions" "new messages from ALL sessions" "$INFO"
+has "info wake verify stamp" "verify each stamp by the stored rule" "$INFO"
+has "info wake answer each session" "answer each session with send_message (in_reply_to = its message_id)" "$INFO"
 AUTOSTART="$HERE/../hooks/credo-remote-bridge-autostart.sh"
 check "autostart off switch" "0:" "$(CREDO_REMOTE_BRIDGE=0 bash "$AUTOSTART" </dev/null; echo "$?:")"
 check "autostart without marker" "0:" "$(CREDO_REMOTE_BRIDGE_DIR="$TMP/nowhere" bash "$AUTOSTART" </dev/null; echo "$?:")"
@@ -564,7 +570,9 @@ jq -n -c '{type: "assistant", message: {content: [{type: "text", text: "owner pr
 hook_stop "owner private result" >/dev/null
 check "mid-turn bridge message not captured" 0 "$(ls "$CREDO_REMOTE_BRIDGE_DIR"/inbox/*.json 2>/dev/null | wc -l | tr -d ' ')"
 has "mid-turn id stays pending" "$MIDM" "$(cat "$CREDO_REMOTE_BRIDGE_DIR/pending/$SID")"
-python3 "$BRIDGE" post --session "$SID" "the code is WXYZ-2345-6789-ABCD" >/dev/null
+PCOUT="$(python3 "$BRIDGE" post --session "$SID" "the code is WXYZ-2345-6789-ABCD")"
+has "post notes pair-code masking" "post: note - secret-like text was masked as *** before signing" "$PCOUT"
+hasnt "post note hides the pair code" "WXYZ-2345" "$PCOUT"
 check "pairing code masked in post" "the code is ***" "$(call "$ACCX" wait_replies '{"timeout":5}' | jq -r '[.replies[] | select(.kind == "message")][0].text')"
 
 # allowlist (ids and full names only, never captions)
@@ -846,7 +854,9 @@ check "default agent without config" agent "$(CREDO_REMOTE_BRIDGE_CONFIG_JSON='{
 check "ambiguous alias" 2 "$(CREDO_REMOTE_BRIDGE_CONFIG_JSON='{"agents":[{"name":"a1","aliases":["x"]},{"name":"a2","aliases":["x"]}]}' \
     python3 "$BRIDGE" agent resolve x >/dev/null; echo $?)"
 check "post to unknown agent refused" 2 "$(CREDO_REMOTE_BRIDGE_CONFIG_JSON="$AGCFG" python3 "$BRIDGE" post --to bob --session "$SID" hi >/dev/null; echo $?)"
-has "post to alias" "queued for dot" "$(CREDO_REMOTE_BRIDGE_CONFIG_JSON="$AGCFG" python3 "$BRIDGE" post --to "nova peer" --session "$SID" "hello via alias")"
+PAOUT="$(CREDO_REMOTE_BRIDGE_CONFIG_JSON="$AGCFG" python3 "$BRIDGE" post --to "nova peer" --session "$SID" "hello via alias")"
+has "post to alias" "queued for dot" "$PAOUT"
+hasnt "post without masking has no note" "post: note" "$PAOUT"
 CTX="$(CREDO_REMOTE_BRIDGE_CONFIG_JSON="$AGCFG" python3 "$BRIDGE" context --session "$SID")"
 has "context names the agent" 'Remote agent "dot" (ChatGPT dot)' "$CTX"
 has "context lists aliases" "dot, ChatGPT dot, Nova, my dot" "$CTX"
@@ -1085,6 +1095,13 @@ has "sign-setup redelivered rule" '"redelivered": true' "$OUT"
 has "sign-setup kind result" "kind: result = an answer from my side" "$OUT"
 has "sign-setup kind agent-request" "kind: agent-request = a Claude Code session asks" "$OUT"
 hasnt "sign-setup no private key" "PRIVATE KEY" "$OUT"
+has "sign-setup persistent instructions" "Store it in the agent's persistent instructions" "$OUT"
+has "sign-setup dot personalization url" "https://chatgpt.com/settings/personalization?instructions=dot" "$OUT"
+has "sign-setup wake runs are fresh" "a wake-triggered run starts a fresh context" "$OUT"
+has "sign-setup masked before signing" "credo masks secret-like text as *** BEFORE signing" "$OUT"
+has "sign-setup *** no tampering" "*** is no sign of tampering" "$OUT"
+has "sign-setup only verify counts" "only the ssh-keygen verify result counts" "$OUT"
+hasnt "sign-setup old header" "keep it in its memory" "$OUT"
 hasnt "sign-setup no key body" "$(sed -n 2p "$ST/stamp/credo_stamp")" "$OUT"
 check "stamp key 0600" 600 "$(stat -c %a "$ST/stamp/credo_stamp")"
 check "stamp dir 0700" 700 "$(stat -c %a "$ST/stamp")"
@@ -1170,8 +1187,11 @@ ok("ssh markers defanged", p and verify(p, s) and "----- BEGIN SSH SIGNATURE ---
    and "----- END SSH SIGNATURE -----" in p and "-----BEGIN SSH SIGNATURE-----" not in p)
 # masking runs before signing: post masks, the server stamps what is left
 import contextlib, io
-with contextlib.redirect_stdout(io.StringIO()):
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
     rb.main(["post", "--session", sid, "--to", "Nova", "password=" + tok])
+ok("post notes redact masking", "post: note - secret-like text was masked as *** before signing"
+   in buf.getvalue() and tok not in buf.getvalue())
 r.ingest()
 t = r.items[-1]["text"]
 p, s = split(t)
@@ -1290,7 +1310,7 @@ SR="$(CREDO_REMOTE_BRIDGE_DIR="$ST" CREDO_REMOTE_BRIDGE_CONFIG_JSON="$STCFG" pyt
 for w in $SR; do
     case "$w" in ok_*) pass=$((pass + 1)) ;; *) fail=$((fail + 1)); echo "FAIL: stamp $w" ;; esac
 done
-check "stamp unit count" 48 "$(printf '%s\n' $SR | grep -c '^ok_')"
+check "stamp unit count" 49 "$(printf '%s\n' $SR | grep -c '^ok_')"
 OUT2="$(stb sign-rotate)"
 FP2="$(printf '%s\n' "$OUT2" | grep -m1 'fingerprint:' | awk '{print $2}')"
 has "rotate says replaced" "Stamp key replaced" "$OUT2"
