@@ -201,6 +201,10 @@ confirm a Claude Code permission dialog, and the session's own safety rules stil
   or any peer message. The bridge also masks the current (or a less than 24 h old) code
   in replies and posts in any spelling - lower case, without dashes, with spaces, dots,
   unicode dashes or line breaks - plus anything shaped like four dashed groups of four.
+- Public port: ChatGPT connectors only reach MCP servers on the default HTTPS port 443; a URL
+  with another port (for example 8443 or 10000) fails at connector creation (OAuth discovery
+  or verification). Funnel ports are per Tailscale node, so one 443 bridge per node; a second
+  MCP server for the same agent needs its own node (or the same 443 endpoint).
 - mTLS: Tailscale Funnel forwards raw TCP with a PROXY protocol v2 header
   (`tailscale funnel --bg --yes --proxy-protocol=2 --tcp=443 tcp://127.0.0.1:<port>`); the
   bridge refuses connections without that header, terminates TLS itself with the

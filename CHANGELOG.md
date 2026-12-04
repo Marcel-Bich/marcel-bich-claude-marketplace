@@ -8,6 +8,12 @@ Consolidated changelog of all plugins in this marketplace. Newest first. Months 
 
 #### v0.95
 
+##### v0.95.2
+
+###### Changed
+
+- Remote bridge docs: ChatGPT connectors only reach MCP servers on port 443; a second MCP server for the same agent needs its own Tailscale node.
+
 ##### v0.95.1
 
 ###### Fixed
