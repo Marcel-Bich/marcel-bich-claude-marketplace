@@ -167,6 +167,18 @@ You can type a few short shorthands in chat; credo's SessionStart hook teaches t
 | `/credo:session-passive`    | Set the session to passive (clarifications only)               |
 | `/credo:session-autonomous` | Set the session to autonomous (unattended GO items, keep-alive)|
 | `/credo:session-move`       | Move sessions to another profile (only on your own invocation) |
+| `/credo:role-task`          | Default role task/build (implements GO items, commits/push)    |
+| `/credo:role-plan`          | Default role plan/clarify (clarifies items, no commits/push)   |
+| `/credo:role-clear`         | Clear the default role (the agent does everything again)       |
+| `/credo:sandbox-promote`    | Promote an accepted sandbox artifact to `.credo/sandbox/`      |
+| `/credo:explain`            | Explain something in depth (what/why/example/consequences)     |
+| `/credo:disable`            | Switch the items workflow off here (reversible)                |
+| `/credo:enable`             | Enable credo for this directory (overrides a decline)          |
+| `/credo:self-restart`       | Restart and resume this same session (e.g. plugin updates)     |
+| `/credo:self-reload`        | Reload plugins and skills of this session (cheap first try)    |
+| `/credo:self-compact`       | Run the real /compact on this session after compact-plus       |
+| `/credo:peer-lan`           | Start, stop, or check the LAN peer relay (no cloud)            |
+| `/credo:peer-remote`        | Connect a cloud agent to your sessions as a peer (remote bridge) |
 
 credo also ships auto-discovered skills that trigger on their own (including audit, diag, verify, items, rules, requirements-verbatim, optimize, budget, compact-plus, orchestration, safety, cross-cutting-checklist-generator, skill-capture, wsl-env, pr-vetting, issue-triage, and the session-mode skills). You do not call them by hand; they apply when they apply, including inside subagents.
 
@@ -187,6 +199,8 @@ ROADMAP.md          <- All milestones
 ```
 
 Typical GSD flow: `/gsd:new-project` (or `/gsd:map-codebase` for existing code) -> `/gsd:new-milestone` -> `/clear` then `/gsd:plan-phase N` -> `/clear` then `/gsd:execute-phase N` (repeat) -> `/gsd:complete-milestone`. See `/gsd:help` for the full command set.
+
+First-time GSD use: after installing the get-shit-done plugin, run `/gsd:setup` once and restart Claude Code, otherwise the `/gsd:*` commands are not available.
 
 ---
 
@@ -337,6 +351,8 @@ Deeper command tables for the wider marketplace:
 
 | Command           | Purpose                                               |
 | ----------------- | ----------------------------------------------------- |
+| `/hydra:create`   | Create a new Git worktree for isolated work           |
+| `/hydra:spawn`    | Start an agent in an existing worktree                |
 | `/hydra:parallel` | Spawn multiple agents simultaneously across worktrees |
 | `/hydra:list`     | Show all worktrees with paths and branches            |
 | `/hydra:status`   | Detailed status including uncommitted changes         |

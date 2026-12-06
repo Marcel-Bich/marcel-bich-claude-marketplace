@@ -29,6 +29,9 @@ commands:
   session-autonomous:
     description: Set the session mode to autonomous (work approved GO items unattended, hook-enforced keep-alive on)
     source: commands/session-autonomous.md
+  session-move:
+    description: Move Claude Code sessions from one profile (CLAUDE_CONFIG_DIR) to another; plan, copy + verify, user-tested resume, user-run cleanup script
+    source: commands/session-move.md
   role-task:
     description: Set this session's default role to task/build (owns implementing GO items incl. commits/push per dogma)
     source: commands/role-task.md
@@ -48,8 +51,23 @@ commands:
     description: Run the optimisation audit for this repo (opt-in, read-only scan, findings offered one by one)
     source: commands/optimize.md
   disable:
-    description: Disable credo for this directory (silence onboarding and the [credo] line here, reversible)
+    description: Switch the credo items workflow off for this directory and this session (silence onboarding and the workflow text here; model presets and shorthands stay on, reversible)
     source: commands/disable.md
   enable:
     description: Enable credo for this directory (opt in; overrides a previous decline)
     source: commands/enable.md
+  self-restart:
+    description: Restart this Claude Code session and resume exactly the same session in the same profile (e.g. to apply plugin updates)
+    source: commands/self-restart.md
+  self-reload:
+    description: Reload plugins and skills of this session (/reload-plugins, /reload-skills typed into its own tmux pane) and wake it with "."; the cheap first try after a plugin update, cc-up only as fallback
+    source: commands/self-reload.md
+  self-compact:
+    description: Run the real /compact on this session after compact-plus, typed into its own tmux pane once the session is idle with an empty input field
+    source: commands/self-compact.md
+  peer-lan:
+    description: Start, stop, or check the LAN peer relay (cross-machine peer messaging, no cloud)
+    source: commands/peer-lan.md
+  peer-remote:
+    description: Connect a cloud agent (e.g. ChatGPT) to your Claude Code sessions as a peer (remote bridge, MCP over Tailscale Funnel)
+    source: commands/peer-remote.md
