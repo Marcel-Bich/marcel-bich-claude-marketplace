@@ -599,9 +599,14 @@ def agent_name_conflict(name):
     return None
 
 
+def from_name_max():
+    """Longest from-name the peer envelope keeps (credo-peer-lan.py FROM_NAME_MAX, 80)."""
+    return int(getattr(peerlan(), "FROM_NAME_MAX", 80))
+
+
 def agent_label(a):
-    """The from-name of the agent's messages: "<name> - <kind>" (the peer envelope keeps
-    only letters, digits, space . _ - and 20 characters, so no parentheses)."""
+    """The from-name of the agent's messages: "<name> - <kind>" (letters, digits, space
+    . _ - only, so no parentheses; cut at 20 characters like a session caption)."""
     return session_name.clean("%s - %s" % (a["name"], a["kind"]) if a["kind"] else a["name"],
                               session_name.NAME_MAX) or "remote agent"
 
@@ -1142,15 +1147,27 @@ def allowed_sids(rows=None):
     return set(want) | set(r["session"] for r in (rows if rows is not None else exposed_sessions()))
 
 
-def resolve_session(target, rows=None):
+def session_matches(target, rows=None):
+    """The exposed sessions `target` names: its full name or session id (exact, one row),
+    else the full name without backticks or the session's own name (caption, the session
+    part of the full name), case-insensitive - possibly several rows."""
     target = str(target or "").strip()
     if not target:
-        return None
+        return []
     rows = exposed_sessions() if rows is None else rows
     for r in rows:
         if target in (r["name"], r["session"]):
-            return r
-    return None
+            return [r]
+    fold = target.casefold()
+    return [r for r in rows if fold in (r["name"].replace("`", "").casefold(),
+                                        str(r.get("caption") or "").casefold())]
+
+
+def resolve_session(target, rows=None):
+    """The one exposed session `target` names (see session_matches), else None (none or
+    ambiguous)."""
+    hits = session_matches(target, rows)
+    return hits[0] if len(hits) == 1 else None
 
 
 def add_pending(sid, msg_id):
@@ -1737,19 +1754,25 @@ class Identities(object):
                                        identity_handle(key))
 
     def label(self, key):
-        """The short from-name for the peer envelope (Claude Code keeps 20 characters of
-        letters, digits, space . _ -): "<name> <kind>" ("Research chat", "3f2a workchat");
-        an agent (bound, or a pre-#230 client) keeps its configured "<name> - <kind>"."""
+        """The from-name for the peer envelope (letters, digits, space . _ -, at most the
+        envelope's FROM_NAME_MAX of 80): "<name> <kind> <4 hex>" ("Research chat 3f2a",
+        "ChatGPT workchat 3f2a" without a name of its own). Only the name part is cut, so
+        kind and handle always survive and two long names stay apart. An agent (bound, or
+        a pre-#230 client) keeps its configured "<name> - <kind>"."""
         with self.lock:
             agent = self._agent(key)
             if agent:
                 return agent_label(agent_by_name(agent))
-            short = session_name.clean("%s %s" % (self.name_part(key), self.kind(key)),
-                                       session_name.NAME_MAX) or "remote peer"
-            if any(short.casefold().startswith(agent_label(a).casefold()) for a in agents()):
-                # never the agent's envelope name, also not after the 20-character cut
-                short = "%s %s" % (identity_handle(key)[:4], self.kind(key))
-            return short
+            tail = " %s %s" % (self.kind(key), identity_handle(key)[:4])
+            room = from_name_max() - len(tail)
+            own = (self.ids.get(key) or {}).get("name") if self.renamed(key) else None
+            labels = [session_name.clean(n or "", room) + tail
+                      for n in (own, self.harness(key), "remote")]
+            taken = [agent_label(a).casefold() for a in agents()]
+            for lab in labels:
+                if lab != tail and not any(lab.casefold().startswith(t) for t in taken):
+                    return lab
+            return tail.strip()
 
     def resolve(self, target, live_keys=None):
         """A live identity key by handle, canonical name, display name or short label
@@ -1929,13 +1952,18 @@ def read_proxy_header(sock):
 # ---------------------------------------------------------------------------
 # MCP tools
 # ---------------------------------------------------------------------------
+TOOLS_HINT = ("tools lists every tool this bridge offers now. If one of them is missing "
+              "from your own tool list, the client still holds an older list: refresh the "
+              "tools in the connector (plugin/MCP) settings, then start a new chat.")
 TOOLS = [
     {"name": "list_sessions",
-     "description": "List the Claude Code sessions you may talk to. Use the name (or "
-                    "session id) with send_message and wait_replies. Also returns you (this "
-                    "conversation's display name, kind and handle) and remote_peers: other "
-                    "remote chats and agents, most recently active first (name, kind, handle); "
-                    "send_message accepts their handle or name too.",
+     "description": "List the Claude Code sessions you may talk to. Use the name, the "
+                    "session's own name (the last part of the name, before +) or the "
+                    "session id with send_message and wait_replies. Also returns you (this "
+                    "conversation's display name, kind and handle), remote_peers: other "
+                    "remote chats and agents, most recently active first (name, kind, handle; "
+                    "send_message accepts their handle or name too), bridge_version and "
+                    "tools (the tool names this bridge offers now).",
      "inputSchema": {"type": "object", "properties": {}},
      "annotations": {"readOnlyHint": True, "title": "List sessions"}},
     {"name": "send_message",
@@ -1949,8 +1977,9 @@ TOOLS = [
                     "a code: session_unknown, session_offline, invalid_argument, "
                     "message_rejected, internal_error.",
      "inputSchema": {"type": "object", "properties": {
-         "session": {"type": "string", "description": "Session name or session id, or a "
-                                                      "remote peer's handle or name"},
+         "session": {"type": "string", "description": "Session name (full or its own "
+                                                      "name), session id, or a remote "
+                                                      "peer's handle or name"},
          "text": {"type": "string", "maxLength": MAX_TEXT}},
          "required": ["session", "text"]},
      "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False,
@@ -2221,7 +2250,9 @@ class Bridge(object):
             {"name": r["name"], "session_id": r["session"], "status": r["status"],
              "machine": "this" if r["kind"] == "local" else "lan",
              "auto_reply": r["kind"] == "local"} for r in rows],
-            "you": self.me(who), "remote_peers": self.remote_peers(who)})
+            "you": self.me(who), "remote_peers": self.remote_peers(who),
+            "bridge_version": VERSION, "tools": [t["name"] for t in TOOLS],
+            "tools_hint": TOOLS_HINT})
 
     def tool_rename(self, who, args):
         """Set the caller's display name (like /rename). A configured agent's name or alias
@@ -2270,7 +2301,14 @@ class Bridge(object):
             return tool_error(ERR_INVALID_ARGUMENT, "empty text")
         if len(text) > MAX_TEXT:
             return tool_error(ERR_INVALID_ARGUMENT, "text too long", limit=MAX_TEXT)
-        row = resolve_session(args.get("session"))
+        hits = session_matches(args.get("session"))
+        if len(hits) > 1:
+            names = [r["name"] for r in hits]
+            return tool_error(ERR_SESSION_UNKNOWN, "session name %r is ambiguous, it matches "
+                              "%s; use the full name or the session id"
+                              % (str(args.get("session")).strip(), ", ".join(names)),
+                              matches=names)
+        row = hits[0] if hits else None
         if row is None:
             peer = self.identities.resolve(
                 args.get("session"),
@@ -2289,7 +2327,7 @@ class Bridge(object):
                   " " + note if note else "", text)
         if pl.body_has_envelope_delim(body):
             return tool_error(ERR_MESSAGE_REJECTED, "the text contains a peer envelope tag")
-        from_name = session_name.clean(who["label"], session_name.NAME_MAX) or "remote chat"
+        from_name = session_name.clean(who["label"], from_name_max()) or "remote chat"
         sid = row["session"]
         self.replies.base(who["key"], self.base_since(who))
         if row["kind"] == "local":
@@ -3868,6 +3906,26 @@ def resolve_post_peer(target):
     return (identity_handle(key), reg.canonical(key), key) if key else None
 
 
+def owners_map():
+    """message_id -> identity key of the conversation that sent it (replies.json)."""
+    owners = (read_json(sp("replies.json"), {}) or {}).get("owners") or {}
+    return owners if isinstance(owners, dict) else {}
+
+
+def reply_target(key):
+    """Who a reply to a message of identity `key` really goes to: the agent's name for an
+    identity bound to an agent, else the conversation's canonical name. None for an owner
+    the registry does not know or a pre-#230 client without conversation ids (both are
+    routed like the agent)."""
+    if not isinstance(key, str) or not key:
+        return None
+    reg = Identities()
+    e = reg.get(key)
+    if not e or not e.get("hash"):
+        return None
+    return reg.agent_of(key) or reg.canonical(key)
+
+
 def run_post(args):
     """Queue a message from a session to the agent (masked like replies): spontaneous, or
     with --in-reply-to the result, error, question or progress for one of its messages.
@@ -3904,8 +3962,7 @@ def run_post(args):
     if peer and args.in_reply_to:
         # a reply goes to the conversation that sent the message; naming another one with
         # --to would only mislead (the reply follows the message's owner anyway)
-        owners = (read_json(sp("replies.json"), {}) or {}).get("owners") or {}
-        if not isinstance(owners, dict) or owners.get(args.in_reply_to) != peer[2]:
+        if owners_map().get(args.in_reply_to) != peer[2]:
             print("post: --in-reply-to %s was not sent by %s" % (args.in_reply_to, peer[1]))
             return 2
     if peer:
@@ -3957,7 +4014,13 @@ def run_post(args):
     with os.fdopen(fd, "w") as fh:
         fh.write(out)
     os.replace(tmp, path)
-    print("post: queued for %s" % (peer[1] if peer else agent["name"]))
+    if peer:
+        target = peer[1]
+    elif args.in_reply_to and not args.to:
+        target = reply_target(owners_map().get(args.in_reply_to)) or agent["name"]
+    else:
+        target = agent["name"]
+    print("post: queued for %s" % target)
     if masked_note:
         print("post: note - secret-like text was masked as *** before signing")
     return 0

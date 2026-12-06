@@ -378,6 +378,16 @@ redact_case "normal: long word without digits" "echo supercalifragilisticexpiali
 redact_case "NAME = value with spaces" "API_SECRET = hunter2 make deploy" "API_SECRET = *** make deploy"
 redact_case "password = value with spaces" "echo password = hunter2" "echo password = ***"
 redact_case "normal: spaced assignment of a plain name" "make VERSION = 1.2 build" "make VERSION = 1.2 build"
+# credo canonical peer names (`harness`--`kind`--`name`+hex) are names, not secrets (#231)
+redact_case "normal: canonical peer name without backticks" "reply to ChatGPT--workchat--acme-work-desk+7c1d now" "reply to ChatGPT--workchat--acme-work-desk+7c1d now"
+redact_case "normal: canonical peer name with backticks" 'reply to `ChatGPT`--`chat`--`acme-research-desk-number-1234567890`+3f2a now' 'reply to `ChatGPT`--`chat`--`acme-research-desk-number-1234567890`+3f2a now'
+redact_case "normal: long canonical name without backticks" "to ChatGPT--chat--acme-research-desk-number-1234567890+3f2a." "to ChatGPT--chat--acme-research-desk-number-1234567890+3f2a."
+redact_case "normal: claude session canonical name" "ask Claude--box-1--acme-task-build-2+a-e-4-8-d8 first" "ask Claude--box-1--acme-task-build-2+a-e-4-8-d8 first"
+redact_case "canonical name next to a secret" "ChatGPT--workchat--acme-work-desk+7c1d TOKEN=abc123 0123456789abcdef0123456789abcdef" "ChatGPT--workchat--acme-work-desk+7c1d TOKEN=*** ***"
+redact_case "secret in a canonical-like part over 40 chars" "x--y--0123456789abcdef0123456789abcdef0123456789+ab12" "***"
+redact_case "secret run glued to a canonical tail" "ChatGPT--chat--x+ab120123456789abcdef0123456789abcdef" "***"
+redact_case "long hex run with dashes" "echo 0123456789abcdef--0123456789abcdef0123456789abcdef" "echo ***"
+redact_case "provider token beside a canonical name" "ChatGPT--chat--x+ab12 ghp_abcdefghijklmnop12" "ChatGPT--chat--x+ab12 ***"
 run "redact: ask question" ask "$(ask_payload toolu_X1 'Use TOKEN=abc123 for the run?')"
 check "redact: ask question masked" "Use TOKEN=*** for the run?" "$(jqf '.questions[0].question')"
 new_case

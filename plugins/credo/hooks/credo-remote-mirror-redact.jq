@@ -19,12 +19,26 @@
 #   7. user:password@host in URLs
 #   8. provider token prefixes (ghp_, github_pat_, xox*-, sk-)
 #   9. runs of 32 or more letters, digits and + _ = - that hold both a letter and a digit
-#      (hex hashes, base64 secrets; plain words, paths and short hashes are left alone)
+#      (hex hashes, base64 secrets; plain words, paths and short hashes are left alone).
+#      A credo canonical peer name (`harness`--`kind`--`name`+hex, with or without
+#      backticks, every part at most 40 characters) is a name, not a secret, and stays.
 # Masked parts become "***"; the surrounding text stays readable.
 
 # pem runs on a whole string first (see scrub), so a key cut by a block boundary is still masked.
 def pem:
   gsub("(?i)(?<b>-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----)[\\s\\S]*?(?:(?<e>-----END [A-Z0-9 ]*PRIVATE KEY-----)|\\z)"; "\(.b)\n***\(if .e == null then "" else "\n" + .e end)");
+
+# credo canonical peer name (rule 9 exception): `harness`--`kind`--`name`+<hex tail>, with or
+# without backticks; the tail is 4-8 hex of a remote identity or a session's sid-short
+# (a-e-4-8-d8). A part is a backticked name or a run of letters, digits and . _ ( ) @ : with
+# single hyphens; the name must end at the tail. Atomic groups keep the match linear.
+def canon:
+  "(?>`[^`\\n]{1,40}`|[\\p{L}\\p{N}._()@:]+(?:-[\\p{L}\\p{N}._()@:]+)*)"
+  | "\(.)(?:--\(.))+\\+(?>(?:[0-9a-f]-?){3,11}[0-9a-f])(?![A-Za-z0-9+_=-])";
+# only names whose parts hold at most 40 characters each (credo's display-name limit) stay;
+# a longer part is masked like any other long run
+def canon_ok:
+  .[:rindex("+")] | split("`") | join("") | split("--") | all(length <= 40);
 
 def redact:
   pem
@@ -36,7 +50,9 @@ def redact:
   | gsub("(?i)(?<p>\\b(mysql|mariadb|mysqldump|psql|sshpass|mongosh?|redis-cli)\\b[^|;&\\n]*?\\s-p\\s?)(?!-)[^\\s\"']+"; "\(.p)***")
   | gsub("(?<p>://[^/\\s:@]+:)[^/\\s@]+(?=@)"; "\(.p)***")
   | gsub("\\b(?:ghp|gho|ghu|ghs|ghr|github_pat|xox[abprs]|sk)[-_][A-Za-z0-9_-]{12,}"; "***")
-  | gsub("(?=[A-Za-z0-9+_=-]*[0-9])(?=[A-Za-z0-9+_=-]*[A-Za-z])[A-Za-z0-9+_=-]{32,}"; "***");
+  | gsub("(?<c>" + canon + ")|"
+         + "(?=[A-Za-z0-9+_=-]*[0-9])(?=[A-Za-z0-9+_=-]*[A-Za-z])[A-Za-z0-9+_=-]{32,}";
+         if .c != null and (.c | canon_ok) then .c else "***" end);
 
 # a long string (a remote chat reply of up to 1 MiB) is masked in blocks of 200 lines: jq 1.6
 # gsub slows down with the number of matches times the string length, so a whole-string pass
