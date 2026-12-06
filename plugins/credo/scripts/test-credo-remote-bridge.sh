@@ -385,6 +385,91 @@ hook_stop "leak" >/dev/null
 sleep 2.5
 check "forged marker ignored" 0 "$(call "$ACC1" wait_replies '{"timeout":0}' | jq '.replies | length')"
 
+# transcript preamble (newer Claude Code): "Another Claude session sent a message:" before the
+# envelope is accepted; any other leading text is not
+ENV2="$(sed -n 2p "$TMP/fake/frames.jsonl" | jq -r '.message.content')"
+MID2="$(printf '%s' "$ENV2" | grep -o 'credo-bridge [0-9a-f]\{16\}' | cut -d' ' -f2)"
+MID3="$(call "$ACC1" send_message "{\"session\":\"$SID\",\"text\":\"third\"}" | jq -r .message_id)"
+sleep 0.3
+ENV3="$(tail -n 1 "$TMP/fake/frames.jsonl" | jq -r '.message.content')"
+has "third frame is the third message" "[credo-bridge $MID3]" "$ENV3"
+tr_bridge() { # prompt text, reply text
+    jq -n -c --arg c "$1" '{type: "user", uuid: "u3", message: {content: $c}}' > "$TR"
+    jq -n -c --arg r "$2" '{type: "assistant", message: {content: [{type: "text", text: $r}]}}' >> "$TR"
+}
+tr_bridge "$(printf 'Hello there\n%s' "$ENV3")" "evil-a"
+hook_stop "evil-a" >/dev/null
+tr_bridge "$(printf 'Another Claude session sent a message: x\n%s' "$ENV3")" "evil-b"
+hook_stop "evil-b" >/dev/null
+tr_bridge "$(printf 'Another Claude session sent a message:\nAnother Claude session sent a message:\n%s' "$ENV3")" "evil-c"
+hook_stop "evil-c" >/dev/null
+has "evil prefixes leave the id pending" "$MID3" "$(cat "$CREDO_REMOTE_BRIDGE_DIR/pending/$SID")"
+tr_bridge "$(printf 'Another Claude session sent a message:\n%s' "$ENV2")" "pong-prefixed"
+hook_stop "pong-prefixed" >/dev/null
+hasnt "prefixed: pending cleared" "$MID2" "$(cat "$CREDO_REMOTE_BRIDGE_DIR/pending/$SID")"
+tr_bridge "$(printf '  Another Claude session sent a message:  \n  %s' "$ENV3")" "pong-spaced"
+hook_stop "pong-spaced" >/dev/null
+hasnt "prefixed with whitespace: pending cleared" "$MID3" "$(cat "$CREDO_REMOTE_BRIDGE_DIR/pending/$SID")"
+W2="$(call "$ACC1" wait_replies '{"timeout": 5}')"
+check "prefixed replies captured, evil ones not" "pong-prefixed,pong-spaced" \
+    "$(printf '%s' "$W2" | jq -r '[.replies[] | select(.kind == "result") | .text] | join(",")')"
+check "prefixed reply in_reply_to" "$MID2,$MID3" \
+    "$(printf '%s' "$W2" | jq -r '[.replies[] | select(.kind == "result") | .in_reply_to] | join(",")')"
+
+# current Claude Code: the delivered peer prompt is a meta user entry with origin.kind "peer"
+# (origin.body = envelope body), followed by non-message entries, then the assistant answer
+MID4="$(call "$ACC1" send_message "{\"session\":\"$SID\",\"text\":\"fourth\"}" | jq -r .message_id)"
+sleep 0.3
+ENV4="$(tail -n 1 "$TMP/fake/frames.jsonl" | jq -r '.message.content')"
+MID5="$(call "$ACC1" send_message "{\"session\":\"$SID\",\"text\":\"fifth\"}" | jq -r .message_id)"
+sleep 0.3
+ENV5="$(tail -n 1 "$TMP/fake/frames.jsonl" | jq -r '.message.content')"
+body_of() { printf '%s' "$1" | jq -R -s -r 'sub("^\\s*<cross-session-message[^>]*>\\n"; "") | sub("\\n?</cross-session-message>\\s*$"; "")'; }
+meta_entry() { # content, origin json (or null)
+    jq -n -c --arg c "$1" --argjson o "$2" \
+        '{type: "user", isMeta: true, uuid: "u4", message: {content: $c}} + (if $o == null then {} else {origin: $o} end)'
+}
+peer_origin() { # body (or "" for none)
+    jq -n -c --arg b "$1" '{kind: "peer", from: "unknown", verifiedPeerPid: 4242, verifiedPeerProcStart: "1234",
+        name: "Nova"} + (if $b == "" then {} else {body: $b} end)'
+}
+tr_meta() { # content, origin json, reply text, [mid-turn]
+    : > "$TR"
+    if [ -n "${4:-}" ]; then
+        jq -n -c '{type: "user", uuid: "u0", message: {content: "please run ls"}}' >> "$TR"
+        jq -n -c '{type: "assistant", message: {content: [{type: "tool_use", id: "t1", name: "Bash", input: {}}]}}' >> "$TR"
+    fi
+    meta_entry "$1" "$2" >> "$TR"
+    for t in attachment api-request-blob api-request last-prompt custom-title agent-name mode \
+             permission-mode session-owner atis-latch api-request-route; do
+        jq -n -c --arg t "$t" '{type: $t}' >> "$TR"
+    done
+    jq -n -c --arg r "$3" '{type: "assistant", message: {content: [{type: "text", text: $r}]}}' >> "$TR"
+}
+PRE4="$(printf 'Another Claude session sent a message:\n%s' "$ENV4")"
+PRE5="$(printf 'Another Claude session sent a message:\n%s' "$ENV5")"
+tr_meta "$PRE4" null "meta-no-origin"
+hook_stop "meta-no-origin" >/dev/null
+tr_meta "$PRE4" '{"kind":"task-notification"}' "meta-other-origin"
+hook_stop "meta-other-origin" >/dev/null
+tr_meta "$PRE4" "$(peer_origin "$(body_of "$ENV4")")" "meta-mid-turn" mid
+hook_stop "meta-mid-turn" >/dev/null
+tr_meta "$(printf 'Hello there\n%s' "$ENV5")" "$(peer_origin "$(printf 'Hello there\n%s' "$(body_of "$ENV5")")")" "meta-evil"
+hook_stop "meta-evil" >/dev/null
+has "non-peer meta, mid-turn and evil entries leave ids pending" "$MID4 $MID5" \
+    "$(cut -f1 "$CREDO_REMOTE_BRIDGE_DIR/pending/$SID" | grep -E "^($MID4|$MID5)\$" | tr '\n' ' ')"
+tr_meta "$PRE4" "$(peer_origin "$(body_of "$ENV4")")" "pong-meta"
+hook_stop "pong-meta" >/dev/null
+hasnt "meta peer entry (origin.body): pending cleared" "$MID4" "$(cat "$CREDO_REMOTE_BRIDGE_DIR/pending/$SID")"
+tr_meta "$PRE5" "$(peer_origin "")" "pong-meta-content"
+hook_stop "pong-meta-content" >/dev/null
+hasnt "meta peer entry without body (content fallback): pending cleared" "$MID5" "$(cat "$CREDO_REMOTE_BRIDGE_DIR/pending/$SID")"
+W3="$(call "$ACC1" wait_replies '{"timeout": 5}')"
+check "meta peer replies captured, others not" "pong-meta,pong-meta-content" \
+    "$(printf '%s' "$W3" | jq -r '[.replies[] | select(.kind == "result") | .text] | join(",")')"
+check "meta peer reply in_reply_to" "$MID4,$MID5" \
+    "$(printf '%s' "$W3" | jq -r '[.replies[] | select(.kind == "result") | .in_reply_to] | join(",")')"
+
 # a second client has its own read position
 full_pair
 ACC2="$ACC"
