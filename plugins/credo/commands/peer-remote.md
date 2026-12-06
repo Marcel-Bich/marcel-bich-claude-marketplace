@@ -609,7 +609,7 @@ Residual risks (do not skip):
   ip6tables rules.
 - Container escape to the device (Docker runs as root there): both containers run without
   capabilities, read-only, without `NET_ADMIN` or `/dev/net/tun`; keep the device updated.
-- A 24/7 public listener (Funnel beta) and, with the optional wake channel, a GitHub token on
+- A 24/7 public listener (Funnel beta) and, with the wake channel (recommended), a GitHub token on
   the device (one repo, minimal permissions).
 
 Setup (the agent runs the local commands; the device, tailnet and docker steps are the
@@ -651,17 +651,25 @@ and needs his approval):
 5. ChatGPT: a second connector `https://<node>.<tailnet>.ts.net/mcp`, paired with the
    mailbox's own code (`docker compose exec bridge python3
    /opt/credo/scripts/credo-remote-bridge.py pair`, run by the user himself).
+6. Wake channel on the mailbox (default, opt-out): offer it as a regular step of the setup,
+   not as an afterthought - ask via AskUserQuestion with "set it up" as the recommended
+   answer, and skip it only when the user declines. Say what is lost without it: the
+   mailbox still queues and relays, but it cannot wake the agent (e.g. the dot) while the
+   pc is off. When the pc has no wake channel yet, run `wake setup` on the pc first (so
+   `mailbox-setup` copies `wake.json`; `mailbox-setup --force` refreshes an existing
+   folder). Details below.
 
 Inside the container the bridge gets its certificate and host name from the sidecar's
 LocalAPI socket (`ts_socket`; the sidecar allows uid 10001 with `TS_PERMIT_CERT_UID`), so no
 Tailscale CLI is needed there. Not yet verified on a real device: Funnel raw TCP with PROXY v2
 in userspace mode inside the container, and the LocalAPI certificate call.
 
-Wake channel on the mailbox (optional): `mailbox-setup` copies the pc's `wake.json` (same
-private repo and PR); the user puts a fine-grained GitHub token for that one repo (pull
-requests: read and write) into `data/wake-token` (0600). The mailbox then posts and deletes
-the `wake` comments through the GitHub REST API (no `gh` there); `wake test` checks it,
-`wake setup` stays a pc command. Without a token the mailbox simply does not wake.
+Wake channel on the mailbox (recommended, opt-out; setup step 6): `mailbox-setup` copies the
+pc's `wake.json` (same private repo and PR); the user puts a fine-grained GitHub token for
+that one repo (pull requests: read and write) into `data/wake-token` (0600). The mailbox
+then posts and deletes the `wake` comments through the GitHub REST API (no `gh` there);
+`wake test` checks it, `wake setup` stays a pc command. Without a token the mailbox does not
+wake: messages for the agent wait until it next looks by itself while the pc is off.
 
 ## Config (`remote.bridge.*`, global or profile config; a project config is ignored)
 

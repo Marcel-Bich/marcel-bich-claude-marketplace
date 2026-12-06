@@ -5958,10 +5958,14 @@ Steps (nothing here touched any device yet):
 6. ChatGPT: add a second connector https://%(name)s.<tailnet>.ts.net/mcp (same settings as
    the pc connector) and pair it with the mailbox's own pairing code:
      docker compose exec bridge python3 /opt/credo/scripts/credo-remote-bridge.py pair
-7. Optional wake channel on the mailbox (data/wake.json is copied when the pc has one): a
-   fine-grained GitHub token for that one repo (pull requests: read and write) into
-   data/wake-token (0600, owner 10001); test with
+7. Wake channel on the mailbox (recommended; skip it only if you do not want it): a
+   fine-grained GitHub token for the wake repo alone (pull requests: read and write) into
+   data/wake-token (0600, owner 10001); data/wake.json is copied when the pc has one (else
+   run `wake setup` on the pc first and set up again with --force). Test with
      docker compose exec bridge python3 /opt/credo/scripts/credo-remote-bridge.py wake test
+   Without it the mailbox still queues and relays, but it cannot wake the agent (e.g. the
+   dot): while the pc is off, replies and messages for the agent wait until it next looks
+   by itself.
 """
 
 

@@ -190,6 +190,10 @@ has "setup prints the steps" "mailbox-link https://mbx-1.<tailnet>.ts.net:8443" 
 has "setup names the LAN residual risk" "Docker alone" "$OUT"
 has "setup prints the firewall step" "sh docker-user-firewall.sh apply" "$OUT"
 has "setup prints the digest pinning step" "@sha256:" "$OUT"
+has "setup: wake channel is a recommended step" "7. Wake channel on the mailbox (recommended" "$OUT"
+has "setup: wake channel can be skipped" "skip it only if you do not want it" "$OUT"
+has "setup: says what is lost without the wake channel" "cannot wake the agent" "$OUT"
+hasnt "setup: wake channel no longer a trailing optional note" "Optional wake channel" "$OUT"
 for f in compose.yaml Dockerfile tailnet-policy.jsonc docker-user-firewall.sh ts-config/serve.json ts.env bridge.env \
         data/fed-secret credo/scripts/credo-remote-bridge.py credo/scripts/credo-peer-lan.py \
         credo/scripts/remote-bridge-ca/openai-root-ca.crt credo/hooks/credo-remote-mirror-redact.jq \
