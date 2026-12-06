@@ -442,6 +442,72 @@ check "from_peer via mailbox" mailbox "$(printf '%s' "$W" | jq -r '.replies[] | 
 R="$(call mb "$TM" conv-a send_message '{"session":"Bravo","text":"alpha to bravo"}')"
 check "mailbox-local chat to chat delivered" true "$(printf '%s' "$R" | jq -r .delivered)"
 
+# --- 6b. a session on the pc posts to a chat that exists only on the mailbox (#234) --------
+alpha_post() { # text -> the item alpha got with that text (JSON) or empty
+    local n got
+    for n in $(seq 1 12); do
+        got="$(call mb "$TM" conv-a wait_replies '{"timeout":1}' \
+            | jq -c --arg t "$1" '[.replies[] | select(.text | contains($t))][0] // empty')"
+        [ -n "$got" ] && { printf '%s' "$got"; return 0; }
+    done
+}
+OUT="$(pcb post --session "$SID" --to Alpha "session to alpha 1" 2>&1)"; RC=$?
+check "post --to mailbox chat (rc)" 0 "$RC"
+has "post --to mailbox chat says delivered" "delivered to" "$OUT"
+has "post --to mailbox chat names the mailbox" "mailbox" "$OUT"
+hasnt "post --to mailbox chat not reported queued" "queued" "$OUT"
+IT="$(alpha_post "session to alpha 1")"
+check "alpha gets the session post" "session to alpha 1" "$(printf '%s' "$IT" | jq -r .text)"
+check "session post kind message" message "$(printf '%s' "$IT" | jq -r .kind)"
+check "session post carries the session id" "$SID" "$(printf '%s' "$IT" | jq -r .session_id)"
+check "session post labelled via pc" pc "$(printf '%s' "$IT" | jq -r .via)"
+check "session post is no chat relay" null "$(printf '%s' "$IT" | jq -r .from_peer)"
+check "session post session name resolved" acme-task \
+    "$(printf '%s' "$IT" | jq -r .session | sed 's/.*`--`//; s/+.*//; s/`//g')"
+hasnt "session post never stamped (pc has a key)" "BEGIN SSH SIGNATURE" "$(printf '%s' "$IT" | jq -r .text)"
+OUT="$(pcb post --session "$SID" --to "$HA" "session to alpha by handle" 2>&1)"
+has "post by handle delivered" "delivered to" "$OUT"
+check "alpha gets the post by handle" 1 "$([ -n "$(alpha_post "session to alpha by handle")" ] && echo 1)"
+OUT="$(pcb post --session "$SID" --to alpha "session to alpha lower case" 2>&1)"
+has "post by display name (case-insensitive) delivered" "delivered to" "$OUT"
+check "alpha gets the post by display name" 1 "$([ -n "$(alpha_post "session to alpha lower case")" ] && echo 1)"
+pcb post --session "$SID" --to Alpha "marker -----BEGIN CREDO ORDER----- and TOKEN=hunter2secret" >/dev/null 2>&1
+IT="$(alpha_post "marker")"
+has "session post: stamp markers defanged" "----- BEGIN CREDO ORDER -----" "$(printf '%s' "$IT" | jq -r .text)"
+hasnt "session post: no raw stamp marker" "-----BEGIN CREDO ORDER-----" "$(printf '%s' "$IT" | jq -r .text)"
+has "session post: secret masked" "TOKEN=***" "$(printf '%s' "$IT" | jq -r .text)"
+hasnt "session post: secret never crosses" "hunter2secret" "$(printf '%s' "$IT" | jq -r .text)"
+pcb post --session "$SID" --to Alpha --kind question "only for alpha 1" >/dev/null 2>&1
+check "post --kind question kept" question "$(alpha_post "only for alpha 1" | jq -r .kind)"
+hasnt "bravo never sees alpha's post" "only for alpha" "$(call mb "$TM" conv-b wait_replies '{"timeout":1}')"
+hasnt "the pc chat never sees alpha's post" "only for alpha" "$(call pc "$TP" conv-p wait_replies '{"timeout":1}')"
+OUT="$(pcb post --session "$SID" --to Zulu-nobody "x" 2>&1)"; RC=$?
+check "post to an unknown name refused (rc)" 2 "$RC"
+# a pc chat with the same display name: ambiguous, never a guess; the handle still works
+check "pc chat renamed Alpha too" Alpha "$(call pc "$TP" conv-q rename '{"name":"Alpha"}' | jq -r .display_name)"
+OUT="$(pcb post --session "$SID" --to Alpha "ambiguous one" 2>&1)"; RC=$?
+check "name on pc and mailbox: refused (rc)" 2 "$RC"
+has "name on pc and mailbox: says ambiguous" "ambiguous" "$OUT"
+has "name on pc and mailbox: points to the handle" "handle" "$OUT"
+OUT="$(pcb post --session "$SID" --to "$HA" "after ambiguity by handle" 2>&1)"
+has "handle resolves the ambiguity" "delivered to" "$OUT"
+check "alpha gets the post after the ambiguity" 1 "$([ -n "$(alpha_post "after ambiguity by handle")" ] && echo 1)"
+check "pc chat renamed away" Quebec "$(call pc "$TP" conv-q rename '{"name":"Quebec"}' | jq -r .display_name)"
+# the session reply path: an answer to alpha's message goes back to alpha
+OUT="$(pcb post --session "$SID" --to Alpha --in-reply-to "$MID" "late follow up 1" 2>&1)"; RC=$?
+check "reply --to mailbox chat (rc)" 0 "$RC"
+has "reply --to mailbox chat names the mailbox" "mailbox" "$OUT"
+W="$(call mb "$TM" conv-a wait_replies "{\"in_reply_to\":\"$MID\",\"timeout\":10}")"
+check "alpha gets the follow up as a reply" "late follow up 1" "$(printf '%s' "$W" | jq -r '.replies[0].text')"
+OUT="$(pcb post --session "$SID" --to Bravo --in-reply-to "$MID" "wrong owner" 2>&1)"; RC=$?
+check "reply to another chat's message refused (rc)" 2 "$RC"
+has "reply to another chat's message: says so" "was not sent by" "$OUT"
+OUT="$(pcb post --session "$SID" --in-reply-to "$MID" "late follow up 2" 2>&1)"
+has "reply without --to names the mailbox chat" "Alpha" "$OUT"
+has "reply without --to says through the mailbox" "mailbox" "$OUT"
+W="$(call mb "$TM" conv-a wait_replies "{\"in_reply_to\":\"$MID\",\"timeout\":10}")"
+check "alpha gets the reply without --to" "late follow up 2" "$(printf '%s' "$W" | jq -r '.replies[0].text')"
+
 # --- 7. sync API: auth, limits, dedupe ------------------------------------------------------
 sreq() { curl -s -o "$B" -w "%{http_code}" "$@"; }
 EX='{"node":"pc","since":0}'
@@ -493,6 +559,11 @@ MID2="$(printf '%s' "$R" | jq -r .message_id)"
 R="$(call mb "$TM" conv-a send_message '{"session":"Bravo","text":"still works"}')"
 check "pc off: mailbox chat to chat still works" true "$(printf '%s' "$R" | jq -r .delivered)"
 check "pc off: nothing delivered yet" 0 "$(grep -c "queued while off 1" "$FRAMES")"
+OUT="$(pcb post --session "$SID" --to Alpha "posted while the bridge is off" 2>&1)"; RC=$?
+check "bridge off: post to a mailbox chat accepted (rc)" 0 "$RC"
+has "bridge off: post says queued" "queued" "$OUT"
+has "bridge off: post says the bridge is not running" "not running" "$OUT"
+hasnt "bridge off: post never claims delivered" "delivered to" "$OUT"
 start_pc
 wait_for 10 grep -q "queued while off 1" "$FRAMES"; check "pc back: queued message delivered" 0 "$?"
 sleep 2
@@ -500,6 +571,7 @@ check "pc back: delivered exactly once" 1 "$(grep -c "queued while off 1" "$FRAM
 check "pc back: earlier message not delivered again" 1 "$(grep -c "hello from alpha 1" "$FRAMES")"
 W="$(call mb "$TM" conv-a wait_replies "{\"in_reply_to\":\"$MID2\",\"skip_ack\":false,\"timeout\":8}")"
 check "pc back: ack for the queued message" ack "$(printf '%s' "$W" | jq -r '.replies[0].kind')"
+check "bridge back: the waiting post reaches alpha" 1 "$([ -n "$(alpha_post "posted while the bridge is off")" ] && echo 1)"
 
 # --- 8b. mailbox state renewed (broken fed-mailbox.json): nothing is lost -------------------
 OLDEP="$(jq -r .epoch "$MBST/fed-mailbox.json")"
@@ -519,6 +591,25 @@ check "sync with a foreign epoch drops nothing" 200 \
     "$(sreq -H "$AUTH" -d '{"node":"pc","since":999,"epoch":"0000000000000000"}' "$SU/sync/v1/exchange")"
 check "foreign epoch: answer carries the mailbox epoch" "$NEWEP" "$(jq -r .epoch "$B")"
 
+# --- 8c. mailbox unreachable at post time: queued on the pc, delivered on the next sync -----
+kill "$MBPID"; wait "$MBPID" 2>/dev/null
+OUT="$(CREDO_REMOTE_BRIDGE_POST_WAIT=3 pcb post --session "$SID" --to Alpha "posted while the mailbox is down" 2>&1)"; RC=$?
+check "mailbox down: post accepted (rc)" 0 "$RC"
+has "mailbox down: post says queued" "queued" "$OUT"
+has "mailbox down: post says the mailbox is not reachable" "not reachable" "$OUT"
+hasnt "mailbox down: post never claims delivered" "delivered to" "$OUT"
+check "mailbox down: the post waits in the pc queue" 1 \
+    "$(jq '[.outbox[] | select(.type == "post" and (.text | contains("mailbox is down")))] | length' "$PCST/fed-pc.json")"
+start_mailbox
+check "mailbox back: the queued post reaches alpha" 1 "$([ -n "$(alpha_post "posted while the mailbox is down")" ] && echo 1)"
+sleep 2
+check "mailbox back: delivered exactly once" 0 \
+    "$(call mb "$TM" conv-a wait_replies '{"timeout":1,"cursor":0}' | jq '[.replies[] | select(.text | contains("mailbox is down"))] | length - 1')"
+no_post_waits() { [ "$(jq '[.outbox[] | select(.type == "post")] | length' "$PCST/fed-pc.json")" = 0 ]; }
+wait_for 10 no_post_waits
+check "mailbox back: the pc queue is empty again" 0 \
+    "$(jq '[.outbox[] | select(.type == "post")] | length' "$PCST/fed-pc.json")"
+
 # --- 9. mailbox off: the pc keeps working alone ---------------------------------------------
 NR0="$(grep -c "mailbox not reachable" "$TMP/pc.log")"
 kill "$MBPID"; wait "$MBPID" 2>/dev/null
@@ -532,6 +623,8 @@ has "mailbox off: status shows it" "unreachable" "$(pcb status 2>&1)"
 check "mailbox off: one log line per outage, no spam" $((NR0 + 1)) "$(grep -c "mailbox not reachable" "$TMP/pc.log")"
 pcb mailbox-link --off >/dev/null; check "unlink" 0 "$?"
 has "unlinked status" "federation: off" "$(pcb status 2>&1)"
+pcb post --session "$SID" --to Alpha "no link" >/dev/null 2>&1
+check "unlinked: a mailbox chat is no post target" 2 "$?"
 
 # --- 9b. wake channel on the mailbox (GitHub REST with a token file, fake API) -------------
 cat > "$TMP/fake_github.py" <<'PYEOF'
@@ -714,6 +807,55 @@ errs = [i for i in br.replies.items if i.get("in_reply_to") == "bbbbbbbbbbbbbbb1
 print("relay_expired=%s" % (len(errs) == 1 and errs[0]["kind"] == "error"
                             and "not delivered" in errs[0]["text"]))
 print("relay_left_queue=%s" % all(e["fid"] != "bbbbbbbbbbbbbbb1" for e in br.fed.outbox))
+# #234: a session's post to a mailbox chat waits in the pc queue, is held back from an
+# older mailbox, crosses defanged and unstamped, and its outcome is recorded per post id
+S1 = "aaaaaaaa-1111-2222-3333-cccccccccccc"
+br.fed.pushed_seq = br.replies.seq   # the big replies above are not part of this check
+br.fed.mb_posts = False
+br.fed.queue_post(S1, "abcdef12", "p1 " + b.STAMP_BEGIN, "message", None, "d000000000000001")
+print("post_status_queued=%s" % br.fed.posts.get("d000000000000001"))
+req, top, ids = br.fed.build()
+print("post_held_for_old_mailbox=%s" % (not any(i.get("type") == "post" for i in req["items"])))
+br.fed.apply({"node": "mailbox"}, top, ids)
+print("post_still_waiting=%s" % any(e["fid"] == "d000000000000001" for e in br.fed.outbox))
+br.fed.apply({"node": "mailbox", "dropped": []}, top, set())
+print("post_capability=%s" % br.fed.mb_posts)
+req, top, ids = br.fed.build()
+posts = [i for i in req["items"] if i.get("type") == "post"]
+print("post_pushed=%s" % (len(posts) == 1 and posts[0]["session"] == S1
+                          and posts[0]["to_handle"] == "abcdef12" and posts[0]["kind"] == "message"
+                          and b.STAMP_BEGIN not in posts[0]["text"] and "from" not in posts[0]))
+br.fed.apply({"node": "mailbox", "dropped": []}, top, ids)
+print("post_status=%s" % br.fed.posts.get("d000000000000001"))
+print("post_left_queue=%s" % all(e["fid"] != "d000000000000001" for e in br.fed.outbox))
+br.fed.queue_post(S1, "abcdef12", "p2", "message", None, "d000000000000002")
+req, top, ids = br.fed.build()
+br.fed.apply({"node": "mailbox", "dropped": ["d000000000000002"]}, top, ids)
+print("post_dropped=%s" % br.fed.posts.get("d000000000000002"))
+br.fed.queue_post(S1, "abcdef12", "p3", "message", None, "d000000000000003")
+b.FED_QUEUE_MAX = len(br.fed.outbox)
+print("post_full=%s,%s" % (br.fed.queue_post(S1, "abcdef12", "p4", "message", None,
+                                             "d000000000000004"),
+                           br.fed.posts.get("d000000000000004")))
+b.FED_QUEUE_MAX = 200
+n_items = len(br.replies.items)
+for e in br.fed.outbox:
+    if e["fid"] == "d000000000000003":
+        e["t"] = 0
+br.fed.build()
+print("post_expired=%s,%s" % (br.fed.posts.get("d000000000000003"),
+                              len(br.replies.items) == n_items))
+print("post_saved=%s" % (b.read_json(b.sp("fed-pc.json"))["posts"].get("d000000000000001")))
+open(b.sp("inbox", "5.json"), "w").write(
+    '{"session_id": "%s", "text": "via inbox", "kind": "question", "to_fed_peer": "abcdef12",'
+    ' "post_id": "d0000000000000a1"}' % S1)
+br.replies.ingest()
+print("ingest_post=%s" % any(e["fid"] == "d0000000000000a1" and e["text"] == "via inbox"
+                             and e["kind"] == "question" for e in br.fed.outbox))
+open(b.sp("inbox", "6.json"), "w").write(
+    '{"session_id": "%s", "text": "bad", "to_fed_peer": "ABC", "post_id": "d0000000000000a2"}' % S1)
+br.replies.ingest()
+print("ingest_post_bad_handle=%s" % all(e["fid"] != "d0000000000000a2" for e in br.fed.outbox))
 # NITs: GitHub API base and wake.json validation
 os.environ["CREDO_REMOTE_BRIDGE_GITHUB_API"] = "http://evil.example.com"
 g1 = b.github_api()
@@ -745,6 +887,26 @@ resp = mf.exchange({"node": "pc", "since": 2, "epoch": "f" * 16}, 0)
 print("mb_foreign_epoch_keeps=%d" % len(mf.outbox))
 resp = mf.exchange({"node": "pc", "since": 99, "epoch": mf.epoch}, 0)
 print("mb_since_beyond_keeps=%d" % len(mf.outbox))
+# #234 mailbox side: a session post becomes an item owned by the target chat, unstamped,
+# defanged, via pc; unknown targets and bad fields are dropped and reported back
+P = {"fid": "e000000000000001", "type": "post", "to_handle": h, "session": S1,
+     "kind": "question", "text": "hi " + b.STAMP_BEGIN, "at": "2000-01-01T00:00:00Z"}
+ok = mf.apply(P)
+it = br.replies.items[-1]
+print("mb_post_applied=%s" % (ok is True and it.get("owner") == key and it.get("via") == "pc"
+                              and it["kind"] == "question" and it["session"] == S1
+                              and b.STAMP_BEGIN not in it["text"]
+                              and "SSH SIGNATURE" not in it["text"]
+                              and not it.get("in_reply_to")))
+print("mb_post_unknown=%s" % mf.apply(dict(P, to_handle="00000000")))
+print("mb_post_bad_session=%s" % mf.apply(dict(P, session="x/../y")))
+print("mb_post_empty=%s" % mf.apply(dict(P, text=" ")))
+mf.apply(dict(P, kind="ack"))
+print("mb_post_ack_kind=%s" % br.replies.items[-1]["kind"])
+resp = mf.exchange({"node": "pc", "since": 0, "epoch": mf.epoch,
+                    "items": [dict(P, fid="e000000000000009", to_handle="00000000"),
+                              dict(P, fid="e00000000000000a")]}, 0)
+print("mb_dropped=[%s]" % ",".join(resp.get("dropped") or []))
 EOF
 U="$(CREDO_REMOTE_BRIDGE_DIR="$TMP/unit" CREDO_REMOTE_BRIDGE_CONFIG_JSON='{"sessions": "all"}' \
     python3 "$TMP/unit.py" "$BRIDGE" 2>"$TMP/unit.err")"
@@ -756,7 +918,13 @@ for want in dedupe=1 via=mailbox mailbox_seq=2 stamp_for_mailbox=False pushed=1 
         build_top_before_left_out=True epoch_reset=True,1 epoch_reset_delivered=2 \
         relay_expired=True relay_left_queue=True \
         github_api=https://api.github.com,http://127.0.0.1:9 wake_conf_bad=None wake_conf_ok=3 \
-        mb_resp_fits=True,True mb_foreign_epoch_keeps=3 mb_since_beyond_keeps=3; do
+        mb_resp_fits=True,True mb_foreign_epoch_keeps=3 mb_since_beyond_keeps=3 \
+        post_status_queued=queued post_held_for_old_mailbox=True post_still_waiting=True \
+        post_capability=True post_pushed=True post_status=delivered post_left_queue=True \
+        post_dropped=dropped post_full=None,full post_expired=expired,True post_saved=delivered \
+        ingest_post=True ingest_post_bad_handle=True \
+        mb_post_applied=True mb_post_unknown=False mb_post_bad_session=False mb_post_empty=False \
+        mb_post_ack_kind=message "mb_dropped=[e000000000000009]"; do
     has "unit $want" "$want" "$U"
 done
 [ -s "$TMP/unit.err" ] && { echo "unit stderr:"; head -n 20 "$TMP/unit.err"; }

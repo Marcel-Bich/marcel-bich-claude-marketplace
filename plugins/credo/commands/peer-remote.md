@@ -137,7 +137,8 @@ what belongs to the agent or another conversation, and it cannot rename itself.
   with `sign_chats`), and it wakes only the agent-bound conversation. An answer
   (`--in-reply-to M`) always goes to M's sender and is stamped (and addressed) only by that
   sender: stamped only when it is the agent-bound conversation; `--to <chat>` together with
-  `--in-reply-to M` is refused unless that chat sent M.
+  `--in-reply-to M` is refused unless that chat sent M. A chat that exists only on the
+  linked always-on mailbox is a target too (see "Always-on mailbox" below).
 - `remote_peers`: every other registered identity (the registry keeps 200), most
   recently active first: `name` (canonical), `display_name`, `platform`, `kind`, `handle`,
   `last_seen` (ISO), `last_active` (e.g. `3h ago`) and `agent` (plus `agent_kind`) for a
@@ -570,6 +571,25 @@ Federation (when the pc bridge is linked and both run):
   the mailbox drops nothing for a cursor from another epoch or beyond its own numbering.
   `mailbox-link` to another URL resets the cursor too.
 - Expired chat-to-chat relays give their sender an `error` item, like session messages.
+- Session -> mailbox chat: `post --to <target>` on the pc also reaches a chat that exists
+  only on the mailbox. The target is its handle, canonical name or display name from the
+  mailbox chats the pc bridge last heard of (kept for the queue lifetime, so it resolves
+  while the mailbox is down too). A configured agent name still wins; a name that a chat
+  on the pc and a chat on the mailbox both carry (or several mailbox chats) is refused as
+  ambiguous - use the handle. The post is masked like any post, waits in the pc bridge's
+  federation queue (the same `queue_max` and `queue_ttl_hours` as the mailbox queue),
+  crosses on the next sync and lands only in that chat's `wait_replies` (`session_id` of
+  the sender, `via: pc`). It is never stamped (a signed order never leaves the pc) and
+  stamp marker lines are defanged. `post` waits a few seconds for the outcome and says it
+  honestly: `delivered to <name> through the mailbox`, `queued on the pc` (mailbox not
+  reachable right now, delivered on the next successful sync), `queued ... the bridge is
+  not running` (sent once it runs), or refused (`not queued` when the queue is full, `not
+  delivered` when the mailbox no longer knows the chat or the queue lifetime ran out).
+  A mailbox running an older credo does not confirm session posts; the pc then keeps them
+  queued instead of losing them and `post` says to update the mailbox
+  (`mailbox-setup --force`). An answer to a message that came through the mailbox
+  (`--in-reply-to M`, with or without `--to <that chat>`) goes back to its sender the same
+  way, and `post` names that chat as the target.
 
 Residual risks (do not skip):
 
