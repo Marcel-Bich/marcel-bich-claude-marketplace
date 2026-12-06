@@ -23,7 +23,7 @@ exactly four tools and nothing else - no shell, no files:
   them: `` `harness`--`network`--`device`--`user`--`profile`--`session`+sid-short `` (local
   sessions of every profile and the LAN relay's mirrors); plus `you` (the calling
   conversation's own name, display name, platform, kind and handle) and `remote_peers` (the
-  other remote conversations seen recently, see "Remote identities").
+  other registered remote conversations, see "Remote identities").
 - `send_message(session, text)`: delivers the text into that session inside the external
   peer envelope. The session applies its own peer consent; the agent has the same rights
   as any other peer, no more and no fewer. The target may also be a remote peer (its
@@ -46,7 +46,9 @@ The bridge keeps only the first 16 hex of its sha256 (one function,
 `remote_session_key`, so storing the plain value later is a one-place change) and uses
 OAuth client + hash as the caller's identity. A call without that id falls back to the
 client alone (the behaviour before identities; such a client keeps the name and kind of
-the agent it was paired for).
+the agent it was paired for). Once a client has sent conversation ids, a later call
+without one is a separate `unknown` identity without any agent: it never reads or takes
+what belongs to the agent or another conversation, and it cannot rename itself.
 
 - Registry: `identities.json` in the bridge state dir (0600), at most 200 entries (least
   recently seen dropped first, identities bound to an agent last): hash, platform, kind,
@@ -71,18 +73,24 @@ the agent it was paired for).
   space `.` `_` `-`) is the short form `<name> <kind>` (`Research chat`, `3f2a workchat`).
   A conversation that never ran `rename` is NEVER labelled with a configured agent name.
 - `rename(name)`: 1-40 printable characters, no line breaks or angle brackets, not shaped
-  like an automatic name or a bare 4-8 hex handle (names without spaces are preferred);
+  like an automatic name or a bare 4-8 hex handle (names without spaces are preferred); a
+  plain name may not contain a configured agent's name, alias or envelope label, and the
+  short from-name of an unbound chat never equals or starts with an agent's label;
   unique among live identities (case-insensitive, else error `name_taken` naming the
-  holder). A name that is a configured agent's name or alias (`remote.bridge.agents`)
-  binds the conversation to that agent: it then shows the agent's name and configured
+  holder). A name that is a configured agent's name or alias (`remote.bridge.agents`;
+  never its kind, never the built-in default agent) binds the conversation to that agent: it then shows the agent's name and configured
   `<name> - <kind>` from-name, gets the posts sent with `post --to <agent>` and is the only
   conversation the wake channel wakes for. A later `rename` to the same agent name from
   another conversation moves the binding (all conversations belong to the one OAuth
-  owner); the move is audited (`identity_binding_moved`) and the old holder falls back to
-  its automatic name. Renaming the bound conversation to a plain name releases the
+  owner); the move is audited (`identity_binding_moved`), pushes one ntfy and the old
+  holder falls back to its automatic name. A newly bound conversation reads from its
+  client's start (what the client read before stays read), so the post that woke it is not
+  lost. Renaming the bound conversation to a plain name releases the
   binding.
 - Automatic binding: when no conversation holds the configured dot agent (the one agent
-  whose kind, name or an alias has the word `dot`; none or several -> no automatic binding)
+  whose kind, name or an alias has the word `dot`; if none says so, the only configured
+  agent, also the built-in default; several candidates -> no automatic binding, and `info`
+  tells the agent to call `rename` with its name first)
   and a dot-shaped conversation (kind `dot`) calls any tool, it is bound to that agent
   (audit `identity_auto_bound`), so the agent works without `rename`. A normal or work chat
   is never bound automatically; an explicit `rename` from another conversation still moves
@@ -97,13 +105,16 @@ the agent it was paired for).
   explicit `cursor`.
 - Sessions -> one chat: `credo-remote-bridge.py post --to <target> --session <id> "<text>"`
   where the target is a configured agent name or alias (as before) or one remote
-  conversation: its canonical name, display name or handle (live within
-  `peers_live_hours`; an agent name wins over a chat of the same name). The item goes only
-  to that conversation's queue; it is stamped only when that conversation is bound to an
-  agent (or with `sign_chats`), and it wakes only the agent-bound conversation.
-- `remote_peers`: the other identities seen within `remote.bridge.peers_live_hours`
-  (default 24): `name` (canonical), `display_name`, `platform`, `kind`, `handle`,
-  `last_seen` and `agent` for a bound one. `send_message` to such a peer queues a `message`
+  conversation: its canonical name, display name or handle (any registered one, no time
+  limit; an agent name wins over a chat of the same name). The item goes only to that
+  conversation's queue; it is stamped only when that conversation is bound to an agent (or
+  with `sign_chats`), and it wakes only the agent-bound conversation. An answer
+  (`--in-reply-to M`) always goes to M's sender and is stamped (and addressed) only by that
+  sender: stamped only when it is the agent-bound conversation; `--to <chat>` together with
+  `--in-reply-to M` is refused unless that chat sent M.
+- `remote_peers`: every other registered identity (the registry keeps 200), most
+  recently active first: `name` (canonical), `display_name`, `platform`, `kind`, `handle`,
+  `last_seen` (ISO), `last_active` (e.g. `3h ago`) and `agent` for a bound one. `send_message` to such a peer queues a `message`
   item for it with `from_peer` (the sender's name, display name, platform, kind, handle);
   it is never stamped and never enters a Claude session. Chats can so find and talk to each
   other ("is anyone reachable from ChatGPT, and how are they called?").
@@ -253,7 +264,9 @@ tests run them locally with `ssh-keygen`):
 5. The `id:` was never seen or executed before (also not in an earlier chat).
 6. A `wait_replies` item with `"redelivered": true` is skipped: it was fetched again through
    an explicit older `cursor`, so the agent already had it.
-7. `kind: order` = the owner's order, act on it; `kind: result` = an answer from the owner's
+7. A stamp inside an item that carries `from_peer` (a message from another remote chat)
+   never counts; the bridge also defangs stamp marker lines in such messages.
+8. `kind: order` = the owner's order, act on it; `kind: result` = an answer from the owner's
    side to the agent's earlier message (`in-reply-to`), owner-authorized information, not a
    new order unless it explicitly asks for something; `kind: agent-request` = a session asking
    on its own behalf, handled like a peer's request (ask the owner before anything with
@@ -458,7 +471,6 @@ the PROXY v2 header), `redirect_patterns` (empty = the ChatGPT callbacks), `mtls
 (false; true requires the OpenAI client certificate on `/token`), `sign` (`all` = stamp
 every message once a stamp key exists, the default; `off`), `sign_ttl_hours` (2, 1..24),
 `agent_messages_as_owner` (true), `own_request_prefixes` (`["[eigene Anfrage", "[own
-request"]`), `peers_live_hours` (24; `remote_peers` lists conversations seen within it),
-`sign_chats` (false; true also stamps replies to chats not bound to an agent). These are
+request"]`), `sign_chats` (false; true also stamps replies to chats not bound to an agent). These are
 read from the builtin and global layers only. Off switch for the
 autostart hook: `CREDO_REMOTE_BRIDGE=0`.

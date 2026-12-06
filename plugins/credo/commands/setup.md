@@ -1195,8 +1195,9 @@ Keep the credo relay/bridge running after you log out (enable linger)?
 ## Step 12e: Remote Agent Bridge (optional)
 
 Lets a cloud agent (for example a ChatGPT agent with a custom plugin) talk to this
-machine's Claude Code sessions like any other credo peer: three tools only (list sessions,
-send a message, wait for replies), OAuth with a pairing code, mTLS against OpenAI's
+machine's Claude Code sessions like any other credo peer: four tools only (list sessions,
+send a message, wait for replies, rename the chat; every remote chat has its own name and
+reply queue), OAuth with a pairing code, mTLS against OpenAI's
 connector certificate, reached through Tailscale Funnel. Never run this step in autonomous
 mode. Skip it silently when it is already on:
 

@@ -460,9 +460,6 @@ remote:
     # sender's own request instead of the owner's: agent -> session (envelope note) and
     # session -> agent (stamp kind: agent-request)
     own_request_prefixes: ["[own request", "[eigene Anfrage"]
-    # remote identities (one per remote conversation): list_sessions' remote_peers shows
-    # the other conversations seen within this many hours
-    peers_live_hours: 24
     # true: also stamp replies to remote chats that are not bound to a configured agent
     # (default: only items for the agent are stamped)
     sign_chats: false

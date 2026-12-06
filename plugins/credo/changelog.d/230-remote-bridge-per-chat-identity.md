@@ -17,7 +17,9 @@ bump: minor
   conversation holds it (audit `identity_auto_bound`); normal and work chats never are
 - `post --to` also accepts one remote conversation (canonical name, display name or
   handle); the item goes only to that conversation
-- Config `remote.bridge.peers_live_hours` (24) and `remote.bridge.sign_chats` (false)
+- `remote_peers` lists every registered remote conversation (newest first, `last_active`);
+  `post --to` reaches any of them
+- Config `remote.bridge.sign_chats` (false)
 
 ### Changed
 
