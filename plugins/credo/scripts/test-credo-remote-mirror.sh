@@ -378,16 +378,31 @@ redact_case "normal: long word without digits" "echo supercalifragilisticexpiali
 redact_case "NAME = value with spaces" "API_SECRET = hunter2 make deploy" "API_SECRET = *** make deploy"
 redact_case "password = value with spaces" "echo password = hunter2" "echo password = ***"
 redact_case "normal: spaced assignment of a plain name" "make VERSION = 1.2 build" "make VERSION = 1.2 build"
-# credo canonical peer names (`harness`--`kind`--`name`+hex) are names, not secrets (#231)
-redact_case "normal: canonical peer name without backticks" "reply to ChatGPT--workchat--acme-work-desk+7c1d now" "reply to ChatGPT--workchat--acme-work-desk+7c1d now"
-redact_case "normal: canonical peer name with backticks" 'reply to `ChatGPT`--`chat`--`acme-research-desk-number-1234567890`+3f2a now' 'reply to `ChatGPT`--`chat`--`acme-research-desk-number-1234567890`+3f2a now'
-redact_case "normal: long canonical name without backticks" "to ChatGPT--chat--acme-research-desk-number-1234567890+3f2a." "to ChatGPT--chat--acme-research-desk-number-1234567890+3f2a."
-redact_case "normal: claude session canonical name" "ask Claude--box-1--acme-task-build-2+a-e-4-8-d8 first" "ask Claude--box-1--acme-task-build-2+a-e-4-8-d8 first"
-redact_case "canonical name next to a secret" "ChatGPT--workchat--acme-work-desk+7c1d TOKEN=abc123 0123456789abcdef0123456789abcdef" "ChatGPT--workchat--acme-work-desk+7c1d TOKEN=*** ***"
-redact_case "secret in a canonical-like part over 40 chars" "x--y--0123456789abcdef0123456789abcdef0123456789+ab12" "***"
-redact_case "secret run glued to a canonical tail" "ChatGPT--chat--x+ab120123456789abcdef0123456789abcdef" "***"
-redact_case "long hex run with dashes" "echo 0123456789abcdef--0123456789abcdef0123456789abcdef" "echo ***"
-redact_case "provider token beside a canonical name" "ChatGPT--chat--x+ab12 ghp_abcdefghijklmnop12" "ChatGPT--chat--x+ab12 ***"
+# #231: no generic exemption for peer-name shapes - high-entropy runs in that shape stay masked
+R30="r0123456789abcdefghijklmnopq0"
+M40="aB3dE5fG7hJ9kL1mN2pQ4rS6tU8vW0xY2zA4bC6d"
+H40="0123456789abcdef0123456789abcdef01234567"
+redact_case "peer-name shape: two 30-char parts" "x $R30--$R30+abcd y" "x *** y"
+redact_case "peer-name shape: one 40-char mixed part" "x x--$M40+abcd y" "x *** y"
+redact_case "peer-name shape: 40 hex first part" "x $H40--y+1234 y" "x *** y"
+redact_case "peer-name shape: three 40-char parts" "x $M40--$M40--$M40+abcd y" "x *** y"
+redact_case "peer-name shape: base64url-like parts" "x abcDEF123456--ghiJKL789012_mnoPQR345678+beef y" "x *** y"
+redact_case "mirror hook keeps no long peer name (no known names)" "ChatGPT--workchat--acme-work-desk+7c1d" "***"
+# known names (--argjson known, passed by the remote bridge): exactly those strings stay
+KNOWN='["`ChatGPT`--`workchat`--`acme-work-desk`+7c1d","`Claude`--`box-1`--`acme-task`+a-e-4-8-d8","x--'"$M40"'+abcd","'"$R30"'--'"$R30"'+abcd"]'
+known_case() { # name, text, expected
+    check "known: $1" "$3" "$(jq -n -c --arg t "$2" '{event: {type: "bridge_post", text: $t}}' \
+        | jq -c --argjson known "$KNOWN" -f "$REDACT" | jq -r '.text')"
+}
+known_case "known name without backticks" "reply to ChatGPT--workchat--acme-work-desk+7c1d now" "reply to ChatGPT--workchat--acme-work-desk+7c1d now"
+known_case "known name with backticks" 'ask `Claude`--`box-1`--`acme-task`+a-e-4-8-d8 first' 'ask `Claude`--`box-1`--`acme-task`+a-e-4-8-d8 first'
+known_case "secret next to a known name" "ChatGPT--workchat--acme-work-desk+7c1d TOKEN=abc123 $H40" "ChatGPT--workchat--acme-work-desk+7c1d TOKEN=*** ***"
+known_case "unknown name of the same shape" "ChatGPT--workchat--acme-work-desk+7c1e" "***"
+known_case "known entry with a part rule 9 masks alone stays masked" "x--$M40+abcd" "***"
+known_case "secret glued to a known name" "ChatGPT--workchat--acme-work-desk+7c1d$H40" "ChatGPT--workchat--acme-work-desk+7c1d***"
+known_case "the five shapes unknown are masked" "$H40--y+1234 abcDEF123456--ghiJKL789012_mnoPQR345678+beef" "*** ***"
+known_case "known entry whose last part with its tail hits rule 9 stays masked" "$R30--$R30+abcd" "***"
+check "known: no --argjson works as before" "***" "$(jq -n -c '{event: {text: "ChatGPT--workchat--acme-work-desk+7c1d"}}' | jq -r -f "$REDACT" | jq -r .text)"
 run "redact: ask question" ask "$(ask_payload toolu_X1 'Use TOKEN=abc123 for the run?')"
 check "redact: ask question masked" "Use TOKEN=*** for the run?" "$(jqf '.questions[0].question')"
 new_case

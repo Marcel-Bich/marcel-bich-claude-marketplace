@@ -28,11 +28,15 @@ exactly four tools and nothing else - no shell, no files:
   names it offers now) and `tools_hint` (refresh the client's tool list when one is
   missing there, see "After a credo update").
 - `send_message(session, text)`: delivers the text into that session inside the external
-  peer envelope. `session` is the full name, the session's own name (the last part, e.g.
-  `acme-task`; case-insensitive, also the full name without backticks) or the session id;
-  a name that fits several sessions is refused with `session_unknown`, an error naming
-  them and `matches` (the full names) - use the full name or the id then. The session applies its own peer consent; the agent has the same rights
-  as any other peer, no more and no fewer. The target may also be a remote peer (its
+  peer envelope. `session` (also in `wait_replies`) is the full name, the session's own
+  name (the last part, e.g. `acme-task`; case-insensitive, also the full name without
+  backticks) or the session id. If several sessions carry that own name and exactly one
+  is local, the local one wins over LAN mirrors; otherwise, or when a remote peer has
+  the same name, it is refused with `session_unknown`, an error naming them and `matches`
+  (the full names, the peer's canonical name) - use the full name, the id or the peer's
+  handle then. Results name the resolved full session name (`session`). The session
+  applies its own peer consent; the agent has the same rights as any other peer, no
+  more and no fewer. The target may also be a remote peer (its
   name, display name or handle): the text is then queued for that conversation.
 - `wait_replies(session, timeout up to 115 s)` (read-only): waits for replies meant for the
   calling conversation. The bridge remembers per conversation what it already got, so no
@@ -146,8 +150,10 @@ own `message_id`, a `kind` and, when it answers a message, `in_reply_to`:
 
 - `ack`: the bridge delivered the message into the session (automatic, right away);
 - `result`: the session's final reply text (the Stop hook captures it, masks secrets with
-  the remote mirror's filter - credo canonical peer names such as
-  `ChatGPT--chat--acme-desk+3f2a` stay readable - and queues it; only when the bridge message started the turn;
+  the remote mirror's filter and queues it; only when the bridge message started the turn;
+  the hook knows no peer names, so a long peer name with a digit written without
+  backticks, e.g. `ChatGPT--workchat--acme-work-desk+7c1d`, may arrive as `***` here -
+  `post` keeps them, see "Sessions messaging the agent";
   with `CREDO_REMOTE_BRIDGE_DEBUG=1` in the session's environment each Stop run appends one
   line to `capture-debug.log` in the bridge directory: session id prefix plus the captured id
   or the reason nothing was captured, never message text);
@@ -196,9 +202,13 @@ envelope keeps only letters, digits, space, `.`, `_`, `-`). `credo-remote-bridge
 resolve <words>` prints the canonical name or a clear error for an unknown alias.
 `post` prints the real target: `post: queued for <canonical name>` for a post or reply to
 a remote conversation (`--to <peer>`, or `--in-reply-to` a message of a chat that is not
-bound to an agent), `post: queued for <agent>` only when it goes to the agent; when masking (redact filter or pairing codes)
-changed the text, one more line follows: `post: note - secret-like text was masked as ***
-before signing` (the masked content itself is never printed; exit code stays 0).
+bound to an agent), `post: queued for <agent>` only when it goes to the agent. `post`
+passes the exact peer names it knows (registered remote conversations, exposed sessions)
+to the redact filter, which keeps exactly those strings (with or without backticks)
+unless one of their parts looks like a secret on its own; nothing else is exempt. When
+masking (redact filter or pairing codes) changed the text, one more line follows:
+`post: note - secret-like text was masked as *** before signing` (the masked content
+itself is never printed; exit code stays 0).
 
 ## Owner delegation: credo stamp and owner rule
 

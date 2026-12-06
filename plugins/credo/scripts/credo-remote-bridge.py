@@ -1147,20 +1147,33 @@ def allowed_sids(rows=None):
     return set(want) | set(r["session"] for r in (rows if rows is not None else exposed_sessions()))
 
 
-def session_matches(target, rows=None):
-    """The exposed sessions `target` names: its full name or session id (exact, one row),
-    else the full name without backticks or the session's own name (caption, the session
-    part of the full name), case-insensitive - possibly several rows."""
+def session_lookup(target, rows=None):
+    """(rows, how) for the exposed sessions `target` names. how: "exact" (full name or
+    session id, one row), "name" (the full name without backticks, case-insensitive),
+    "caption" (the session's own name, the last part of the full name, case-insensitive;
+    when several sessions carry it and exactly one of them is local, the local one wins
+    over the LAN mirrors), or "" (none)."""
     target = str(target or "").strip()
     if not target:
-        return []
+        return [], ""
     rows = exposed_sessions() if rows is None else rows
     for r in rows:
         if target in (r["name"], r["session"]):
-            return [r]
+            return [r], "exact"
     fold = target.casefold()
-    return [r for r in rows if fold in (r["name"].replace("`", "").casefold(),
-                                        str(r.get("caption") or "").casefold())]
+    hits = [r for r in rows if r["name"].replace("`", "").casefold() == fold]
+    if hits:
+        return hits, "name"
+    hits = [r for r in rows if str(r.get("caption") or "").casefold() == fold]
+    local = [r for r in hits if r.get("kind") == "local"]
+    if len(hits) > 1 and len(local) == 1:
+        hits = local
+    return hits, ("caption" if hits else "")
+
+
+def session_matches(target, rows=None):
+    """The exposed sessions `target` names (see session_lookup), possibly several."""
+    return session_lookup(target, rows)[0]
 
 
 def resolve_session(target, rows=None):
@@ -2301,14 +2314,9 @@ class Bridge(object):
             return tool_error(ERR_INVALID_ARGUMENT, "empty text")
         if len(text) > MAX_TEXT:
             return tool_error(ERR_INVALID_ARGUMENT, "text too long", limit=MAX_TEXT)
-        hits = session_matches(args.get("session"))
-        if len(hits) > 1:
-            names = [r["name"] for r in hits]
-            return tool_error(ERR_SESSION_UNKNOWN, "session name %r is ambiguous, it matches "
-                              "%s; use the full name or the session id"
-                              % (str(args.get("session")).strip(), ", ".join(names)),
-                              matches=names)
-        row = hits[0] if hits else None
+        row, err = self.pick_session(args.get("session"))
+        if err:
+            return err
         if row is None:
             peer = self.identities.resolve(
                 args.get("session"),
@@ -2364,12 +2372,33 @@ class Bridge(object):
         return text_result({"delivered": True, "message_id": item["message_id"],
                             "peer": target["canonical"], "handle": target["handle"]})
 
+    def pick_session(self, target, rows=None):
+        """(row, None) for the one exposed session `target` names, (None, None) for none,
+        (None, error result) when it is ambiguous: several sessions, or a session's own
+        name that is also a remote peer's name (the full names, and the peer's canonical
+        name, are listed in the error and in matches)."""
+        hits, how = session_lookup(target, rows)
+        names = [r["name"] for r in hits]
+        if how == "caption":
+            peer = self.identities.resolve(target, self.identities.live())
+            if peer is not None:
+                names.append(self.identities.canonical(peer))
+        if len(names) > 1:
+            return None, tool_error(
+                ERR_SESSION_UNKNOWN, "session name %r is ambiguous, it matches %s; use the full "
+                "name, the session id or the peer's handle"
+                % (str(target).strip(), ", ".join(names)), matches=names)
+        return (hits[0] if hits else None), None
+
     def tool_wait(self, who, args):
         rows = exposed_sessions()
         allowed = allowed_sids(rows)
         sid = None
+        row = None
         if args.get("session"):
-            row = resolve_session(args.get("session"), rows)
+            row, err = self.pick_session(args.get("session"), rows)
+            if err:
+                return err
             if row is None:
                 return tool_error(ERR_SESSION_UNKNOWN, "unknown session")
             sid = row["session"]
@@ -2423,7 +2452,10 @@ class Bridge(object):
                     r[k] = i[k]
             out.append(r)
         audit("wait_replies", client=who["client"][:6], identity=who["handle"], count=len(out))
-        return text_result({"replies": out, "cursor": self.replies.seq})
+        res = {"replies": out, "cursor": self.replies.seq}
+        if row is not None:
+            res["session"] = row["name"]   # the full name a short session name resolved to
+        return text_result(res)
 
     TOOL_FNS = {"list_sessions": tool_list, "send_message": tool_send,
                 "wait_replies": tool_wait, "rename": tool_rename}
@@ -3983,9 +4015,10 @@ def run_post(args):
 
     raw = SIGNED_BLOCK_RE.sub(keep, text)
     text = mask_pair_codes(raw)
+    known = known_peer_names()
     for blk in blocks:
         body = blk.split("\norder:\n", 1)[-1].split("-----END CREDO ORDER-----", 1)[0]
-        masked = redact_text(mask_pair_codes(body))
+        masked = redact_text(mask_pair_codes(body), known)
         if masked is None:
             print("post: masking failed, nothing queued")
             return 2
@@ -3993,7 +4026,7 @@ def run_post(args):
             print("post: the signed order contains secret-like text; remove it and sign again")
             return 2
     ev["event"]["text"] = text
-    out = redact_json(ev)
+    out = redact_json(ev, known)
     if out is None:
         print("post: masking failed, nothing queued")
         return 2
@@ -4032,11 +4065,36 @@ SIGNED_BLOCK_RE = re.compile(
     r"-----END SSH SIGNATURE-----\n?", re.S)
 
 
-def redact_json(obj):
-    """obj masked by the shared redact filter (JSON string), or None when jq fails."""
-    redact = os.path.join(HERE, "..", "hooks", "credo-remote-mirror-redact.jq")
+KNOWN_NAMES_MAX = 500
+
+
+def known_peer_names():
+    """The exact peer names in play, for the redact filter's known list: the canonical names
+    of every registered remote conversation and the full names of the exposed sessions.
+    A long name with a digit would otherwise be masked as a secret-like run; the filter
+    keeps exactly these strings (and never one with a part that looks like a secret)."""
+    names = []
     try:
-        r = subprocess.run(["jq", "-c", "-f", redact], input=json.dumps(obj).encode("utf-8"),
+        reg = Identities()
+        names += [reg.canonical(k) for k in reg.live()]
+    except Exception:   # a broken registry only costs the exemption
+        pass
+    try:
+        names += [r["name"] for r in exposed_sessions()]
+    except Exception:
+        pass
+    return [n for n in dict.fromkeys(names) if isinstance(n, str) and n][:KNOWN_NAMES_MAX]
+
+
+def redact_json(obj, known=None):
+    """obj masked by the shared redact filter (JSON string), or None when jq fails.
+    known: exact peer names the filter keeps as they are (see known_peer_names)."""
+    redact = os.path.join(HERE, "..", "hooks", "credo-remote-mirror-redact.jq")
+    argv = ["jq", "-c"]
+    if known:
+        argv += ["--argjson", "known", json.dumps(list(known))]
+    try:
+        r = subprocess.run(argv + ["-f", redact], input=json.dumps(obj).encode("utf-8"),
                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30)
     except (OSError, subprocess.SubprocessError):
         return None
@@ -4044,9 +4102,9 @@ def redact_json(obj):
     return out if r.returncode == 0 and out else None
 
 
-def redact_text(text):
+def redact_text(text, known=None):
     """text masked by the redact filter (as an event text field), or None on failure."""
-    out = redact_json({"event": {"type": "bridge_post", "text": text}})
+    out = redact_json({"event": {"type": "bridge_post", "text": text}}, known)
     if out is None:
         return None
     try:

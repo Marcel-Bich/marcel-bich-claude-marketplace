@@ -3841,9 +3841,9 @@ def build_envelope(body, from_name, reply, trust=None, note=None, target=None, n
     """from_name is display text (credo_session_name.clean: letters, digits, space
     . _ -, at most FROM_NAME_MAX; a session caption has at most 20). trust: (key,
     peer_id, caption) from _trust_for for a verified trusted paired sender; only then
-    (and only with the receiving session's id as target) are from-caption and the credo-trust attributes added, the MAC bound to
-    target and the time now (default: the current time; see the trusted peers
-    section). note: CAPTION_NOTE_DUP adds the from-caption-note attribute (trust
+    (and only with the receiving session's id as target) are from-caption and the
+    credo-trust attributes added, the MAC bound to target and the time now (default:
+    the current time; see the trusted peers section). note: CAPTION_NOTE_DUP adds the from-caption-note attribute (trust
     suspended, caption not unique)."""
     if not isinstance(body, str):
         raise ValueError("body must be text")

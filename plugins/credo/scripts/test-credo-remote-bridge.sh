@@ -2004,6 +2004,47 @@ ok("ambiguous session name refused", r.get("code") == "session_unknown" and "amb
 ok("full name still exact", call(A, "send_message", {"session": twin["name"], "text": "x"}).get("code")
    != "session_unknown")
 ok("ambiguous name never resolves", rb.resolve_session("acme-task") is None)
+r = call(A, "wait_replies", {"session": "acme-task", "timeout": 0})
+ok("wait_replies ambiguous name: same error", r.get("code") == "session_unknown"
+   and "ambiguous" in r["error"] and r.get("matches") == [row["name"], twin["name"]])
+lan1 = dict(twin, kind="lan")
+lan2 = dict(lan1, session="aaaaaaaa-1111-2222-3333-eeeeeeeeeeee", name=row["name"].rsplit("+", 1)[0] + "+a-1-2-3-ee")
+ok("one local session wins over LAN mirrors", rb.resolve_session("acme-task", [lan1, row]) is row)
+rb.exposed_sessions = lambda: [lan1, lan2]
+r = call(A, "send_message", {"session": "acme-task", "text": "two mirrors"})
+ok("two LAN mirrors of one name are ambiguous", r.get("code") == "session_unknown"
+   and r.get("matches") == [lan1["name"], lan2["name"]])
+rb.exposed_sessions = real
+r = call(A, "wait_replies", {"session": "acme-task", "timeout": 0})
+ok("wait_replies by session name names the full session", r.get("session") == row["name"]
+   and "replies" in r)
+# a session's own name that is also a remote peer's display name is ambiguous
+call(B, "rename", {"name": "acme-task"})
+r = call(A, "send_message", {"session": "acme-task", "text": "who"})
+ok("session name equal to a peer name refused", r.get("code") == "session_unknown"
+   and r.get("matches") == [row["name"], br.identities.canonical(kb)])
+ok("full session name still works next to the peer", call(A, "send_message",
+   {"session": row["name"], "text": "full"}).get("delivered") is True)
+ok("peer handle still works", call(A, "send_message", {"session": yb["handle"], "text": "peer"})
+   .get("peer") == br.identities.canonical(kb))
+call(B, "rename", {"name": n2})
+# M1 (audit): only the exact known peer names survive the secret filter in a post
+C = {"session": "conv-231-c", "meta_keys": ["openai/locale"]}
+yc = call(C, "list_sessions")["you"]
+call(C, "rename", {"name": "acme-research-desk-7"})
+kc = br.identities.resolve(yc["handle"])
+canon_c = br.identities.canonical(kc)
+plain_c = canon_c.replace("`", "")
+H40 = "0123456789abcdef0123456789abcdef01234567"
+ok("known name list holds peers and sessions", canon_c in rb.known_peer_names()
+   and row["name"] in rb.known_peer_names())
+ok("without known names the plain peer name is masked", rb.redact_text("ask " + plain_c) == "ask ***")
+txt = "ask %s and %s, not %s, key %s" % (plain_c, canon_c, plain_c[:-4] + "zzzz", H40)
+rc, _ = post("--session", sid, txt)
+br.replies.ingest()
+got = br.replies.items[-1]["text"]
+ok("post keeps known peer names, masks the rest", rc == 0
+   and got == "ask %s and %s, not ***, key ***" % (plain_c, canon_c))
 rb.exposed_sessions = real
 # 7. version and tool names in list_sessions
 ls = call(A, "list_sessions")
@@ -2016,7 +2057,7 @@ U231="$(CREDO_REMOTE_BRIDGE_DIR="$TMP/state-u231" python3 "$TMP/unit231.py" "$BR
 for ln in $U231; do
     case "$ln" in ok_*) pass=$((pass + 1)) ;; *) fail=$((fail + 1)); echo "FAIL: unit231 $ln" ;; esac
 done
-check "unit231 count" 23 "$(printf '%s\n' $U231 | grep -c '^ok_')"
+check "unit231 count" 33 "$(printf '%s\n' $U231 | grep -c '^ok_')"
 [ -s "$TMP/u231.err" ] && { echo "unit231 stderr:"; head -n 20 "$TMP/u231.err"; }
 
 # HTTP level: _meta / header / clientInfo reach the identity, labels in the frames

@@ -19,29 +19,40 @@
 #   7. user:password@host in URLs
 #   8. provider token prefixes (ghp_, github_pat_, xox*-, sk-)
 #   9. runs of 32 or more letters, digits and + _ = - that hold both a letter and a digit
-#      (hex hashes, base64 secrets; plain words, paths and short hashes are left alone).
-#      A credo canonical peer name (`harness`--`kind`--`name`+hex, with or without
-#      backticks, every part at most 40 characters) is a name, not a secret, and stays.
+#      (hex hashes, base64 secrets; plain words, paths and short hashes are left alone)
 # Masked parts become "***"; the surrounding text stays readable.
+#
+# Known names (optional): a caller that knows the exact peer names in play (the remote bridge:
+# its registered remote conversations and exposed sessions) passes them as
+# --argjson known '["`ChatGPT`--`chat`--`Desk`+3f2a", ...]'. Exactly those strings, with or
+# without backticks, are kept as they are; nothing else is exempt, and a name with a part
+# that rule 9 would mask on its own is never kept. Without --argjson (the mirror hook, the
+# Stop hook capture) nothing is exempt.
 
 # pem runs on a whole string first (see scrub), so a key cut by a block boundary is still masked.
 def pem:
   gsub("(?i)(?<b>-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----)[\\s\\S]*?(?:(?<e>-----END [A-Z0-9 ]*PRIVATE KEY-----)|\\z)"; "\(.b)\n***\(if .e == null then "" else "\n" + .e end)");
 
-# credo canonical peer name (rule 9 exception): `harness`--`kind`--`name`+<hex tail>, with or
-# without backticks; the tail is 4-8 hex of a remote identity or a session's sid-short
-# (a-e-4-8-d8). A part is a backticked name or a run of letters, digits and . _ ( ) @ : with
-# single hyphens; the name must end at the tail. Atomic groups keep the match linear.
-def canon:
-  "(?>`[^`\\n]{1,40}`|[\\p{L}\\p{N}._()@:]+(?:-[\\p{L}\\p{N}._()@:]+)*)"
-  | "\(.)(?:--\(.))+\\+(?>(?:[0-9a-f]-?){3,11}[0-9a-f])(?![A-Za-z0-9+_=-])";
-# only names whose parts hold at most 40 characters each (credo's display-name limit) stay;
-# a longer part is masked like any other long run
-def canon_ok:
-  .[:rindex("+")] | split("`") | join("") | split("--") | all(length <= 40);
+def run9: "(?=[A-Za-z0-9+_=-]*[0-9])(?=[A-Za-z0-9+_=-]*[A-Za-z])[A-Za-z0-9+_=-]{32,}";
 
-def redact:
-  pem
+# the known names to keep: strings of 1-200 characters, each also without backticks, none
+# with a part (backticks removed, split at "--") that rule 9 masks alone; longest first, so
+# a name inside a longer one never splits it
+def known_names:
+  [($ARGS.named.known // []) | if type == "array" then .[] else empty end
+   | strings | select(length > 0 and length <= 200) | ., (split("`") | join(""))]
+  | unique
+  | map(select(split("`") | join("") | split("--") | all(test(run9) | not)))
+  | sort_by(-length);
+
+# known names are swapped for a placeholder (control characters around an index: no rule
+# matches it) before the rules run and put back afterwards; plain literal split/join
+def hide($k): reduce range(0; $k | length) as $i (.; split($k[$i]) | join("\u0001\($i)\u0001"));
+def unhide($k): reduce range(0; $k | length) as $i (.; split("\u0001\($i)\u0001") | join($k[$i]));
+
+def redact($k):
+  hide($k)
+  | pem
   | gsub("(?i)(?<p>authorization|x-api-key|api[-_]?key|cookie)(?<s>\\s*[:=]\\s*(?:bearer\\s+|basic\\s+|token\\s+)?)[^\\s\"']+"; "\(.p)\(.s)***")
   | gsub("(?i)(?<p>\\bbearer\\s+)[A-Za-z0-9._~+/=-]+"; "\(.p)***")
   | gsub("(?i)(?<p>[a-z0-9_.-]*(token|secret|passw(or)?d|passwd|pwd|apikey|api[_-]key|credential|private[_-]?key)[a-z0-9_.-]*\\s*=\\s*)[^\\s\"']+"; "\(.p)***")
@@ -50,9 +61,8 @@ def redact:
   | gsub("(?i)(?<p>\\b(mysql|mariadb|mysqldump|psql|sshpass|mongosh?|redis-cli)\\b[^|;&\\n]*?\\s-p\\s?)(?!-)[^\\s\"']+"; "\(.p)***")
   | gsub("(?<p>://[^/\\s:@]+:)[^/\\s@]+(?=@)"; "\(.p)***")
   | gsub("\\b(?:ghp|gho|ghu|ghs|ghr|github_pat|xox[abprs]|sk)[-_][A-Za-z0-9_-]{12,}"; "***")
-  | gsub("(?<c>" + canon + ")|"
-         + "(?=[A-Za-z0-9+_=-]*[0-9])(?=[A-Za-z0-9+_=-]*[A-Za-z])[A-Za-z0-9+_=-]{32,}";
-         if .c != null and (.c | canon_ok) then .c else "***" end);
+  | gsub(run9; "***")
+  | unhide($k);
 
 # a long string (a remote chat reply of up to 1 MiB) is masked in blocks of 200 lines: jq 1.6
 # gsub slows down with the number of matches times the string length, so a whole-string pass
@@ -60,9 +70,10 @@ def redact:
 # calls. Short strings keep the whole-string pass (a key and its value split over two lines
 # are masked there, in a long one only inside the same block).
 def blocks: split("\n") as $l | [range(0; $l | length; 200) as $i | $l[$i:($i + 200)] | join("\n")];
-def scrub: walk(if type == "string"
-                then (if length > 20000 then (pem | blocks | map(redact) | join("\n")) else redact end)
-                else . end);
+def scrub($k): walk(if type == "string"
+                    then (if length > 20000 then (pem | blocks | map(redact($k)) | join("\n"))
+                          else redact($k) end)
+                    else . end);
 
 # Identifier fields the sink needs to route an event are never masked (a session id is a
 # UUID and would otherwise hit rule 8). They are set by the hook, not by free text. sha256 is
@@ -70,9 +81,10 @@ def scrub: walk(if type == "string"
 # rule 8 would mask.
 def ids: ["type", "session_id", "ts", "tool_use_id", "chat_id", "agent_type", "agent_id", "sha256"];
 
-.event // empty
+known_names as $known
+| .event // empty
 | . as $ev
-| ((with_entries(select(.key as $k | ids | index($k) | not)) | scrub)
+| ((with_entries(select(.key as $k | ids | index($k) | not)) | scrub($known))
    + ($ev | with_entries(select(.key as $k | ids | index($k)))))
 # a permission summary changed by the masking is flagged, so a sink knows the shown text is
 # not the exact command (it binds the exact command by sha256 instead)
