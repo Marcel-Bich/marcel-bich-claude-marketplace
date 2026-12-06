@@ -137,7 +137,8 @@ what belongs to the agent or another conversation, and it cannot rename itself.
   with `sign_chats`), and it wakes only the agent-bound conversation. An answer
   (`--in-reply-to M`) always goes to M's sender and is stamped (and addressed) only by that
   sender: stamped only when it is the agent-bound conversation; `--to <chat>` together with
-  `--in-reply-to M` is refused unless that chat sent M.
+  `--in-reply-to M` is refused unless that chat sent M. A chat that exists only on the
+  linked always-on mailbox is a target too (see "Always-on mailbox" below).
 - `remote_peers`: every other registered identity (the registry keeps 200), most
   recently active first: `name` (canonical), `display_name`, `platform`, `kind`, `handle`,
   `last_seen` (ISO), `last_active` (e.g. `3h ago`) and `agent` (plus `agent_kind`) for a
@@ -570,6 +571,31 @@ Federation (when the pc bridge is linked and both run):
   the mailbox drops nothing for a cursor from another epoch or beyond its own numbering.
   `mailbox-link` to another URL resets the cursor too.
 - Expired chat-to-chat relays give their sender an `error` item, like session messages.
+- Session -> mailbox chat: `post --to <target>` on the pc also reaches a chat that exists
+  only on the mailbox. The target is its handle, canonical name or display name from the
+  mailbox chats the pc bridge last heard of (kept for the queue lifetime, so it resolves
+  while the mailbox is down too). A configured agent name still wins; a name that a chat
+  on the pc and a chat on the mailbox both carry (or several mailbox chats) is refused as
+  ambiguous - use the handle. The post is masked like any post (and cut to the reply
+  limit), waits in the pc bridge's federation queue (`queue_max` posts, a cap of their
+  own so they never block chat-to-chat relays, and `queue_ttl_hours` like the mailbox
+  queue), crosses on the next sync and lands only in that chat's `wait_replies`
+  (`session_id` of the sender, `via: pc`). It is never stamped (a signed order never
+  leaves the pc) and stamp marker lines are defanged. `post` waits a few seconds for the
+  outcome and says it honestly: `delivered to <name> through the mailbox`, `queued on the
+  pc` (mailbox not reachable right now, delivered on the next successful sync), `queued
+  ... the bridge is not running` (sent once it runs), or refused (`not queued` when the
+  queue is full, `not delivered` when the mailbox no longer knows the chat or the queue
+  lifetime ran out). A post that ends undelivered after `post` stopped waiting gives the
+  posting session one notice from `credo remote bridge` (no message marker, so nothing is
+  sent back). The mailbox reports the outcome per item id (`dropped`, also again for a
+  repeated send; `pending` while a concurrent call still applies it), so a post is never
+  reported delivered on a guess. A mailbox running an older credo answers without that
+  report; the pc then keeps posts queued instead of losing them and `post` says to update
+  the mailbox (`mailbox-setup <folder> --force` on the pc, copy the folder to the device
+  again, `docker compose up -d --build`). An answer to a message that came through the
+  mailbox (`--in-reply-to M`, with or without `--to <that chat>`) goes back to its sender
+  the same way, and `post` names that chat as the target.
 
 Residual risks (do not skip):
 
@@ -589,7 +615,7 @@ Residual risks (do not skip):
   ip6tables rules.
 - Container escape to the device (Docker runs as root there): both containers run without
   capabilities, read-only, without `NET_ADMIN` or `/dev/net/tun`; keep the device updated.
-- A 24/7 public listener (Funnel beta) and, with the optional wake channel, a GitHub token on
+- A 24/7 public listener (Funnel beta) and, with the wake channel (recommended), a GitHub token on
   the device (one repo, minimal permissions).
 
 Setup (the agent runs the local commands; the device, tailnet and docker steps are the
@@ -631,17 +657,25 @@ and needs his approval):
 5. ChatGPT: a second connector `https://<node>.<tailnet>.ts.net/mcp`, paired with the
    mailbox's own code (`docker compose exec bridge python3
    /opt/credo/scripts/credo-remote-bridge.py pair`, run by the user himself).
+6. Wake channel on the mailbox (default, opt-out): offer it as a regular step of the setup,
+   not as an afterthought - ask via AskUserQuestion with "set it up" as the recommended
+   answer, and skip it only when the user declines. Say what is lost without it: the
+   mailbox still queues and relays, but it cannot wake the agent (e.g. the dot) while the
+   pc is off. When the pc has no wake channel yet, run `wake setup` on the pc first (so
+   `mailbox-setup` copies `wake.json`; `mailbox-setup --force` refreshes an existing
+   folder). Details below.
 
 Inside the container the bridge gets its certificate and host name from the sidecar's
 LocalAPI socket (`ts_socket`; the sidecar allows uid 10001 with `TS_PERMIT_CERT_UID`), so no
 Tailscale CLI is needed there. Not yet verified on a real device: Funnel raw TCP with PROXY v2
 in userspace mode inside the container, and the LocalAPI certificate call.
 
-Wake channel on the mailbox (optional): `mailbox-setup` copies the pc's `wake.json` (same
-private repo and PR); the user puts a fine-grained GitHub token for that one repo (pull
-requests: read and write) into `data/wake-token` (0600). The mailbox then posts and deletes
-the `wake` comments through the GitHub REST API (no `gh` there); `wake test` checks it,
-`wake setup` stays a pc command. Without a token the mailbox simply does not wake.
+Wake channel on the mailbox (recommended, opt-out; setup step 6): `mailbox-setup` copies the
+pc's `wake.json` (same private repo and PR); the user puts a fine-grained GitHub token for
+that one repo (pull requests: read and write) into `data/wake-token` (0600). The mailbox
+then posts and deletes the `wake` comments through the GitHub REST API (no `gh` there);
+`wake test` checks it, `wake setup` stays a pc command. Without a token the mailbox does not
+wake: messages for the agent wait until it next looks by itself while the pc is off.
 
 ## Config (`remote.bridge.*`, global or profile config; a project config is ignored)
 
