@@ -10,13 +10,33 @@
 #           unprivileged user with a read-only root, no capabilities and only its own data
 #           volume. It never connects into the tailnet; the pc bridge pulls from it.
 #
-# Pin both images (version and digest) before you rely on it.
+# RESIDUAL RISK - read before you deploy: both containers sit on a Docker bridge network
+# (credo-mailbox, fixed subnet below). Docker alone does NOT stop them from reaching your
+# LAN and the device itself (SMB, the NAS web UI, other services on its LAN address). The
+# tailnet policy only limits tailnet traffic. Apply docker-user-firewall.sh on the device
+# (blocks this subnet from private, link-local and CGNAT ranges and from the host itself,
+# leaves only outbound internet for Tailscale control/DERP and api.github.com) and re-apply
+# it after every reboot; without it a compromised bridge can reach the LAN.
+#
+# Pin both images by digest before you rely on it (mailbox-setup prints how):
+#   image: tailscale/tailscale:<version>@sha256:<digest>
+#   FROM python:<version>-alpine@sha256:<digest>   (Dockerfile)
 name: credo-mailbox
+
+networks:
+  credo-mailbox:
+    name: credo-mailbox
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.31.232.0/24   # fixed, so the DOCKER-USER rules stay valid
 
 services:
   ts:
-    image: tailscale/tailscale:stable
+    image: tailscale/tailscale:stable   # pin: tailscale/tailscale:<version>@sha256:<digest>
     hostname: credo-mailbox
+    networks:
+      - credo-mailbox
     env_file: ts.env              # TS_AUTHKEY (tag:credo-mailbox), TS_HOSTNAME, TS_EXTRA_ARGS
     environment:
       TS_STATE_DIR: /var/lib/tailscale
@@ -29,6 +49,14 @@ services:
       - ./ts-state:/var/lib/tailscale
       - ./ts-config:/config:ro
       - ./ts-sock:/var/run/tailscale
+    # hardened like the bridge; userspace mode needs no capabilities. Not yet verified on a
+    # real device (spike T1): if the sidecar does not start, check its log before relaxing
+    # one of these, and never add NET_ADMIN or /dev/net/tun.
+    read_only: true
+    cap_drop:
+      - ALL
+    tmpfs:
+      - /tmp
     security_opt:
       - no-new-privileges:true
     restart: unless-stopped
@@ -55,7 +83,7 @@ services:
     volumes:
       - ./data:/data
       - ./credo:/opt/credo:ro
-      - ./ts-sock:/var/run/tailscale
+      - ./ts-sock:/var/run/tailscale:ro
     tmpfs:
       - /tmp
     command: ["python3", "/opt/credo/scripts/credo-remote-bridge.py", "serve", "--port", "48620"]

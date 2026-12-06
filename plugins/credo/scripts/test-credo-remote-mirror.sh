@@ -423,6 +423,26 @@ known_with "short entry cannot break a placeholder" '["1","0","`ChatGPT`--`workc
 # m-C: a forged placeholder in the input never turns into a known name
 FORGED="$(jq -n -c '{event: {type: "bridge_post", text: "x\u00010\u0001y \u00011\u0001"}}' | jq -c --argjson known "$KNOWN" -f "$REDACT" | jq -r '.text')"
 check "known: forged placeholder is dropped, not expanded" "x0y 1" "$FORGED"
+# #233: known display names (--argjson known_display) are exempt from rule 9 only
+DN="acme-very-long-conversation-name-alpha1"
+DISP='["'"$DN"'","x","plain words only","'"$R30$R30"'"]'
+disp_case() { # name, text, expected[, known-json]
+    check "display: $1" "$3" "$(jq -n -c --arg t "$2" '{event: {type: "bridge_post", text: $t}}' \
+        | jq -c --argjson known "${4:-[]}" --argjson known_display "$DISP" -f "$REDACT" | jq -r '.text')"
+}
+disp_case "registered display name stays readable" "Hello $DN, your full name arrived" "Hello $DN, your full name arrived"
+disp_case "display name glued to a run is masked" "x $DN+3f2a y" "x *** y"
+disp_case "display name inside a secret is masked" "${R30}${DN}" "***"
+disp_case "unknown name of the same shape is masked" "acme-very-long-conversation-name-alpha2" "***"
+disp_case "rules 1-8 still mask a display name value" "TOKEN=$DN" "TOKEN=***"
+disp_case "secret next to a display name" "$DN password=hunter2 $H40" "$DN password=*** ***"
+disp_case "entry over 40 characters ignored" "$R30$R30" "***"
+disp_case "display and canonical name together" "to ChatGPT--chat--$DN+3f2a ($DN)" "to ChatGPT--chat--$DN+3f2a ($DN)" \
+    '["`ChatGPT`--`chat`--`'"$DN"'`+3f2a"]'
+check "display: no --argjson works as before" "***" "$(jq -n -c --arg t "$DN" '{event: {text: $t}}' | jq -r -f "$REDACT" | jq -r .text)"
+FORGED2="$(jq -n -c '{event: {type: "bridge_post", text: "x\u00010\u0001y"}}' | jq -c --argjson known_display "$DISP" -f "$REDACT" | jq -r '.text')"
+check "display: forged placeholder is dropped, not expanded" "x0y" "$FORGED2"
+check "display: junk list is ignored" "***" "$(jq -n -c --arg t "$DN" '{event: {text: $t}}' | jq -c --argjson known_display '{"a":1}' -f "$REDACT" | jq -r .text)"
 run "redact: ask question" ask "$(ask_payload toolu_X1 'Use TOKEN=abc123 for the run?')"
 check "redact: ask question masked" "Use TOKEN=*** for the run?" "$(jqf '.questions[0].question')"
 new_case

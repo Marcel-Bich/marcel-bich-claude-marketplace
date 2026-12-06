@@ -29,7 +29,15 @@
 # rule 9 would mask them: an exact registered name cannot leak an unknown secret, and the
 # bridge refuses display names that rules 1-8 would mask. An entry not shaped like a peer
 # name (12+ characters with "--" and "+") is never kept; nothing else is exempt. Without
-# --argjson (the mirror hook, the Stop hook capture) nothing is exempt.
+# --argjson (the mirror hook) nothing is exempt.
+#
+# Known display names (optional): --argjson known_display '["acme-very-long-name-alpha1"]',
+# the exact display names of registered remote conversations (the bridge checked each one at
+# rename: rules 1-8 would not mask it). Unlike known names they are exempt from rule 9 only:
+# they are hidden after rules 1-8 ran, so a display name can never shield a secret from the
+# other rules. Only entries of 1-40 characters that rule 9 would mask are used, with the same
+# stand-alone boundary check. The bridge passes both lists to its own `post`; the Stop hook
+# capture reads them from the bridge's known-names.json cache.
 #
 # --argjson skip_runs true leaves rule 9 out (the bridge checks a display name with it: a
 # name that rules 1-8 would mask is refused).
@@ -66,13 +74,23 @@ def hide1($n; $ph):
       (if $p[$j - 1] == "" and $j > 1 then $n[-1:] else $p[$j - 1][-1:] end) as $before
       | (if $p[$j] == "" and $j < $c - 1 then $n[:1] else $p[$j][:1] end) as $after
       | . + (if ($before | runch) or ($after | runch) then $n else $ph end) + $p[$j]);
-def hide($k): reduce range(0; $k | length) as $i (.; hide1($k[$i]; "\u0001\($i)\u0001"));
+def hide($k; $o): reduce range(0; $k | length) as $i (.; hide1($k[$i]; "\u0001\($i + $o)\u0001"));
 def unhide($k): reduce range(0; $k | length) as $i (.; split("\u0001\($i)\u0001") | join($k[$i]));
 
-def redact($k):
+# the known display names to keep from rule 9: 1-40 characters (a display name's limit), no
+# \u0001, and only those rule 9 would mask (any other needs no exemption); longest first
+def display_names:
+  [($ARGS.named.known_display // []) | if type == "array" then .[] else empty end
+   | strings
+   | select(length >= 1 and length <= 40 and (contains("\u0001") | not) and test(run9))]
+  | unique
+  | sort_by(-length);
+
+def redact($k; $d):
   # a text that already holds the marker could forge a placeholder: drop it first (only when
   # known names are in play, so the plain filter stays unchanged)
-  (if ($k | length) > 0 then (split("\u0001") | join("")) | hide($k) else . end)
+  (if ($k | length) + ($d | length) > 0 then (split("\u0001") | join("")) | hide($k; 0)
+   else . end)
   | pem
   | gsub("(?i)(?<p>authorization|x-api-key|api[-_]?key|cookie)(?<s>\\s*[:=]\\s*(?:bearer\\s+|basic\\s+|token\\s+)?)[^\\s\"']+"; "\(.p)\(.s)***")
   | gsub("(?i)(?<p>\\bbearer\\s+)[A-Za-z0-9._~+/=-]+"; "\(.p)***")
@@ -82,8 +100,10 @@ def redact($k):
   | gsub("(?i)(?<p>\\b(mysql|mariadb|mysqldump|psql|sshpass|mongosh?|redis-cli)\\b[^|;&\\n]*?\\s-p\\s?)(?!-)[^\\s\"']+"; "\(.p)***")
   | gsub("(?<p>://[^/\\s:@]+:)[^/\\s@]+(?=@)"; "\(.p)***")
   | gsub("\\b(?:ghp|gho|ghu|ghs|ghr|github_pat|xox[abprs]|sk)[-_][A-Za-z0-9_-]{12,}"; "***")
+  # display names are hidden only now: rules 1-8 have seen them, rule 9 does not
+  | (if ($d | length) > 0 then hide($d; $k | length) else . end)
   | (if $ARGS.named.skip_runs == true then . else gsub(run9; "***") end)
-  | unhide($k);
+  | unhide($k + $d);
 
 # a long string (a remote chat reply of up to 1 MiB) is masked in blocks of 200 lines: jq 1.6
 # gsub slows down with the number of matches times the string length, so a whole-string pass
@@ -91,9 +111,9 @@ def redact($k):
 # calls. Short strings keep the whole-string pass (a key and its value split over two lines
 # are masked there, in a long one only inside the same block).
 def blocks: split("\n") as $l | [range(0; $l | length; 200) as $i | $l[$i:($i + 200)] | join("\n")];
-def scrub($k): walk(if type == "string"
-                    then (if length > 20000 then (pem | blocks | map(redact($k)) | join("\n"))
-                          else redact($k) end)
+def scrub($k; $d): walk(if type == "string"
+                    then (if length > 20000 then (pem | blocks | map(redact($k; $d)) | join("\n"))
+                          else redact($k; $d) end)
                     else . end);
 
 # Identifier fields the sink needs to route an event are never masked (a session id is a
@@ -103,9 +123,10 @@ def scrub($k): walk(if type == "string"
 def ids: ["type", "session_id", "ts", "tool_use_id", "chat_id", "agent_type", "agent_id", "sha256"];
 
 known_names as $known
+| display_names as $disp
 | .event // empty
 | . as $ev
-| ((with_entries(select(.key as $k | ids | index($k) | not)) | scrub($known))
+| ((with_entries(select(.key as $k | ids | index($k) | not)) | scrub($known; $disp))
    + ($ev | with_entries(select(.key as $k | ids | index($k)))))
 # a permission summary changed by the masking is flagged, so a sink knows the shown text is
 # not the exact command (it binds the exact command by sha256 instead)

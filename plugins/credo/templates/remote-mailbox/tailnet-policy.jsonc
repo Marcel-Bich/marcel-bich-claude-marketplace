@@ -7,13 +7,17 @@
 // - Check first that your policy has no allow-all rule (a grant or acl with src "*"):
 //   such a rule would give the mailbox node reach into everything. The tests below make the
 //   admin console reject an edit that opens the mailbox up.
-// Replace 100.64.0.1 with your pc's tailnet IP (tailscale ip -4 on the pc).
+// Replace the placeholder IPs: credo-pc = your pc (tailscale ip -4 on the pc), nas = the
+// device the mailbox runs on (its own tailnet node, if it has one). Add a deny test for
+// every other device and port that matters to you (servers, phones, other services).
+// This policy covers tailnet traffic only; the device's LAN needs docker-user-firewall.sh.
 {
   "tagOwners": {
     "tag:credo-mailbox": ["autogroup:admin"]
   },
   "hosts": {
-    "credo-pc": "100.64.0.1"
+    "credo-pc": "100.64.0.1",
+    "nas": "100.64.0.2"
   },
   "nodeAttrs": [
     {"target": ["tag:credo-mailbox"], "attr": ["funnel"]}
@@ -23,6 +27,7 @@
   ],
   "tests": [
     {"src": "credo-pc", "accept": ["tag:credo-mailbox:8443"]},
-    {"src": "tag:credo-mailbox", "deny": ["credo-pc:22", "credo-pc:443", "credo-pc:48620"]}
+    {"src": "tag:credo-mailbox", "deny": ["credo-pc:22", "credo-pc:443", "credo-pc:48620"]},
+    {"src": "tag:credo-mailbox", "deny": ["nas:22", "nas:443", "nas:445", "nas:8443", "nas:9443"]}
   ]
 }

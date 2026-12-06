@@ -198,7 +198,10 @@ FED_OWNER = "mbx:"           # pc: owner key prefix of a message that came from 
 FED_ID_RE = re.compile(r"[0-9a-f]{16}\Z")
 HANDLE_RE = re.compile(r"[0-9a-f]{8}\Z")
 FED_BODY_MAX = 1024 * 1024   # one exchange request or response
-FED_BATCH = 100              # items / messages per exchange and direction
+FED_BATCH = 100              # items / messages per exchange and direction (count cap)
+FED_ROWS_BYTES = 192 * 1024  # session / peer snapshot bytes per exchange (each)
+FED_MARGIN = 16 * 1024       # room for the envelope fields of one exchange
+FED_EPOCH_RE = re.compile(r"[0-9a-f]{16}\Z")
 FED_ROWS_MAX = 500           # sessions / peers per snapshot
 FED_SEEN_KEEP = 2000         # applied ids remembered for dedupe
 FED_WAIT = 15                # seconds the pc long-polls the mailbox
@@ -601,6 +604,26 @@ def dot_agent():
     if not hits and len(all_agents) == 1:
         return all_agents[0]["name"]
     return hits[0] if len(hits) == 1 else None
+
+
+WORKCHAT_WORD_RE = re.compile(r"(?<![A-Za-z0-9])work[ _-]?chat(?![A-Za-z0-9])", re.I)
+CHAT_WORD_RE = re.compile(r"(?<![A-Za-z0-9])chat(?![A-Za-z0-9])", re.I)
+
+
+def agent_kind_token(a):
+    """The kind token (KINDS_REMOTE) a configured agent's kind text names: "workchat"
+    ("work chat", "workchat"), "dot", "chat" as a whole word ("ChatGPT" alone is no kind);
+    else "dot" for THE dot agent (dot_agent), else None (the config says nothing)."""
+    text = str((a or {}).get("kind") or "")
+    if WORKCHAT_WORD_RE.search(text):
+        return "workchat"
+    if DOT_WORD_RE.search(text):
+        return "dot"
+    if CHAT_WORD_RE.search(text):
+        return "chat"
+    if a and a.get("name") and a["name"] == dot_agent():
+        return "dot"
+    return None
 
 
 def agents_configured():
@@ -1359,7 +1382,7 @@ class Replies(object):
         return item
 
     def add(self, session, text, msg_id=None, at=None, kind=None, to=None, owner=None,
-            via=None):
+            via=None, unstamped=False, cut=False):
         """Store one item durably FIRST; only then (and only for kinds that need the
         agent: result, error, question and spontaneous messages) the wake signal. Every
         item except an ack is stamped (credo-order v1) when a stamp key exists - after all
@@ -1371,9 +1394,10 @@ class Replies(object):
             # an answer belongs to the sender of msg_id alone: routing, stamp and `to:` come
             # from owners[msg_id], never from a post target
             to = owner = None
-        cut = len(text) > MAX_REPLY
+        cut = len(text) > MAX_REPLY or bool(cut)
         text = text[:MAX_REPLY]
-        if kind != "ack" and (self.stamp_for is None or self.stamp_for(msg_id, to, owner)):
+        if kind != "ack" and not unstamped and \
+                (self.stamp_for is None or self.stamp_for(msg_id, to, owner)):
             text = stamp_text(session, text, self._stamp_to(msg_id, to, owner), reply_to=msg_id)
         with self.cond:
             self.seq += 1
@@ -1520,7 +1544,7 @@ class Replies(object):
                     continue
                 if sid and i["session"] != sid:
                     continue
-                if allowed is not None and not i.get("from_peer") \
+                if allowed is not None and not i.get("from_peer") and i["session"] \
                         and i["session"] not in allowed:
                     continue
                 irt = i.get("in_reply_to")
@@ -1597,8 +1621,10 @@ def remote_kind(meta_keys, client_name=""):
     which kind of remote conversation made a tool call, from the KEYS of params._meta and
     the clientInfo name of the MCP session it presented.
       workchat: clientInfo "openai-mcp (Codex)", or sessionId/windowId plus
+                openai/organization when the clientInfo is unknown
+      dot:      sessionId/windowId with another clientInfo (the ChatGPT agent presents
+                "openai-mcp" and may carry openai/organization too) or without
                 openai/organization
-      dot:      sessionId/windowId without openai/organization (the ChatGPT agent)
       chat:     no sessionId, but openai/locale, openai/userAgent or timezone
       unknown:  anything else
     The kind only shapes the names; it never grants anything."""
@@ -1606,7 +1632,7 @@ def remote_kind(meta_keys, client_name=""):
     if "codex" in str(client_name or "").lower():
         return "workchat"
     if "sessionId" in keys or "windowId" in keys:
-        return "workchat" if "openai/organization" in keys else "dot"
+        return "workchat" if "openai/organization" in keys and not client_name else "dot"
     if keys & {"openai/locale", "openai/userAgent", "timezone"}:
         return "chat"
     return "unknown"
@@ -1724,6 +1750,7 @@ class Identities(object):
             if e.get("agent") and self.bindings.get(e["agent"]) != k:
                 e.pop("agent", None)
         write_json(sp("identities.json"), {"ids": self.ids, "bindings": self.bindings})
+        save_known_names(self)
 
     def touch(self, client, session_hash, kind, platform="mcp", app=""):
         """The caller's identity key; records it (created, last_seen, kind, platform and,
@@ -1826,8 +1853,20 @@ class Identities(object):
         return remote_harness(e.get("platform"), e.get("app"))
 
     def kind(self, key):
-        k = (self.ids.get(key) or {}).get("kind")
+        """The kind token: for an identity bound to a configured agent the kind its config
+        names (agent_kind_token), never the call-shape heuristic; else (and when the
+        agent's kind text names none) the stored heuristic kind."""
+        with self.lock:
+            agent = self._agent(key)
+            k = agent_kind_token(agent_by_name(agent)) if agent else None
+            k = k or (self.ids.get(key) or {}).get("kind")
         return k if k in KINDS_REMOTE else "unknown"
+
+    def known_display(self):
+        """Display names of the identities that have a name of their own (set by rename,
+        which checked it with secret_name_error, or a bound agent's configured name)."""
+        with self.lock:
+            return [self.display_name(k) for k in self.live() if self.renamed(k)]
 
     def display_name(self, key):
         """The name part: the bound agent's name, the name set by `rename`, else the
@@ -1916,8 +1955,27 @@ def wake_token():
     default wake-token in the state dir, 0600): fine-grained, the wake repo only, pull
     requests read/write. None without one."""
     p = config().get("wake_token_file")
-    tok = read_text(p if isinstance(p, str) and p else sp("wake-token")).strip()
-    return tok if re.fullmatch(r"[A-Za-z0-9_]{20,255}", tok) else None
+    path = p if isinstance(p, str) and p else sp("wake-token")
+    tok = read_text(path).strip()
+    if not re.fullmatch(r"[A-Za-z0-9_]{20,255}", tok):
+        return None
+    try:
+        if os.stat(path).st_mode & 0o077 and not _WARNED.get("wake-token"):
+            _WARNED["wake-token"] = True
+            log("WARNING: the wake token file is readable by group or others; chmod 600 it")
+    except OSError:
+        pass
+    return tok
+
+
+_WARNED = {}
+
+
+def github_api():
+    """The GitHub API base: https only ($CREDO_REMOTE_BRIDGE_GITHUB_API for tests may also
+    be http to this machine); anything else falls back to https://api.github.com."""
+    over = os.environ.get("CREDO_REMOTE_BRIDGE_GITHUB_API")
+    return over.rstrip("/") if over and fed_url_ok(over) else "https://api.github.com"
 
 
 def gh_rest(method, path, body=None, timeout=30):
@@ -1926,7 +1984,7 @@ def gh_rest(method, path, body=None, timeout=30):
     tok = wake_token()
     if not tok:
         return 127, None
-    base = os.environ.get("CREDO_REMOTE_BRIDGE_GITHUB_API") or "https://api.github.com"
+    base = github_api()
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect(),
                                          urllib.request.HTTPSHandler(
                                              context=ssl.create_default_context()))
@@ -1963,8 +2021,19 @@ class Wake(object):
         return gh(["api", "-X", "POST", path, "-f", "body=wake"])[0] == 0
 
     def conf(self):
+        """wake.json when it names a well-formed repo (owner/name) and PR number, else None
+        (the values go into API paths)."""
         w = read_json(sp("wake.json"))
-        return w if isinstance(w, dict) and w.get("repo") and w.get("pr") else None
+        if not isinstance(w, dict) or not isinstance(w.get("repo"), str) \
+                or not re.fullmatch(r"[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}", w["repo"]) \
+                or w["repo"].split("/")[1] in (".", ".."):
+            return None
+        pr = w.get("pr")
+        if isinstance(pr, str) and pr.isdigit():
+            pr = int(pr)
+        if not isinstance(pr, int) or isinstance(pr, bool) or not 0 < pr < 10 ** 9:
+            return None
+        return dict(w, pr=pr)
 
     def post(self):
         w = self.conf()
@@ -2385,6 +2454,9 @@ class Bridge(object):
                "platform": who["platform"], "kind": who["kind"], "handle": who["handle"]}
         if who.get("agent"):
             out["agent"] = who["agent"]
+            ak = agent_by_name(who["agent"])["kind"]
+            if ak:
+                out["agent_kind"] = ak
         return out
 
     def remote_peers(self, who):
@@ -2403,6 +2475,9 @@ class Bridge(object):
                  "last_active": ago(time.time() - seen)}
             if w.get("agent") and not w["legacy"]:
                 p["agent"] = w["agent"]
+                ak = agent_by_name(w["agent"])["kind"]
+                if ak:
+                    p["agent_kind"] = ak
             out.append(p)
         mine = set(p["handle"] for p in out) | {who["handle"]}
         out += [p for p in self.fed.peer_rows() if p["handle"] not in mine]
@@ -2431,6 +2506,7 @@ class Bridge(object):
 
     def tool_list(self, who, args):
         rows = exposed_sessions()
+        save_known_names(self.identities, [r["name"] for r in rows], self.fed.peer_rows())
         out = []
         for r in rows:
             s = {"name": r["name"], "session_id": r["session"], "status": r["status"],
@@ -2590,11 +2666,14 @@ class Bridge(object):
         """Chat to chat across the federation: the message is relayed to the other bridge,
         which queues it for its conversation `peer` (labelled with the sender and via)."""
         fid = secrets.token_hex(8)
+        # stamp markers defanged before the text leaves this bridge (a signed block never
+        # crosses); the sender owns the id, so an expiry error reaches it
         entry = self.fed.queue({"type": "peer", "fid": fid, "to_handle": peer["handle"],
-                                "text": text, "from": fed_sender(who)})
+                                "text": defang(mask_pair_codes(text)), "from": fed_sender(who)})
         if entry is None:
             return tool_error(ERR_QUEUE_FULL, "too many messages wait for the other bridge; "
                                               "try again later", limit=fed_queue_max())
+        self.replies.own(fid, who["key"])
         audit("send_peer", identity=who["handle"], target=peer["handle"], length=len(text),
               via=peer["via"])
         return text_result({"delivered": False, "queued": True, "message_id": fid,
@@ -3828,6 +3907,74 @@ def fed_relay_peer(bridge, m, via):
     return True
 
 
+def fed_expired_error(bridge, e, other):
+    """A queued message (session message or chat-to-chat relay) the other side did not take
+    in time: its sender gets an error item (never stamped), it is never lost silently."""
+    if e.get("type") == "session":
+        sess = e.get("session") or ""
+    elif e.get("type") == "peer":
+        sess = ""
+    else:
+        return
+    fid = e.get("fid")
+    if isinstance(fid, str) and bridge.replies.owners.get(fid):
+        bridge.replies.add(sess, "not delivered: %s did not pick the message up within the "
+                           "queue lifetime (%d h); send it again later"
+                           % (other, fed_queue_ttl_hours()), fid, kind="error",
+                           via="mailbox" if is_mailbox() else "pc", unstamped=True)
+    audit("fed_expired", type=e.get("type"), message_id=fid)
+
+
+def jlen(obj):
+    """Bytes of obj as it goes over the wire (json.dumps, ASCII escapes: an emoji costs 12)."""
+    return len(json.dumps(obj).encode("utf-8"))
+
+
+def fed_trim_rows(rows, limit=FED_ROWS_BYTES):
+    """The leading rows whose JSON stays within limit bytes."""
+    out, used = [], 2
+    for r in rows:
+        n = jlen(r) + 1
+        if used + n > limit:
+            break
+        out.append(r)
+        used += n
+    return out
+
+
+def fed_cut(entry, room):
+    """entry with its text cut so its JSON fits room bytes, marked cut (an oversized single
+    item must never block the batches behind it)."""
+    e = dict(entry, cut=True)
+    text = e.get("text") if isinstance(e.get("text"), str) else ""
+    base = jlen(dict(e, text=""))
+    lo, hi = 0, len(text)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if base + jlen(text[:mid]) - 2 <= room:
+            lo = mid
+        else:
+            hi = mid - 1
+    e["text"] = text[:lo]
+    return e
+
+
+def fed_fit(entries, budget, force=True):
+    """The leading entries whose JSON fits budget bytes - with force always at least one
+    (the first is cut to fit when it alone is too big), so a batch always makes progress."""
+    out, used = [], 2
+    for e in entries:
+        n = jlen(e) + 1
+        if used + n <= budget:
+            out.append(e)
+            used += n
+            continue
+        if not out and force:
+            out.append(fed_cut(e, max(0, budget - used - 1)))
+        break
+    return out
+
+
 class MailboxFed(object):
     """Mailbox side of the federation (fed-mailbox.json, 0600): the outbox for the pc
     (session messages and chat-to-chat relays, each with a sequence number), the pc's last
@@ -3846,11 +3993,18 @@ class MailboxFed(object):
         self.sessions = d.get("sessions") if isinstance(d.get("sessions"), dict) else {}
         self.peers = d.get("peers") if isinstance(d.get("peers"), dict) else {}
         self.last_sync = float(d.get("last_sync") or 0)
+        # a fresh or broken state starts a new epoch: the pc then resets its cursor instead
+        # of asking for messages after a sequence number this mailbox never reached
+        ep = d.get("epoch")
+        self.epoch = ep if isinstance(ep, str) and FED_EPOCH_RE.match(ep) else secrets.token_hex(8)
+        if ep != self.epoch:
+            self._save()
 
     def _save(self):
         write_json(sp("fed-mailbox.json"), {
-            "seq": self.seq, "outbox": self.outbox, "seen": self.seen[-FED_SEEN_KEEP:],
-            "sessions": self.sessions, "peers": self.peers, "last_sync": self.last_sync})
+            "epoch": self.epoch, "seq": self.seq, "outbox": self.outbox,
+            "seen": self.seen[-FED_SEEN_KEEP:], "sessions": self.sessions,
+            "peers": self.peers, "last_sync": self.last_sync})
 
     def on_added(self, item):
         return None
@@ -3899,12 +4053,7 @@ class MailboxFed(object):
             self.outbox = [e for e in self.outbox if float(e.get("t") or 0) >= cut]
             self._save()
         for e in old:
-            if e.get("type") == "session":
-                self.bridge.replies.add(
-                    e["session"], "not delivered: the pc did not pick the message up within "
-                    "the queue lifetime (%d h); send it again later" % fed_queue_ttl_hours(),
-                    e["fid"], kind="error", via="mailbox")
-            audit("fed_expired", type=e.get("type"), message_id=e.get("fid"))
+            fed_expired_error(self.bridge, e, "the pc")
         return len(old)
 
     def exchange(self, req, wait):
@@ -3916,6 +4065,10 @@ class MailboxFed(object):
         items = req.get("items") if isinstance(req.get("items"), list) else []
         fresh = []
         with self.cond:
+            if req.get("epoch") != self.epoch or since > self.seq:
+                # the pc's cursor belongs to another epoch (a fresh or rebuilt mailbox) or
+                # lies beyond anything queued here: it confirms nothing, nothing is dropped
+                since = 0
             self.last_sync = now
             self.outbox = [e for e in self.outbox if e["seq"] > since]
             if isinstance(req.get("sessions"), list):
@@ -3948,9 +4101,15 @@ class MailboxFed(object):
             msgs = [e for e in self.outbox if e["seq"] > since][:FED_BATCH]
             self.last_sync = time.time()
         keys = ("seq", "fid", "type", "session", "to_handle", "text", "from")
-        return {"node": "mailbox", "version": VERSION, "seq": self.seq, "applied": applied,
-                "messages": [{k: e[k] for k in keys if k in e} for e in msgs],
-                "peers": fed_local_peers(self.bridge)}
+        resp = {"node": "mailbox", "version": VERSION, "epoch": self.epoch, "seq": self.seq,
+                "applied": applied, "peers": fed_trim_rows(fed_local_peers(self.bridge)),
+                "messages": []}
+        out = [{k: e[k] for k in keys if k in e} for e in msgs]
+        for m in out:
+            if m.get("type") == "peer":
+                m["text"] = defang(m.get("text") or "")
+        resp["messages"] = fed_fit(out, FED_BODY_MAX - jlen(resp) - FED_MARGIN)
+        return resp
 
     def apply(self, it):
         """An item the pc pushed: a reply (ack, result, ...) to a message queued here, or a
@@ -3969,7 +4128,8 @@ class MailboxFed(object):
         kind = it.get("kind") if it.get("kind") in KINDS else "result"
         at = it.get("at") if isinstance(it.get("at"), str) and \
             re.fullmatch(r"[0-9T:.+Z-]{10,40}", it["at"]) else None
-        self.bridge.replies.add(sess, defang(text)[:MAX_REPLY], irt, at, kind, via="pc")
+        self.bridge.replies.add(sess, defang(text)[:MAX_REPLY], irt, at, kind, via="pc",
+                                cut=it.get("cut") is True)
         return True
 
 
@@ -4027,15 +4187,27 @@ class PcFed(object):
         self.last_ok = float(d.get("last_ok") or 0)
         self.last_error = str(d.get("last_error") or "")
         self.fails = int(d.get("fails") or 0)
+        ep = d.get("epoch")
+        self.epoch = ep if isinstance(ep, str) and FED_EPOCH_RE.match(ep) else None
+        self.url = d.get("url") if isinstance(d.get("url"), str) else None
         if not d:
             self._save()   # fixes the start of what is pushed (nothing older)
 
     def _save(self):
         write_json(sp("fed-pc.json"), {
             "mailbox_seq": self.mailbox_seq, "pushed_seq": self.pushed_seq,
-            "outbox": self.outbox, "applied": self.applied[-FED_SEEN_KEEP:],
-            "peers": self.peers, "last_ok": self.last_ok, "last_error": self.last_error,
-            "fails": self.fails, "url": fed_link()})
+            "epoch": self.epoch, "outbox": self.outbox,
+            "applied": self.applied[-FED_SEEN_KEEP:], "peers": self.peers,
+            "last_ok": self.last_ok, "last_error": self.last_error, "fails": self.fails,
+            "url": self.url})
+
+    def check_link(self, url):
+        """Another mailbox (mailbox-link to a new url): its sequence numbers start anew."""
+        with self.lock:
+            if url != self.url:
+                self.url, self.epoch, self.mailbox_seq = url, None, 0
+                self.peers = {}
+                self._save()
 
     def linked(self):
         return bool(fed_link() and fed_secret())
@@ -4070,38 +4242,57 @@ class PcFed(object):
         return entry
 
     def build(self):
-        """(request, highest reply seq covered, relay fids sent)."""
+        """(request, highest reply seq covered, relay fids sent). Batches are limited by
+        bytes as well as by count, and always carry at least one item when one waits (an
+        oversized reply is cut and marked cut), so nothing can block the queue."""
         r = self.bridge.replies
         with r.cond:
-            pending = [dict(i) for i in r.items if i["seq"] > self.pushed_seq]
-        items, top = [], self.pushed_seq
-        for i in sorted(pending, key=lambda x: x["seq"]):
+            pending = sorted((dict(i) for i in r.items if i["seq"] > self.pushed_seq),
+                             key=lambda x: x["seq"])
+        cands = []   # (seq, item) of the replies that go to the mailbox
+        for i in pending:
             if self.owner_of(i):
-                if len(items) >= FED_BATCH:
-                    break
-                items.append({"fid": i["message_id"], "type": "reply",
-                              "in_reply_to": i["in_reply_to"], "kind": i["kind"],
-                              "session": i["session"], "text": defang(i["text"]),
-                              "at": i["at"]})
-            top = i["seq"]
+                it = {"fid": i["message_id"], "type": "reply", "in_reply_to": i["in_reply_to"],
+                      "kind": i["kind"], "session": i["session"], "text": defang(i["text"]),
+                      "at": i["at"]}
+                if i.get("cut"):
+                    it["cut"] = True
+                cands.append((i["seq"], it))
         cut = time.time() - fed_queue_ttl()
         with self.lock:
+            old = [e for e in self.outbox if float(e.get("t") or 0) < cut]
             self.outbox = [e for e in self.outbox if float(e.get("t") or 0) >= cut]
-            relays = [{k: e[k] for k in ("fid", "type", "to_handle", "text", "from")}
-                      for e in self.outbox[:max(0, FED_BATCH - len(items))]]
-            since = self.mailbox_seq
+            if old:
+                self._save()
+            waiting = [dict({k: e[k] for k in ("fid", "type", "to_handle", "from")},
+                            text=defang(e["text"])) for e in self.outbox[:FED_BATCH]]
+            since, epoch = self.mailbox_seq, self.epoch
+        for e in old:
+            fed_expired_error(self.bridge, e, "the mailbox")
         sessions = [{"name": s["name"], "session": s["session"], "status": s["status"],
                      "caption": s.get("caption") or "",
                      "machine": "this" if s["kind"] == "local" else "lan"}
                     for s in exposed_sessions()[:FED_ROWS_MAX]]
-        req = {"node": "pc", "version": VERSION, "since": since, "sessions": sessions,
-               "peers": fed_local_peers(self.bridge), "items": items + relays}
+        req = {"node": "pc", "version": VERSION, "since": since, "epoch": epoch,
+               "sessions": fed_trim_rows(sessions),
+               "peers": fed_trim_rows(fed_local_peers(self.bridge)), "items": [], "wait": 0}
+        budget = FED_BODY_MAX - jlen(req) - FED_MARGIN
+        items = fed_fit([it for _, it in cands[:FED_BATCH]], budget)
+        if len(items) < len(cands):
+            top = cands[len(items)][0] - 1      # everything before the first reply left out
+        else:
+            top = pending[-1]["seq"] if pending else self.pushed_seq
+        # relays fill the rest; they are forced (at least one) only when no reply goes along
+        relays = fed_fit(waiting[:max(0, FED_BATCH - len(items))], budget - jlen(items),
+                         force=not items)
+        req["items"] = items + relays
         return req, top, set(e["fid"] for e in relays)
 
     def exchange_once(self, wait):
         url, secret = fed_link(), fed_secret()
         if not url or not secret:
             return None
+        self.check_link(url)
         req, top, relay_ids = self.build()
         req["wait"] = wait
         resp = fed_post(url, secret, req, wait + 15)
@@ -4110,7 +4301,15 @@ class PcFed(object):
 
     def apply(self, resp, top, relay_ids):
         now = time.time()
+        ep = resp.get("epoch")
         with self.lock:
+            if isinstance(ep, str) and FED_EPOCH_RE.match(ep) and ep != self.epoch:
+                # a new mailbox epoch (fresh or rebuilt state): its numbering starts anew;
+                # it answered from its start because our epoch did not match
+                if self.epoch is not None:
+                    log("federation: the mailbox state was renewed; cursor reset")
+                    audit("fed_epoch_changed")
+                self.epoch, self.mailbox_seq = ep, 0
             self.pushed_seq = max(self.pushed_seq, top)
             self.outbox = [e for e in self.outbox if e.get("fid") not in relay_ids]
             if isinstance(resp.get("peers"), list):
@@ -4120,6 +4319,7 @@ class PcFed(object):
                 log("federation: mailbox reachable again")
             self.last_ok, self.fails, self.last_error = now, 0, ""
             self._save()
+        save_known_names(self.bridge.identities, None, self.peer_rows())
         msgs = resp.get("messages") if isinstance(resp.get("messages"), list) else []
         for m in msgs[:FED_BATCH]:
             if not isinstance(m, dict):
@@ -5066,9 +5266,10 @@ def run_post(args):
     raw = SIGNED_BLOCK_RE.sub(keep, text)
     text = mask_pair_codes(raw)
     known = known_peer_names()
+    display = known_display_names()
     for blk in blocks:
         body = blk.split("\norder:\n", 1)[-1].split("-----END CREDO ORDER-----", 1)[0]
-        masked = redact_text(mask_pair_codes(body), known)
+        masked = redact_text(mask_pair_codes(body), known, display=display)
         if masked is None:
             print("post: masking failed, nothing queued")
             return 2
@@ -5076,7 +5277,7 @@ def run_post(args):
             print("post: the signed order contains secret-like text; remove it and sign again")
             return 2
     ev["event"]["text"] = text
-    out = redact_json(ev, known)
+    out = redact_json(ev, known, display=display)
     if out is None:
         print("post: masking failed, nothing queued")
         return 2
@@ -5136,14 +5337,64 @@ def known_peer_names():
     return [n for n in dict.fromkeys(names) if isinstance(n, str) and n][:KNOWN_NAMES_MAX]
 
 
-def redact_json(obj, known=None, skip_runs=False):
+def known_display_names():
+    """The display names of registered remote conversations that have a name of their own,
+    for the redact filter's known_display list (exempt from its long-run rule only)."""
+    try:
+        return Identities().known_display()[:KNOWN_NAMES_MAX]
+    except Exception:   # a broken registry only costs the exemption
+        return []
+
+
+def save_known_names(reg, sessions=None, fed=None):
+    """Write known-names.json (0600) next to identities.json: the canonical and display
+    names of the registered remote conversations and the full names of the exposed
+    sessions (sessions None: keep the ones stored). The Stop hook capture reads it with one
+    jq call and passes the lists to the redact filter, so an automatic reply keeps the same
+    names readable as `post` does. fed: the other bridge's chats (#232 federation; None:
+    keep the ones stored), added to canonical and display. Never raises (the cache is only
+    a convenience)."""
+    try:
+        path = sp("known-names.json")
+        old = read_json(path, {}) or {}
+        old = old if isinstance(old, dict) else {}
+        if sessions is None:
+            sessions = old.get("sessions") or []
+        sessions = [n for n in (sessions or []) if isinstance(n, str) and n]
+        if fed is None:
+            fed_c, fed_d = old.get("fed_canonical") or [], old.get("fed_display") or []
+        else:
+            fed_c = [p.get("name") for p in fed if isinstance(p, dict)]
+            fed_d = [p.get("display_name") for p in fed if isinstance(p, dict)]
+        fed_c = [n for n in fed_c if isinstance(n, str) and n][:KNOWN_NAMES_MAX]
+        fed_d = [n for n in fed_d if isinstance(n, str) and n][:KNOWN_NAMES_MAX]
+        with reg.lock:
+            keys = reg.live()
+            canonical = [reg.canonical(k) for k in keys]
+            display = reg.known_display()
+        canonical = list(dict.fromkeys(canonical + fed_c))
+        display = list(dict.fromkeys(display + fed_d))
+        data = {"canonical": canonical[:KNOWN_NAMES_MAX],
+                "display": display[:KNOWN_NAMES_MAX],
+                "sessions": list(dict.fromkeys(sessions))[:KNOWN_NAMES_MAX],
+                "fed_canonical": fed_c, "fed_display": fed_d}
+        if read_json(path, None) != data:
+            write_json(path, data)
+    except Exception:
+        pass
+
+
+def redact_json(obj, known=None, skip_runs=False, display=None):
     """obj masked by the shared redact filter (JSON string), or None when jq fails.
     known: exact peer names the filter keeps as they are (see known_peer_names);
-    skip_runs: leave out the long-run rule 9 (secret_name_error)."""
+    display: exact display names it keeps from its long-run rule only
+    (known_display_names); skip_runs: leave out the long-run rule 9 (secret_name_error)."""
     redact = os.path.join(HERE, "..", "hooks", "credo-remote-mirror-redact.jq")
     argv = ["jq", "-c"]
     if known:
         argv += ["--argjson", "known", json.dumps(list(known))]
+    if display:
+        argv += ["--argjson", "known_display", json.dumps(list(display))]
     if skip_runs:
         argv += ["--argjson", "skip_runs", "true"]
     try:
@@ -5155,9 +5406,10 @@ def redact_json(obj, known=None, skip_runs=False):
     return out if r.returncode == 0 and out else None
 
 
-def redact_text(text, known=None, skip_runs=False):
+def redact_text(text, known=None, skip_runs=False, display=None):
     """text masked by the redact filter (as an event text field), or None on failure."""
-    out = redact_json({"event": {"type": "bridge_post", "text": text}}, known, skip_runs)
+    out = redact_json({"event": {"type": "bridge_post", "text": text}}, known, skip_runs,
+                      display)
     if out is None:
         return None
     try:
@@ -5414,7 +5666,8 @@ wake triggers, only scheduled automations); nothing extra to set up.
 
 
 MAILBOX_TEMPLATES = os.path.join(HERE, "..", "templates", "remote-mailbox")
-MAILBOX_TEMPLATE_FILES = ("compose.yaml", "Dockerfile", "serve.json", "tailnet-policy.jsonc")
+MAILBOX_TEMPLATE_FILES = ("compose.yaml", "Dockerfile", "serve.json", "tailnet-policy.jsonc",
+                          "docker-user-firewall.sh")
 MAILBOX_NAME_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\Z")
 
 MAILBOX_STEPS = """
@@ -5426,22 +5679,37 @@ Mailbox folder ready: %(dir)s
   data/fed-secret            the shared federation secret (0600; the pc has the same one)
   credo/                     the credo scripts the bridge runs (read-only in the container)
   tailnet-policy.jsonc       the policy snippet for the Tailscale admin console
+  docker-user-firewall.sh    host firewall for the mailbox's Docker network (run as root)
+
+Residual risk: the containers sit on a Docker bridge network (172.31.232.0/24). Docker alone
+does not keep them away from your LAN and from the device itself (SMB, web UI, other
+services); the tailnet policy covers only tailnet traffic. Step 4 closes that; without it a
+compromised bridge can reach the LAN.
 
 Steps (nothing here touched any device yet):
-1. Tailnet policy (admin console > Access controls): merge tailnet-policy.jsonc. Make sure
-   the policy has no allow-all rule (src "*"); the tests block rejects a too-wide edit.
+1. Tailnet policy (admin console > Access controls): merge tailnet-policy.jsonc (replace
+   the placeholder IPs, add deny tests for your own devices). Make sure the policy has no
+   allow-all rule (src "*"); the tests block rejects a too-wide edit.
 2. Admin console > Settings > Keys: generate an auth key, tagged tag:credo-mailbox, not
    reusable, not ephemeral. Put it into ts.env (TS_AUTHKEY=...).
-3. Copy this folder to the always-on device (keep the modes), then there:
+3. Pin the images by digest (on the device; pulling them is an install - approve it first):
+     docker pull tailscale/tailscale:<version>
+     docker image inspect --format '{{index .RepoDigests 0}}' tailscale/tailscale:<version>
+   and write the result into compose.yaml (image: tailscale/tailscale:<version>@sha256:...);
+   the same for python:<version>-alpine in the Dockerfile (FROM ...@sha256:...).
+4. Copy this folder to the always-on device (keep the modes), then there:
      chown -R 10001:10001 data && chmod 700 data
      docker compose up -d --build
+     sh docker-user-firewall.sh apply      (as root; again after every reboot)
    The node appears as %(name)s.<tailnet>.ts.net; remove TS_AUTHKEY from ts.env afterwards.
-4. On this pc: credo-remote-bridge.py mailbox-link https://%(name)s.<tailnet>.ts.net:8443
+   Check the firewall from inside: docker compose exec bridge python3 -c "import socket;
+   socket.create_connection(('<device LAN IP>', 445), 3)" must time out.
+5. On this pc: credo-remote-bridge.py mailbox-link https://%(name)s.<tailnet>.ts.net:8443
    (the running pc bridge picks it up within seconds; `status` shows the federation).
-5. ChatGPT: add a second connector https://%(name)s.<tailnet>.ts.net/mcp (same settings as
+6. ChatGPT: add a second connector https://%(name)s.<tailnet>.ts.net/mcp (same settings as
    the pc connector) and pair it with the mailbox's own pairing code:
      docker compose exec bridge python3 /opt/credo/scripts/credo-remote-bridge.py pair
-6. Optional wake channel on the mailbox (data/wake.json is copied when the pc has one): a
+7. Optional wake channel on the mailbox (data/wake.json is copied when the pc has one): a
    fine-grained GitHub token for that one repo (pull requests: read and write) into
    data/wake-token (0600, owner 10001); test with
      docker compose exec bridge python3 /opt/credo/scripts/credo-remote-bridge.py wake test

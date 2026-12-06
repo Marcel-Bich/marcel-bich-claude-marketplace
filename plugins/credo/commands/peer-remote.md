@@ -68,9 +68,16 @@ what belongs to the agent or another conversation, and it cannot rename itself.
   harness).
 - Kind (a heuristic from the measured call shapes, display only, never a permission):
   `workchat` (clientInfo `openai-mcp (Codex)`, or `sessionId`/`windowId` plus
-  `openai/organization` in `_meta`), `dot` (`sessionId`/`windowId` without
-  `openai/organization`), `chat` (`openai/locale`, `openai/userAgent` or `timezone`, no
-  `sessionId`), else `unknown`. Single words, no spaces.
+  `openai/organization` in `_meta` when the clientInfo is unknown), `dot`
+  (`sessionId`/`windowId` with another clientInfo such as plain `openai-mcp`, also with
+  `openai/organization`, or without `openai/organization`), `chat` (`openai/locale`,
+  `openai/userAgent` or `timezone`, no `sessionId`), else `unknown`. Single words, no
+  spaces. A conversation bound to a configured agent shows the kind its config names
+  instead (`workchat` for "work chat"/"workchat", `dot` or `chat` as a whole word in the
+  agent's `kind`, e.g. `dot` for `ChatGPT dot`; `dot` for the dot agent whose kind names
+  none), never the guess; `you` and `remote_peers` then also carry `agent_kind`, the
+  configured kind text. Only when the agent's kind names no kind and it is not the dot
+  agent does the guess stay.
 - Names follow credo's peer naming scheme (`mirror_name`, same cleaning): ``
   `harness`--`kind`--`name`+hex `` with the first 4 hex of the identity's handle, e.g.
   `` `ChatGPT`--`dot`--`Nova`+3f2a ``, `` `ChatGPT`--`chat`--`Research`+91bc ``. Without
@@ -133,7 +140,8 @@ what belongs to the agent or another conversation, and it cannot rename itself.
   `--in-reply-to M` is refused unless that chat sent M.
 - `remote_peers`: every other registered identity (the registry keeps 200), most
   recently active first: `name` (canonical), `display_name`, `platform`, `kind`, `handle`,
-  `last_seen` (ISO), `last_active` (e.g. `3h ago`) and `agent` for a bound one. `send_message` to such a peer queues a `message`
+  `last_seen` (ISO), `last_active` (e.g. `3h ago`) and `agent` (plus `agent_kind`) for a
+  bound one. `send_message` to such a peer queues a `message`
   item for it with `from_peer` (the sender's name, display name, platform, kind, handle);
   it is never stamped and never enters a Claude session. Chats can so find and talk to each
   other ("is anyone reachable from ChatGPT, and how are they called?").
@@ -154,9 +162,10 @@ own `message_id`, a `kind` and, when it answers a message, `in_reply_to`:
 - `ack`: the bridge delivered the message into the session (automatic, right away);
 - `result`: the session's final reply text (the Stop hook captures it, masks secrets with
   the remote mirror's filter and queues it; only when the bridge message started the turn;
-  the hook knows no peer names, so a long peer name with a digit written without
-  backticks, e.g. `ChatGPT--workchat--acme-work-desk+7c1d`, may arrive as `***` here -
-  `post` keeps them, see "Sessions messaging the agent";
+  it keeps the same peer names readable as `post`, see "Sessions messaging the agent": the
+  bridge writes them to `known-names.json` (0600, next to `identities.json`) whenever the
+  registry or the session list changes, and the hook reads that file with one jq call; a
+  missing or broken file means the plain masking;
   with `CREDO_REMOTE_BRIDGE_DEBUG=1` in the session's environment each Stop run appends one
   line to `capture-debug.log` in the bridge directory: session id prefix plus the captured id
   or the reason nothing was captured, never message text);
@@ -210,7 +219,10 @@ passes the exact peer names it knows (registered remote conversations, exposed s
 to the redact filter, which keeps exactly those strings (with or without backticks,
 only where they stand alone, not glued to a longer run), also a long name with a digit
 (an exact registered name cannot leak an unknown secret; `rename` refuses names that
-look like credentials); nothing else is exempt. When masking (redact filter or pairing
+look like credentials); nothing else is exempt. The display names conversations chose
+with `rename` (e.g. `acme-conversation-with-long-name-alpha1`) are passed too, as a
+second list exempt from the long-run rule only: they are hidden after the token and
+credential rules ran, so a name can never shield a secret from them. When masking (redact filter or pairing
 codes) changed the text, one more line follows:
 `post: note - secret-like text was masked as *** before signing` (the masked content
 itself is never printed; exit code stays 0).
@@ -549,7 +561,34 @@ Federation (when the pc bridge is linked and both run):
   marker lines in them are defanged, so a signed order never leaves the pc.
 - No duplicates: every message and item has an id; the mailbox drops what the pc confirmed
   (`since`) and ignores item ids it applied before, the pc ignores message ids it applied
-  before (at most once each way). Size caps: 1 MiB per sync call, 100 items per direction.
+  before (at most once each way). Size caps: 1 MiB per sync call and 100 items per
+  direction; batches are filled by bytes, always carry at least one waiting item, and a
+  single item too big for one call (e.g. a 200 000 character reply full of emoji) is cut
+  and marked `cut`, so nothing can block the queue.
+- Renewed mailbox state: the mailbox keeps a random epoch id in its state and sends it with
+  every answer. A fresh or broken state gets a new epoch; the pc then resets its cursor, and
+  the mailbox drops nothing for a cursor from another epoch or beyond its own numbering.
+  `mailbox-link` to another URL resets the cursor too.
+- Expired chat-to-chat relays give their sender an `error` item, like session messages.
+
+Residual risks (do not skip):
+
+- LAN reach: Docker puts both containers on a bridge network. Docker alone does NOT keep
+  them away from the LAN and from the device itself (SMB shares, the NAS web UI, other
+  services on its LAN address); the tailnet policy covers tailnet traffic only. The template
+  gives the network a fixed subnet (`172.31.232.0/24`) and ships `docker-user-firewall.sh`:
+  run as root on the device after `docker compose up` and after every reboot (`apply`,
+  `remove`, `status`), it drops traffic from that subnet to private, link-local, CGNAT and
+  multicast ranges (DOCKER-USER) and to the device itself (INPUT), and leaves only outbound
+  internet (Tailscale control and DERP, api.github.com - iptables cannot limit by host name,
+  so other public hosts stay reachable). Direct tailnet paths over the LAN are blocked too,
+  so the pc reaches the mailbox through a DERP relay. Without the script a compromised
+  bridge can reach the LAN; with it, the blast radius is the containers plus the public
+  internet. IPv6 is not configured on the network; if you enable it, add ip6tables rules.
+- Container escape to the device (Docker runs as root there): both containers run without
+  capabilities, read-only, without `NET_ADMIN` or `/dev/net/tun`; keep the device updated.
+- A 24/7 public listener (Funnel beta) and, with the optional wake channel, a GitHub token on
+  the device (one repo, minimal permissions).
 
 Setup (the agent runs the local commands; the device, tailnet and docker steps are the
 user's - or a peer session's he delegated them to; pulling the images counts as an install
@@ -558,19 +597,28 @@ and needs his approval):
 1. On the pc: `mailbox-setup <folder> [--name credo-mailbox]` writes the deployment folder
    (from `templates/remote-mailbox/`): `compose.yaml` (official `tailscale/tailscale`
    sidecar in userspace mode with `TS_SERVE_CONFIG`, the bridge container in its network
-   namespace as uid 10001 with a read-only root, `cap_drop: ALL`, `no-new-privileges`, only
-   its own `data/` volume, no host ports), `Dockerfile` (python alpine plus jq),
+   namespace as uid 10001; both containers with a read-only root, `cap_drop: ALL`,
+   `no-new-privileges`, the bridge with only its own `data/` volume, no host ports, a fixed
+   network subnet), `docker-user-firewall.sh` (see residual risks), `Dockerfile` (python
+   alpine plus jq),
    `ts-config/serve.json` (Funnel 443 raw TCP with PROXY v2 to the bridge, 8443 tailnet only
    to the sync API), `ts.env` (auth key; read by the sidecar only), `bridge.env` (the
    bridge config as JSON), `data/fed-secret` (the shared secret, also stored on the pc),
    the credo scripts in `credo/`, and `tailnet-policy.jsonc`. It prints the remaining steps.
 2. Tailnet policy (admin console): merge `tailnet-policy.jsonc` - `tag:credo-mailbox` with
    the `funnel` node attribute, no grant from that tag, one grant pc -> tag port 8443, and
-   tests that reject a policy opening the mailbox up. Check that the policy has no
-   allow-all rule first.
-3. An auth key tagged `tag:credo-mailbox` (not reusable, not ephemeral) into `ts.env`; copy
-   the folder to the device, `chown -R 10001:10001 data`, `docker compose up -d --build`;
-   remove the key from `ts.env` afterwards.
+   tests that reject a policy opening the mailbox up (placeholder denies for the device's
+   22, 443, 445, 8443, 9443; replace the placeholder IPs and add your own devices). Check
+   that the policy has no allow-all rule first.
+3. An auth key tagged `tag:credo-mailbox` (not reusable, not ephemeral) into `ts.env`. Pin
+   both images by digest (`docker pull`, `docker image inspect --format '{{index .RepoDigests
+   0}}'`, then `image: ...@sha256:...` in `compose.yaml` and `FROM ...@sha256:...` in the
+   `Dockerfile`). Copy the folder to the device, `chown -R 10001:10001 data`,
+   `docker compose up -d --build`, `sh docker-user-firewall.sh apply` as root (and at every
+   boot); check from inside the bridge container that the device's LAN address (e.g. port
+   445) is not reachable. Remove the key from `ts.env` afterwards. The sidecar hardening
+   (read-only, no capabilities) is part of spike T1: if it does not start, check its log
+   before relaxing anything, never add `NET_ADMIN` or `/dev/net/tun`.
 4. On the pc: `mailbox-link https://<node>.<tailnet>.ts.net:8443`; `status` shows the
    `federation:` line (last sync, mailbox peers, errors). `mailbox-link --off` unlinks.
 5. ChatGPT: a second connector `https://<node>.<tailnet>.ts.net/mcp`, paired with the
