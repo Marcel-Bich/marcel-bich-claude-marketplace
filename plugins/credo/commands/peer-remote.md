@@ -22,11 +22,21 @@ exactly four tools and nothing else - no shell, no files:
 - `list_sessions` (read-only): the sessions it may talk to, named like the LAN relay names
   them: `` `harness`--`network`--`device`--`user`--`profile`--`session`+sid-short `` (local
   sessions of every profile and the LAN relay's mirrors); plus `you` (the calling
-  conversation's own name, display name, platform, kind and handle) and `remote_peers` (the
-  other registered remote conversations, see "Remote identities").
+  conversation's own name, display name, platform, kind and handle), `remote_peers` (the
+  other registered remote conversations, see "Remote identities"), `bridge_version` (the
+  running bridge's version, also in the MCP `initialize` serverInfo), `tools` (the tool
+  names it offers now) and `tools_hint` (refresh the client's tool list when one is
+  missing there, see "After a credo update").
 - `send_message(session, text)`: delivers the text into that session inside the external
-  peer envelope. The session applies its own peer consent; the agent has the same rights
-  as any other peer, no more and no fewer. The target may also be a remote peer (its
+  peer envelope. `session` (also in `wait_replies`) is the full name, the session's own
+  name (the last part, e.g. `acme-task`; case-insensitive, also the full name without
+  backticks) or the session id. If several sessions carry that own name and exactly one
+  is local, the local one wins over LAN mirrors; otherwise, or when a remote peer has
+  the same name, it is refused with `session_unknown`, an error naming them and `matches`
+  (the full names, the peer's canonical name) - use the full name, the id or the peer's
+  handle then. Results name the resolved full session name (`session`). The session
+  applies its own peer consent; the agent has the same rights as any other peer, no
+  more and no fewer. The target may also be a remote peer (its
   name, display name or handle): the text is then queued for that conversation.
 - `wait_replies(session, timeout up to 115 s)` (read-only): waits for replies meant for the
   calling conversation. The bridge remembers per conversation what it already got, so no
@@ -69,11 +79,17 @@ what belongs to the agent or another conversation, and it cannot rename itself.
   sha256 of the identity key.
 - Messages into Claude sessions keep the envelope and the owner-rule notes; the first line
   names the sender: `Message from <canonical name>, handle <handle>, via the credo remote
-  bridge.` The envelope's from-name (Claude Code keeps 20 characters of letters, digits,
-  space `.` `_` `-`) is the short form `<name> <kind>` (`Research chat`, `3f2a workchat`).
+  bridge.` The envelope's from-name (letters, digits, space `.` `_` `-`, at most 80
+  characters, the peer envelope's limit) is `<name> <kind> <4 hex>` (`Research chat 91bc`,
+  `ChatGPT workchat 3f2a` without a name of its own); only the name part is ever cut, so
+  kind and handle always survive and two long names that differ only at the end stay
+  apart.
   A conversation that never ran `rename` is NEVER labelled with a configured agent name.
 - `rename(name)`: 1-40 printable characters, no line breaks or angle brackets, not shaped
-  like an automatic name or a bare 4-8 hex handle (names without spaces are preferred); a
+  like an automatic name or a bare 4-8 hex handle (names without spaces are preferred),
+  not credential-like (refused when the redact filter's token and credential rules would
+  mask it - token prefixes such as `ghp_`, `NAME=value`, `password: x`, `user:pass@` - or
+  it holds an access key id, a JWT or a key header; long mixed names stay allowed); a
   plain name may not contain a configured agent's name or alias as a whole word (so
   "Casanova" is fine next to an agent "Nova") nor start with an agent's envelope label,
   and the short from-name of an unbound chat never equals or starts with an agent's label;
@@ -138,6 +154,9 @@ own `message_id`, a `kind` and, when it answers a message, `in_reply_to`:
 - `ack`: the bridge delivered the message into the session (automatic, right away);
 - `result`: the session's final reply text (the Stop hook captures it, masks secrets with
   the remote mirror's filter and queues it; only when the bridge message started the turn;
+  the hook knows no peer names, so a long peer name with a digit written without
+  backticks, e.g. `ChatGPT--workchat--acme-work-desk+7c1d`, may arrive as `***` here -
+  `post` keeps them, see "Sessions messaging the agent";
   with `CREDO_REMOTE_BRIDGE_DEBUG=1` in the session's environment each Stop run appends one
   line to `capture-debug.log` in the bridge directory: session id prefix plus the captured id
   or the reason nothing was captured, never message text);
@@ -184,9 +203,17 @@ and the exact command to message it (with that session's id filled in):
 messages). The agent's messages arrive as peer messages from `<name> - <kind>` (the peer
 envelope keeps only letters, digits, space, `.`, `_`, `-`). `credo-remote-bridge.py agent
 resolve <words>` prints the canonical name or a clear error for an unknown alias.
-`post` prints `post: queued for <agent>`; when masking (redact filter or pairing codes)
-changed the text, one more line follows: `post: note - secret-like text was masked as ***
-before signing` (the masked content itself is never printed; exit code stays 0).
+`post` prints the real target: `post: queued for <canonical name>` for a post or reply to
+a remote conversation (`--to <peer>`, or `--in-reply-to` a message of a chat that is not
+bound to an agent), `post: queued for <agent>` only when it goes to the agent. `post`
+passes the exact peer names it knows (registered remote conversations, exposed sessions)
+to the redact filter, which keeps exactly those strings (with or without backticks,
+only where they stand alone, not glued to a longer run), also a long name with a digit
+(an exact registered name cannot leak an unknown secret; `rename` refuses names that
+look like credentials); nothing else is exempt. When masking (redact filter or pairing
+codes) changed the text, one more line follows:
+`post: note - secret-like text was masked as *** before signing` (the masked content
+itself is never printed; exit code stays 0).
 
 ## Owner delegation: credo stamp and owner rule
 
@@ -393,6 +420,17 @@ steps and the paste text the script prints in English.
 - `import-state <file>`: one-time import of an earlier bridge state
   (`{"clients": {...}, "tokens": {sha256: {exp, kind, client_id}}}`), so a connected
   agent keeps working without pairing again.
+
+## After a credo update
+
+The bridge restarts with the new version on its own (`ensure`), but ChatGPT keeps the
+tool list it loaded when the connector was added or last refreshed. After a credo update
+that adds or changes MCP tools (names, parameters or descriptions), tell the user to
+refresh the tools in ChatGPT: the connector's entry in the plugin/MCP settings > "Refresh
+tools" (German UI: "Tools aktualisieren"), then start a new chat - a chat that is already
+open keeps the old list. A chat can check this itself: `list_sessions` returns
+`bridge_version` and `tools`; a tool listed there but missing from its own tool list means
+the refresh is still due.
 
 ## setup (guided)
 

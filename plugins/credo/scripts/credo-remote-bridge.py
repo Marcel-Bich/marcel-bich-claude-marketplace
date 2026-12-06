@@ -599,9 +599,14 @@ def agent_name_conflict(name):
     return None
 
 
+def from_name_max():
+    """Longest from-name the peer envelope keeps (credo-peer-lan.py FROM_NAME_MAX, 80)."""
+    return int(getattr(peerlan(), "FROM_NAME_MAX", 80))
+
+
 def agent_label(a):
-    """The from-name of the agent's messages: "<name> - <kind>" (the peer envelope keeps
-    only letters, digits, space . _ - and 20 characters, so no parentheses)."""
+    """The from-name of the agent's messages: "<name> - <kind>" (letters, digits, space
+    . _ - only, so no parentheses; cut at 20 characters like a session caption)."""
     return session_name.clean("%s - %s" % (a["name"], a["kind"]) if a["kind"] else a["name"],
                               session_name.NAME_MAX) or "remote agent"
 
@@ -1142,15 +1147,40 @@ def allowed_sids(rows=None):
     return set(want) | set(r["session"] for r in (rows if rows is not None else exposed_sessions()))
 
 
-def resolve_session(target, rows=None):
+def session_lookup(target, rows=None):
+    """(rows, how) for the exposed sessions `target` names. how: "exact" (full name or
+    session id, one row), "name" (the full name without backticks, case-insensitive),
+    "caption" (the session's own name, the last part of the full name, case-insensitive;
+    when several sessions carry it and exactly one of them is local, the local one wins
+    over the LAN mirrors), or "" (none)."""
     target = str(target or "").strip()
     if not target:
-        return None
+        return [], ""
     rows = exposed_sessions() if rows is None else rows
     for r in rows:
         if target in (r["name"], r["session"]):
-            return r
-    return None
+            return [r], "exact"
+    fold = target.casefold()
+    hits = [r for r in rows if r["name"].replace("`", "").casefold() == fold]
+    if hits:
+        return hits, "name"
+    hits = [r for r in rows if str(r.get("caption") or "").casefold() == fold]
+    local = [r for r in hits if r.get("kind") == "local"]
+    if len(hits) > 1 and len(local) == 1:
+        hits = local
+    return hits, ("caption" if hits else "")
+
+
+def session_matches(target, rows=None):
+    """The exposed sessions `target` names (see session_lookup), possibly several."""
+    return session_lookup(target, rows)[0]
+
+
+def resolve_session(target, rows=None):
+    """The one exposed session `target` names (see session_matches), else None (none or
+    ambiguous)."""
+    hits = session_matches(target, rows)
+    return hits[0] if len(hits) == 1 else None
 
 
 def add_pending(sid, msg_id):
@@ -1554,6 +1584,28 @@ def display_name_error(name):
     return None
 
 
+# credential shapes the redact filter has no own rule for (a 20-character AWS access key id,
+# a JWT, a PEM header); checked in rename besides the filter's rules 1-8
+SECRET_NAME_RE = re.compile(r"\bA(?:KIA|SIA)[0-9A-Z]{16}\b|\beyJ[A-Za-z0-9_-]+\.eyJ|-----BEGIN ")
+
+
+def secret_name_error(name):
+    """None when a display name holds nothing credential-like, else the reason. A known
+    peer name is kept by the redact filter even where its long-run rule (9) would mask it,
+    so a name may not hold what rules 1-8 mask (token prefixes, NAME=value, password: x,
+    user:pass@host, ...) or another credential shape. Fails closed when jq is missing."""
+    text = re.sub(r"\s+", " ", str(name or "").strip())
+    if SECRET_NAME_RE.search(text):
+        return "name looks like a credential (access key, JWT or key header); choose another"
+    masked = redact_text(text, skip_runs=True)
+    if masked is None:
+        return "name could not be checked (jq missing?); try again later"
+    if masked != text:
+        return "name looks like a secret (the redact filter would mask %r); choose another" \
+            % masked
+    return None
+
+
 # names that would pass for an automatic name or a bare handle are refused in rename
 AUTO_LABEL_RE = re.compile(r"(?:\S+ (?:dot|workchat|chat|unknown) )?[0-9a-f]{4,8}\Z", re.I)
 
@@ -1737,19 +1789,25 @@ class Identities(object):
                                        identity_handle(key))
 
     def label(self, key):
-        """The short from-name for the peer envelope (Claude Code keeps 20 characters of
-        letters, digits, space . _ -): "<name> <kind>" ("Research chat", "3f2a workchat");
-        an agent (bound, or a pre-#230 client) keeps its configured "<name> - <kind>"."""
+        """The from-name for the peer envelope (letters, digits, space . _ -, at most the
+        envelope's FROM_NAME_MAX of 80): "<name> <kind> <4 hex>" ("Research chat 3f2a",
+        "ChatGPT workchat 3f2a" without a name of its own). Only the name part is cut, so
+        kind and handle always survive and two long names stay apart. An agent (bound, or
+        a pre-#230 client) keeps its configured "<name> - <kind>"."""
         with self.lock:
             agent = self._agent(key)
             if agent:
                 return agent_label(agent_by_name(agent))
-            short = session_name.clean("%s %s" % (self.name_part(key), self.kind(key)),
-                                       session_name.NAME_MAX) or "remote peer"
-            if any(short.casefold().startswith(agent_label(a).casefold()) for a in agents()):
-                # never the agent's envelope name, also not after the 20-character cut
-                short = "%s %s" % (identity_handle(key)[:4], self.kind(key))
-            return short
+            tail = " %s %s" % (self.kind(key), identity_handle(key)[:4])
+            room = from_name_max() - len(tail)
+            own = (self.ids.get(key) or {}).get("name") if self.renamed(key) else None
+            labels = [session_name.clean(n or "", room) + tail
+                      for n in (own, self.harness(key), "remote")]
+            taken = [agent_label(a).casefold() for a in agents()]
+            for lab in labels:
+                if lab != tail and not any(lab.casefold().startswith(t) for t in taken):
+                    return lab
+            return tail.strip()
 
     def resolve(self, target, live_keys=None):
         """A live identity key by handle, canonical name, display name or short label
@@ -1929,13 +1987,18 @@ def read_proxy_header(sock):
 # ---------------------------------------------------------------------------
 # MCP tools
 # ---------------------------------------------------------------------------
+TOOLS_HINT = ("tools lists every tool this bridge offers now. If one of them is missing "
+              "from your own tool list, the client still holds an older list: refresh the "
+              "tools in the connector (plugin/MCP) settings, then start a new chat.")
 TOOLS = [
     {"name": "list_sessions",
-     "description": "List the Claude Code sessions you may talk to. Use the name (or "
-                    "session id) with send_message and wait_replies. Also returns you (this "
-                    "conversation's display name, kind and handle) and remote_peers: other "
-                    "remote chats and agents, most recently active first (name, kind, handle); "
-                    "send_message accepts their handle or name too.",
+     "description": "List the Claude Code sessions you may talk to. Use the name, the "
+                    "session's own name (the last part of the name, before +) or the "
+                    "session id with send_message and wait_replies. Also returns you (this "
+                    "conversation's display name, kind and handle), remote_peers: other "
+                    "remote chats and agents, most recently active first (name, kind, handle; "
+                    "send_message accepts their handle or name too), bridge_version and "
+                    "tools (the tool names this bridge offers now).",
      "inputSchema": {"type": "object", "properties": {}},
      "annotations": {"readOnlyHint": True, "title": "List sessions"}},
     {"name": "send_message",
@@ -1949,8 +2012,9 @@ TOOLS = [
                     "a code: session_unknown, session_offline, invalid_argument, "
                     "message_rejected, internal_error.",
      "inputSchema": {"type": "object", "properties": {
-         "session": {"type": "string", "description": "Session name or session id, or a "
-                                                      "remote peer's handle or name"},
+         "session": {"type": "string", "description": "Session name (full or its own "
+                                                      "name), session id, or a remote "
+                                                      "peer's handle or name"},
          "text": {"type": "string", "maxLength": MAX_TEXT}},
          "required": ["session", "text"]},
      "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False,
@@ -2221,13 +2285,15 @@ class Bridge(object):
             {"name": r["name"], "session_id": r["session"], "status": r["status"],
              "machine": "this" if r["kind"] == "local" else "lan",
              "auto_reply": r["kind"] == "local"} for r in rows],
-            "you": self.me(who), "remote_peers": self.remote_peers(who)})
+            "you": self.me(who), "remote_peers": self.remote_peers(who),
+            "bridge_version": VERSION, "tools": [t["name"] for t in TOOLS],
+            "tools_hint": TOOLS_HINT})
 
     def tool_rename(self, who, args):
         """Set the caller's display name (like /rename). A configured agent's name or alias
         binds this conversation to that agent (it then gets the agent's posts and wake)."""
         name = args.get("name")
-        err = display_name_error(name)
+        err = display_name_error(name) or secret_name_error(name)
         if err:
             return tool_error(ERR_INVALID_ARGUMENT, err)
         if self.identities.get(who["key"]).get("hash") == NO_SESSION:
@@ -2270,7 +2336,9 @@ class Bridge(object):
             return tool_error(ERR_INVALID_ARGUMENT, "empty text")
         if len(text) > MAX_TEXT:
             return tool_error(ERR_INVALID_ARGUMENT, "text too long", limit=MAX_TEXT)
-        row = resolve_session(args.get("session"))
+        row, err = self.pick_session(args.get("session"))
+        if err:
+            return err
         if row is None:
             peer = self.identities.resolve(
                 args.get("session"),
@@ -2289,7 +2357,7 @@ class Bridge(object):
                   " " + note if note else "", text)
         if pl.body_has_envelope_delim(body):
             return tool_error(ERR_MESSAGE_REJECTED, "the text contains a peer envelope tag")
-        from_name = session_name.clean(who["label"], session_name.NAME_MAX) or "remote chat"
+        from_name = session_name.clean(who["label"], from_name_max()) or "remote chat"
         sid = row["session"]
         self.replies.base(who["key"], self.base_since(who))
         if row["kind"] == "local":
@@ -2326,12 +2394,33 @@ class Bridge(object):
         return text_result({"delivered": True, "message_id": item["message_id"],
                             "peer": target["canonical"], "handle": target["handle"]})
 
+    def pick_session(self, target, rows=None):
+        """(row, None) for the one exposed session `target` names, (None, None) for none,
+        (None, error result) when it is ambiguous: several sessions, or a session's own
+        name that is also a remote peer's name (the full names, and the peer's canonical
+        name, are listed in the error and in matches)."""
+        hits, how = session_lookup(target, rows)
+        names = [r["name"] for r in hits]
+        if how == "caption":
+            peer = self.identities.resolve(target, self.identities.live())
+            if peer is not None:
+                names.append(self.identities.canonical(peer))
+        if len(names) > 1:
+            return None, tool_error(
+                ERR_SESSION_UNKNOWN, "session name %r is ambiguous, it matches %s; use the full "
+                "name, the session id or the peer's handle"
+                % (str(target).strip(), ", ".join(names)), matches=names)
+        return (hits[0] if hits else None), None
+
     def tool_wait(self, who, args):
         rows = exposed_sessions()
         allowed = allowed_sids(rows)
         sid = None
+        row = None
         if args.get("session"):
-            row = resolve_session(args.get("session"), rows)
+            row, err = self.pick_session(args.get("session"), rows)
+            if err:
+                return err
             if row is None:
                 return tool_error(ERR_SESSION_UNKNOWN, "unknown session")
             sid = row["session"]
@@ -2385,7 +2474,10 @@ class Bridge(object):
                     r[k] = i[k]
             out.append(r)
         audit("wait_replies", client=who["client"][:6], identity=who["handle"], count=len(out))
-        return text_result({"replies": out, "cursor": self.replies.seq})
+        res = {"replies": out, "cursor": self.replies.seq}
+        if row is not None:
+            res["session"] = row["name"]   # the full name a short session name resolved to
+        return text_result(res)
 
     TOOL_FNS = {"list_sessions": tool_list, "send_message": tool_send,
                 "wait_replies": tool_wait, "rename": tool_rename}
@@ -3868,6 +3960,26 @@ def resolve_post_peer(target):
     return (identity_handle(key), reg.canonical(key), key) if key else None
 
 
+def owners_map():
+    """message_id -> identity key of the conversation that sent it (replies.json)."""
+    owners = (read_json(sp("replies.json"), {}) or {}).get("owners") or {}
+    return owners if isinstance(owners, dict) else {}
+
+
+def reply_target(key):
+    """Who a reply to a message of identity `key` really goes to: the agent's name for an
+    identity bound to an agent, else the conversation's canonical name. None for an owner
+    the registry does not know or a pre-#230 client without conversation ids (both are
+    routed like the agent)."""
+    if not isinstance(key, str) or not key:
+        return None
+    reg = Identities()
+    e = reg.get(key)
+    if not e or not e.get("hash"):
+        return None
+    return reg.agent_of(key) or reg.canonical(key)
+
+
 def run_post(args):
     """Queue a message from a session to the agent (masked like replies): spontaneous, or
     with --in-reply-to the result, error, question or progress for one of its messages.
@@ -3904,8 +4016,7 @@ def run_post(args):
     if peer and args.in_reply_to:
         # a reply goes to the conversation that sent the message; naming another one with
         # --to would only mislead (the reply follows the message's owner anyway)
-        owners = (read_json(sp("replies.json"), {}) or {}).get("owners") or {}
-        if not isinstance(owners, dict) or owners.get(args.in_reply_to) != peer[2]:
+        if owners_map().get(args.in_reply_to) != peer[2]:
             print("post: --in-reply-to %s was not sent by %s" % (args.in_reply_to, peer[1]))
             return 2
     if peer:
@@ -3926,9 +4037,10 @@ def run_post(args):
 
     raw = SIGNED_BLOCK_RE.sub(keep, text)
     text = mask_pair_codes(raw)
+    known = known_peer_names()
     for blk in blocks:
         body = blk.split("\norder:\n", 1)[-1].split("-----END CREDO ORDER-----", 1)[0]
-        masked = redact_text(mask_pair_codes(body))
+        masked = redact_text(mask_pair_codes(body), known)
         if masked is None:
             print("post: masking failed, nothing queued")
             return 2
@@ -3936,7 +4048,7 @@ def run_post(args):
             print("post: the signed order contains secret-like text; remove it and sign again")
             return 2
     ev["event"]["text"] = text
-    out = redact_json(ev)
+    out = redact_json(ev, known)
     if out is None:
         print("post: masking failed, nothing queued")
         return 2
@@ -3957,7 +4069,13 @@ def run_post(args):
     with os.fdopen(fd, "w") as fh:
         fh.write(out)
     os.replace(tmp, path)
-    print("post: queued for %s" % (peer[1] if peer else agent["name"]))
+    if peer:
+        target = peer[1]
+    elif args.in_reply_to and not args.to:
+        target = reply_target(owners_map().get(args.in_reply_to)) or agent["name"]
+    else:
+        target = agent["name"]
+    print("post: queued for %s" % target)
     if masked_note:
         print("post: note - secret-like text was masked as *** before signing")
     return 0
@@ -3969,11 +4087,39 @@ SIGNED_BLOCK_RE = re.compile(
     r"-----END SSH SIGNATURE-----\n?", re.S)
 
 
-def redact_json(obj):
-    """obj masked by the shared redact filter (JSON string), or None when jq fails."""
-    redact = os.path.join(HERE, "..", "hooks", "credo-remote-mirror-redact.jq")
+KNOWN_NAMES_MAX = 500
+
+
+def known_peer_names():
+    """The exact peer names in play, for the redact filter's known list: the canonical names
+    of every registered remote conversation and the full names of the exposed sessions.
+    A long name with a digit would otherwise be masked as a secret-like run; the filter
+    keeps exactly these strings (and never one with a part that looks like a secret)."""
+    names = []
     try:
-        r = subprocess.run(["jq", "-c", "-f", redact], input=json.dumps(obj).encode("utf-8"),
+        reg = Identities()
+        names += [reg.canonical(k) for k in reg.live()]
+    except Exception:   # a broken registry only costs the exemption
+        pass
+    try:
+        names += [r["name"] for r in exposed_sessions()]
+    except Exception:
+        pass
+    return [n for n in dict.fromkeys(names) if isinstance(n, str) and n][:KNOWN_NAMES_MAX]
+
+
+def redact_json(obj, known=None, skip_runs=False):
+    """obj masked by the shared redact filter (JSON string), or None when jq fails.
+    known: exact peer names the filter keeps as they are (see known_peer_names);
+    skip_runs: leave out the long-run rule 9 (secret_name_error)."""
+    redact = os.path.join(HERE, "..", "hooks", "credo-remote-mirror-redact.jq")
+    argv = ["jq", "-c"]
+    if known:
+        argv += ["--argjson", "known", json.dumps(list(known))]
+    if skip_runs:
+        argv += ["--argjson", "skip_runs", "true"]
+    try:
+        r = subprocess.run(argv + ["-f", redact], input=json.dumps(obj).encode("utf-8"),
                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30)
     except (OSError, subprocess.SubprocessError):
         return None
@@ -3981,9 +4127,9 @@ def redact_json(obj):
     return out if r.returncode == 0 and out else None
 
 
-def redact_text(text):
+def redact_text(text, known=None, skip_runs=False):
     """text masked by the redact filter (as an event text field), or None on failure."""
-    out = redact_json({"event": {"type": "bridge_post", "text": text}})
+    out = redact_json({"event": {"type": "bridge_post", "text": text}}, known, skip_runs)
     if out is None:
         return None
     try:

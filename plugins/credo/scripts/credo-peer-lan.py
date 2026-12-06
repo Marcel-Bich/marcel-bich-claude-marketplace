@@ -3839,11 +3839,11 @@ CAPTION_NOTE_DUP = "not-unique"
 
 def build_envelope(body, from_name, reply, trust=None, note=None, target=None, now=None):
     """from_name is display text (credo_session_name.clean: letters, digits, space
-    . _ -, at most 20). trust: (key, peer_id, caption) from _trust_for for a verified
-    trusted paired sender; only then (and only with the receiving session's id as
-    target) are from-caption and the credo-trust attributes added, the MAC bound to
-    target and the time now (default: the current time; see the trusted peers
-    section). note: CAPTION_NOTE_DUP adds the from-caption-note attribute (trust
+    . _ -, at most FROM_NAME_MAX; a session caption has at most 20). trust: (key,
+    peer_id, caption) from _trust_for for a verified trusted paired sender; only then
+    (and only with the receiving session's id as target) are from-caption and the
+    credo-trust attributes added, the MAC bound to target and the time now (default:
+    the current time; see the trusted peers section). note: CAPTION_NOTE_DUP adds the from-caption-note attribute (trust
     suspended, caption not unique)."""
     if not isinstance(body, str):
         raise ValueError("body must be text")
@@ -3853,7 +3853,7 @@ def build_envelope(body, from_name, reply, trust=None, note=None, target=None, n
     reply = safe_reply(reply)
     if reply:
         attrs.append('from="%s"' % reply)
-    safe = session_name.clean(from_name, session_name.NAME_MAX)
+    safe = session_name.clean(from_name, FROM_NAME_MAX)
     if safe:
         attrs.append('from-name="%s"' % safe)
     if note == CAPTION_NOTE_DUP:

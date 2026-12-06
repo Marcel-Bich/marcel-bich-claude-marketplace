@@ -1580,7 +1580,7 @@ ok("auto display names", me["dot"]["display_name"] == "ChatGPT dot " + h4["dot"]
 ok("auto label never the agent name", all("Nova" not in m["name"] + m["display_name"] and "agent" not in m
                                            for m in me.values()))
 ok("short labels", br.identities.label(br.identities.resolve(me["work"]["handle"]))
-   == h4["work"] + " workchat")
+   == "ChatGPT workchat " + h4["work"])
 ok("handles differ", len(set(m["handle"] for m in me.values())) == 4)
 ok("same conversation same identity", call(CHAT, "list_sessions")["you"] == me["chat"])
 ok("other client other identity", call(CHAT, "list_sessions", client="cli-2")["you"]["handle"]
@@ -1619,7 +1619,7 @@ r = call(CHAT, "rename", {"name": "Research"})
 CANON = "`ChatGPT`--`chat`--`Research`+" + h4["chat"]
 ok("rename result", r == {"name": CANON, "display_name": "Research", "platform": "chatgpt",
                           "kind": "chat", "handle": me["chat"]["handle"]})
-ok("short label after rename", br.identities.label(key["chat"]) == "Research chat")
+ok("short label after rename", br.identities.label(key["chat"]) == "Research chat " + h4["chat"])
 ok("rename hex lookalike", bad("beef1234") == "invalid_argument")
 GEN = {"session": "conv-gen", "meta_keys": ["progressToken"], "client_name": "acme-client"}
 g = call(GEN, "list_sessions", client="cli-gen")["you"]
@@ -1915,6 +1915,171 @@ done
 check "unit230 count" 131 "$(printf '%s\n' $U230 | grep -c '^ok_')"
 [ -s "$TMP/u230.err" ] && { echo "unit230 stderr:"; head -n 20 "$TMP/u230.err"; }
 
+# --- identity polish (#231): long from-names, real post target, session names, version ----------
+cat > "$TMP/unit231.py" <<'EOF'
+import contextlib, importlib.util, io, json, os, sys
+spec = importlib.util.spec_from_file_location("rb", sys.argv[1])
+rb = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(rb)
+sid = sys.argv[2]
+out = []
+def ok(name, cond):
+    out.append(("ok_" if cond else "NOK_") + name.replace(" ", "_"))
+os.environ["CREDO_REMOTE_BRIDGE_CONFIG_JSON"] = json.dumps(
+    {"sessions": "all", "agents": [{"name": "Nova", "kind": "ChatGPT agent"}]})
+rb.config(refresh=True)
+br = rb.Bridge("https://box-1.example.ts.net")
+def call(ctx, tool, args=None, client="cli-1"):
+    with contextlib.redirect_stderr(io.StringIO()):   # delivery log lines of the relay
+        return br.call_tool(client, tool, args or {}, ctx)["structuredContent"]
+A = {"session": "conv-231-a", "meta_keys": ["openai/locale"]}
+B = {"session": "conv-231-b", "meta_keys": ["openai/locale"]}
+W = {"session": "conv-231-w", "meta_keys": ["sessionId", "windowId", "openai/organization"]}
+ya, yb, yw = (call(c, "list_sessions")["you"] for c in (A, B, W))
+ka, kb, kw = (br.identities.resolve(y["handle"]) for y in (ya, yb, yw))
+ha, hb, hw = (y["handle"][:4] for y in (ya, yb, yw))
+lab = br.identities.label
+# 1. from-names: "<name> <kind> <4 hex>", up to the envelope limit of 80
+ok("envelope limit is 80", rb.from_name_max() == 80 == rb.peerlan().FROM_NAME_MAX)
+ok("auto label ends with the handle", lab(kw) == "ChatGPT workchat " + hw)
+n1 = "acme-very-long-conversation-name-alpha1"
+n2 = "acme-very-long-conversation-name-alpha2"
+call(A, "rename", {"name": n1})
+call(B, "rename", {"name": n2})
+ok("long names kept whole", lab(ka) == n1 + " chat " + ha and lab(kb) == n2 + " chat " + hb)
+ok("long names stay apart", lab(ka) != lab(kb))
+# names longer than the room (not reachable by rename, set directly): only the name part is cut
+long1, long2 = "x" * 90 + "-one", "x" * 90 + "-two"
+br.identities.ids[ka]["name"], br.identities.ids[kb]["name"] = long1, long2
+la, lb = lab(ka), lab(kb)
+ok("cut labels at 80", len(la) == 80 and len(lb) == 80)
+ok("cut keeps kind and handle", la.endswith(" chat " + ha) and lb.endswith(" chat " + hb))
+ok("cut labels differ by the handle", la != lb and la[:-4] == lb[:-4])
+br.identities.ids[ka]["name"], br.identities.ids[kb]["name"] = n1, n2
+# never an agent's envelope name
+br.identities.ids[ka]["name"] = "Nova - ChatGPT agent"
+ok("unbound label never starts with the agent label",
+   not lab(ka).casefold().startswith(rb.agent_label(rb.agents()[0]).casefold())
+   and lab(ka).endswith(" chat " + ha))
+br.identities.ids[ka]["name"] = n1
+call(W, "rename", {"name": "Nova"})
+ok("bound agent keeps its configured from-name", lab(kw) == "Nova - ChatGPT agent")
+env = rb.peerlan().build_envelope("hi", lab(ka), None)
+ok("envelope keeps the long from-name", 'from-name="%s"' % lab(ka) in env)
+# 2. post prints the real target
+def post(*a):
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = rb.main(["post"] + list(a))
+    return rc, buf.getvalue()
+br.replies.own("d000000000000001", ka)
+rc, txt = post("--in-reply-to", "d000000000000001", "--session", sid, "answer")
+ok("reply to a chat names the chat", rc == 0 and "post: queued for `ChatGPT`--`chat`--`%s`+%s"
+   % (n1, ha) in txt and "queued for Nova" not in txt)
+br.replies.own("d000000000000002", kw)
+rc, txt = post("--in-reply-to", "d000000000000002", "--session", sid, "answer")
+ok("reply to the agent-bound chat names the agent", rc == 0 and "post: queued for Nova" in txt)
+rc, txt = post("--session", sid, "spontaneous")
+ok("spontaneous post names the agent", rc == 0 and "post: queued for Nova" in txt)
+rc, txt = post("--in-reply-to", "d0000000000000ff", "--session", sid, "unknown owner")
+ok("reply without known owner names the agent", rc == 0 and "post: queued for Nova" in txt)
+rc, txt = post("--to", yb["handle"], "--session", sid, "to b")
+ok("post to a peer names the peer", rc == 0 and "post: queued for `ChatGPT`--`chat`--`%s`+%s" % (n2, hb) in txt)
+# 3. send_message by session name
+rows = rb.exposed_sessions()
+row = [r for r in rows if r["session"] == sid][0]
+ok("session name resolves", rb.resolve_session("acme-task", rows) is row
+   and rb.resolve_session("ACME-TASK", rows) is row
+   and rb.resolve_session(row["name"].replace("`", ""), rows) is row
+   and rb.resolve_session(sid, rows) is row)
+r = call(A, "send_message", {"session": "acme-task", "text": "by session name"})
+ok("send_message by session name", r.get("delivered") is True and r.get("session") == row["name"])
+twin = dict(row, session="aaaaaaaa-1111-2222-3333-dddddddddddd",
+            name=row["name"].rsplit("+", 1)[0] + "+a-1-2-3-dd")
+real = rb.exposed_sessions
+rb.exposed_sessions = lambda: [row, twin]
+r = call(A, "send_message", {"session": "acme-task", "text": "which one"})
+ok("ambiguous session name refused", r.get("code") == "session_unknown" and "ambiguous" in r["error"]
+   and r.get("matches") == [row["name"], twin["name"]] and row["name"] in r["error"])
+ok("full name still exact", call(A, "send_message", {"session": twin["name"], "text": "x"}).get("code")
+   != "session_unknown")
+ok("ambiguous name never resolves", rb.resolve_session("acme-task") is None)
+r = call(A, "wait_replies", {"session": "acme-task", "timeout": 0})
+ok("wait_replies ambiguous name: same error", r.get("code") == "session_unknown"
+   and "ambiguous" in r["error"] and r.get("matches") == [row["name"], twin["name"]])
+lan1 = dict(twin, kind="lan")
+lan2 = dict(lan1, session="aaaaaaaa-1111-2222-3333-eeeeeeeeeeee", name=row["name"].rsplit("+", 1)[0] + "+a-1-2-3-ee")
+ok("one local session wins over LAN mirrors", rb.resolve_session("acme-task", [lan1, row]) is row)
+rb.exposed_sessions = lambda: [lan1, lan2]
+r = call(A, "send_message", {"session": "acme-task", "text": "two mirrors"})
+ok("two LAN mirrors of one name are ambiguous", r.get("code") == "session_unknown"
+   and r.get("matches") == [lan1["name"], lan2["name"]])
+rb.exposed_sessions = real
+r = call(A, "wait_replies", {"session": "acme-task", "timeout": 0})
+ok("wait_replies by session name names the full session", r.get("session") == row["name"]
+   and "replies" in r)
+# a session's own name that is also a remote peer's display name is ambiguous
+call(B, "rename", {"name": "acme-task"})
+r = call(A, "send_message", {"session": "acme-task", "text": "who"})
+ok("session name equal to a peer name refused", r.get("code") == "session_unknown"
+   and r.get("matches") == [row["name"], br.identities.canonical(kb)])
+ok("full session name still works next to the peer", call(A, "send_message",
+   {"session": row["name"], "text": "full"}).get("delivered") is True)
+ok("peer handle still works", call(A, "send_message", {"session": yb["handle"], "text": "peer"})
+   .get("peer") == br.identities.canonical(kb))
+call(B, "rename", {"name": n2})
+# M1 (audit): only the exact known peer names survive the secret filter in a post
+C = {"session": "conv-231-c", "meta_keys": ["openai/locale"]}
+yc = call(C, "list_sessions")["you"]
+call(C, "rename", {"name": "acme-research-desk-7"})
+kc = br.identities.resolve(yc["handle"])
+canon_c = br.identities.canonical(kc)
+plain_c = canon_c.replace("`", "")
+H40 = "0123456789abcdef0123456789abcdef01234567"
+ok("known name list holds peers and sessions", canon_c in rb.known_peer_names()
+   and row["name"] in rb.known_peer_names())
+ok("without known names the plain peer name is masked", rb.redact_text("ask " + plain_c) == "ask ***")
+txt = "ask %s and %s, not %s, key %s" % (plain_c, canon_c, plain_c[:-4] + "zzzz", H40)
+rc, _ = post("--session", sid, txt)
+br.replies.ingest()
+got = br.replies.items[-1]["text"]
+ok("post keeps known peer names, masks the rest", rc == 0
+   and got == "ask %s and %s, not ***, key ***" % (plain_c, canon_c))
+# owner rule: an exact registered long name with a digit stays readable; rename refuses
+# names that the filter's rules 1-8 (or a credential shape) would mask
+D = {"session": "conv-231-d", "meta_keys": ["openai/locale"]}
+yd = call(D, "list_sessions")["you"]
+LONG = "sehr-lange-unterhaltung-mit-namen-1"
+ok("long mixed-run name allowed", call(D, "rename", {"name": LONG}).get("display_name") == LONG)
+plain_d = br.identities.canonical(br.identities.resolve(yd["handle"])).replace("`", "")
+ok("plain long name masked without known names", rb.redact_text(plain_d) == "***")
+rc, _ = post("--session", sid, "ask %s please" % plain_d)
+br.replies.ingest()
+ok("known long name with a digit stays readable in post", rc == 0
+   and br.replies.items[-1]["text"] == "ask %s please" % plain_d)
+rn = lambda n: call(D, "rename", {"name": n})
+for bad_name in ("ghp_abcdefghijklmnop12", "TOKEN=abc", "password: hunter2",
+                 "AK" + "IA" + "ABCDEFGHIJKLMNOP", "eyJhbGciOi.eyJzdWIiOi"):
+    r = rn(bad_name)
+    ok("rename refuses credential-like %s" % bad_name.split("=")[0][:6], r.get("code") == "invalid_argument"
+       and ("secret" in r["error"] or "credential" in r["error"]))
+ok("name kept after refused renames", call(D, "list_sessions")["you"]["display_name"] == LONG)
+ok("plain words with secret in them allowed", rn("secret-garden").get("display_name") == "secret-garden")
+rb.exposed_sessions = real
+# 7. version and tool names in list_sessions
+ls = call(A, "list_sessions")
+ok("list_sessions bridge_version", ls.get("bridge_version") == rb.VERSION and rb.VERSION)
+ok("list_sessions tools", ls.get("tools") == [t["name"] for t in rb.TOOLS] and "rename" in ls["tools"])
+ok("list_sessions tools hint", "refresh the tools" in ls.get("tools_hint", ""))
+print("\n".join(out))
+EOF
+U231="$(CREDO_REMOTE_BRIDGE_DIR="$TMP/state-u231" python3 "$TMP/unit231.py" "$BRIDGE" "$SID" 2>"$TMP/u231.err")"
+for ln in $U231; do
+    case "$ln" in ok_*) pass=$((pass + 1)) ;; *) fail=$((fail + 1)); echo "FAIL: unit231 $ln" ;; esac
+done
+check "unit231 count" 43 "$(printf '%s\n' $U231 | grep -c '^ok_')"
+[ -s "$TMP/u231.err" ] && { echo "unit231 stderr:"; head -n 20 "$TMP/u231.err"; }
+
 # HTTP level: _meta / header / clientInfo reach the identity, labels in the frames
 full_pair; T230="$ACC"
 callm() { # token meta-json tool args-json [curl args...] -> structuredContent
@@ -1938,12 +2103,16 @@ check "http header fallback same identity" "$(printf '%s' "$YC" | jq -r .handle)
 mreq "$B" -D "$H.230" -H "Authorization: Bearer $T230" -H 'Content-Type: application/json' \
     -d '{"jsonrpc":"2.0","id":31,"method":"initialize","params":{"clientInfo":{"name":"openai-mcp (Codex)","version":"1.0.0"}}}' "$U/mcp" >/dev/null
 MS230="$(tr -d '\r' < "$H.230" | awk -F': ' 'tolower($1) == "mcp-session-id" { print $2 }')"
+SV231="$(jq -r '.result.serverInfo.version' "$B")"
+check "http initialize serverInfo carries the version (#231)" 1 "$([ -n "$SV231" ] && [ "$SV231" != null ] && echo 1)"
+check "http list_sessions bridge_version matches serverInfo" "$SV231" \
+    "$(callm "$T230" "$MCHAT" list_sessions '{}' | jq -r .bridge_version)"
 check "http codex clientInfo -> workchat" workchat \
     "$(callm "$T230" '{"openai/session":"conv-http-work"}' list_sessions '{}' -H "Mcp-Session-Id: $MS230" | jq -r .you.kind)"
 check "identities file 0600" 600 "$(stat -c %a "$CREDO_REMOTE_BRIDGE_DIR/identities.json")"
 hasnt "identities file has no raw conversation id" "conv-http" "$(cat "$CREDO_REMOTE_BRIDGE_DIR/identities.json")"
 hasnt "audit has no raw conversation id" "conv-http" "$(cat "$AUDF")"
-LC="$(printf '%s' "$YC" | jq -r '.handle[:4] + " chat"')"
+LC="$(printf '%s' "$YC" | jq -r '"ChatGPT chat " + .handle[:4]')"
 CANC="$(printf '%s' "$YC" | jq -r .name)"
 MIDC="$(callm "$T230" "$MCHAT" send_message "{\"session\":\"$SID\",\"text\":\"question from the chat\"}" | jq -r .message_id)"
 sleep 0.3
