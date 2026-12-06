@@ -594,9 +594,8 @@ Federation (when the pc bridge is linked and both run):
   report; the pc then keeps posts queued instead of losing them and `post` says to update
   the mailbox (`mailbox-setup <folder> --force` on the pc, copy the folder to the device
   again, `docker compose up -d --build`). An answer to a message that came through the
-  mailbox
-  (`--in-reply-to M`, with or without `--to <that chat>`) goes back to its sender the same
-  way, and `post` names that chat as the target.
+  mailbox (`--in-reply-to M`, with or without `--to <that chat>`) goes back to its sender
+  the same way, and `post` names that chat as the target.
 
 Residual risks (do not skip):
 

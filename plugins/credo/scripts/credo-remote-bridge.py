@@ -4034,6 +4034,12 @@ class MailboxFed(object):
         # ids of seen items that could not be applied (reported again for a repeated send)
         # and ids a concurrent call is applying right now (in memory only)
         self.failed = [x for x in d.get("failed") or [] if isinstance(x, str)]
+        # ids saved as being applied belong to a run that ended mid-apply (crash): their
+        # outcome is unknown, so they count as not applied (reported dropped, never as a
+        # guessed delivery)
+        crashed = [x for x in d.get("applying") or [] if isinstance(x, str)][:FED_BATCH * 4]
+        self.failed = (self.failed + [x for x in crashed
+                                      if x not in self.failed])[-FED_SEEN_KEEP:]
         self.applying = set()
         self.sessions = d.get("sessions") if isinstance(d.get("sessions"), dict) else {}
         self.peers = d.get("peers") if isinstance(d.get("peers"), dict) else {}
@@ -4042,13 +4048,14 @@ class MailboxFed(object):
         # of asking for messages after a sequence number this mailbox never reached
         ep = d.get("epoch")
         self.epoch = ep if isinstance(ep, str) and FED_EPOCH_RE.match(ep) else secrets.token_hex(8)
-        if ep != self.epoch:
+        if ep != self.epoch or crashed:
             self._save()
 
     def _save(self):
         write_json(sp("fed-mailbox.json"), {
             "epoch": self.epoch, "seq": self.seq, "outbox": self.outbox,
             "seen": self.seen[-FED_SEEN_KEEP:], "failed": self.failed[-FED_SEEN_KEEP:],
+            "applying": sorted(self.applying)[:FED_BATCH * 4],
             "sessions": self.sessions,
             "peers": self.peers, "last_sync": self.last_sync})
 
@@ -4150,13 +4157,15 @@ class MailboxFed(object):
                 log("fed apply failed: %s" % type(exc).__name__)
                 ok = False
             with self.cond:
-                if ok:
-                    applied += 1
-                else:
-                    dropped.append(it["fid"])
-                    self.failed = (self.failed + [it["fid"]])[-FED_SEEN_KEEP:]
-                    self._save()
-                self.applying.discard(it["fid"])
+                try:
+                    if ok:
+                        applied += 1
+                    else:
+                        dropped.append(it["fid"])
+                        self.failed = (self.failed + [it["fid"]])[-FED_SEEN_KEEP:]
+                finally:
+                    self.applying.discard(it["fid"])
+                self._save()
         deadline = time.time() + wait
         with self.cond:
             while not any(e["seq"] > since for e in self.outbox) and not self.bridge.stop.is_set():
@@ -4255,6 +4264,32 @@ def fed_post(url, secret, obj, timeout):
 
 POST_KEYS = ("fid", "type", "to_handle", "from", "session", "kind", "at")
 POST_FINAL = ("delivered", "dropped", "full", "expired")
+
+
+def post_wait():
+    """Seconds `post` waits for the outcome of a post to a mailbox chat."""
+    return max(0.0, envnum("CREDO_REMOTE_BRIDGE_POST_WAIT", POST_WAIT))
+
+
+def post_expiry_reason(mb_posts, fails):
+    """Why a session post left the pc queue undelivered after the queue lifetime."""
+    ttl = fed_queue_ttl_hours()
+    if mb_posts is False:
+        return ("the mailbox runs an older credo that cannot take session posts (update it: "
+                "mailbox-setup <folder> --force, copy the folder, docker compose up -d --build)")
+    if fails:
+        return "the mailbox was not reachable within %d h" % ttl
+    if mb_posts is None:
+        return "the mailbox did not answer within %d h" % ttl
+    return "the mailbox did not confirm it within %d h (it stayed pending)" % ttl
+
+
+def notice_name(name):
+    """A display name from the other bridge, safe to quote in a bridge notice: printable,
+    no quotes, angle brackets or backticks, at most 40 characters (else empty)."""
+    if not isinstance(name, str):
+        return ""
+    return "".join(ch for ch in name if ch.isprintable() and ch not in "<>\"'`\\")[:40].strip()
 
 
 class PcFed(object):
@@ -4366,9 +4401,10 @@ class PcFed(object):
         """A session's post for a chat on the mailbox (item #234): it waits in the pc's
         federation queue (own cap queue_max, lifetime queue_ttl_hours) and crosses
         defanged and unstamped. None when the queue is full."""
+        text = mask_pair_codes(text)[:MAX_REPLY]
         entry = self.queue({"type": "post", "fid": fid, "to_handle": handle,
-                            "session": session, "kind": kind, "at": at,
-                            "text": mask_pair_codes(text)[:MAX_REPLY]}, post_fid=fid)
+                            "session": session, "kind": kind, "at": at, "text": text},
+                           post_fid=fid)
         if entry is None:
             self.post_status(fid, "full")
         audit("post_fed_peer", session=session[:8], target=handle, length=len(text),
@@ -4379,19 +4415,26 @@ class PcFed(object):
         """A post that ends undelivered after `post` stopped waiting for it: one notice
         into the posting session (it was told the post is queued)."""
         for e in entries:
-            if time.time() - float(e.get("t") or 0) < POST_WAIT + 5:
+            if time.time() - float(e.get("t") or 0) < post_wait() + 5:
                 continue   # `post` is still waiting and reports it itself
             h = e.get("to_handle")
+            h = h if isinstance(h, str) and HANDLE_RE.match(h) else "unknown"
             with self.lock:
                 rows = list((self.peers or {}).get("rows") or [])
-            name = next((p.get("name") for p in rows if isinstance(p, dict)
-                         and p.get("handle") == h), None) or "handle %s" % h
+            # only the handle and a short quoted display name: the name comes from the
+            # other bridge and must not read like the bridge's own words
+            disp = next((p.get("display_name") for p in rows if isinstance(p, dict)
+                         and p.get("handle") == h), None)
+            disp = notice_name(disp)
+            name = "handle %s%s" % (h, ' ("%s")' % disp if disp else "")
+            at = e.get("at") if isinstance(e.get("at"), str) and \
+                re.fullmatch(r"[0-9T:.+Z-]{10,40}", e["at"]) else "earlier"
             try:
                 self.bridge.notify_session(
                     e.get("session") or "",
                     "credo remote bridge notice: your post to the mailbox chat %s (posted %s) "
                     "was not delivered: %s. Nothing reached the chat; post it again if it is "
-                    "still needed." % (name, e.get("at") or "earlier", why))
+                    "still needed." % (name, at, why))
             except Exception as exc:
                 log("post notice failed: %s" % type(exc).__name__)
 
@@ -4430,7 +4473,7 @@ class PcFed(object):
                 log("federation: a session post to a mailbox chat expired undelivered")
             fed_expired_error(self.bridge, e, "the mailbox")
         self.post_failed([e for e in old if e.get("type") == "post"],
-                         "the mailbox was not reachable within %d h" % fed_queue_ttl_hours())
+                         post_expiry_reason(self.mb_posts, self.fails))
         sessions = [{"name": s["name"], "session": s["session"], "status": s["status"],
                      "caption": s.get("caption") or "",
                      "machine": "this" if s["kind"] == "local" else "lan"}
@@ -5610,7 +5653,7 @@ def report_fed_post(fpeer, post_id):
         print("post: queued for %s; the bridge is not running: it is sent to the mailbox "
               "once the bridge runs and reaches it (waits up to %d h)" % (name, ttl))
         return 0
-    deadline = time.time() + max(0.0, envnum("CREDO_REMOTE_BRIDGE_POST_WAIT", POST_WAIT))
+    deadline = time.time() + post_wait()
     status, d = None, {}
     while True:
         d = read_json(sp("fed-pc.json"), {}) or {}
@@ -5632,7 +5675,9 @@ def report_fed_post(fpeer, post_id):
               "again later" % fed_queue_max())
         return 2
     if status == "expired":
-        print("post: not delivered: the mailbox was not reachable within %d h" % ttl)
+        mp = d.get("mailbox_posts")
+        print("post: not delivered: %s" % post_expiry_reason(
+            mp if mp in (True, False) else None, d.get("fails")))
         return 2
     if status == "queued" and d.get("fails"):
         print("post: queued on the pc for %s: the mailbox is not reachable right now; it is "
