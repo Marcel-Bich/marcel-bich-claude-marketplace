@@ -484,6 +484,9 @@ owner_present() {
 # shaped like a pairing code (XXXX-XXXX-XXXX-XXXX) is masked before it leaves.
 # Newer Claude Code writes the delivered prompt to the transcript with the line "Another Claude
 # session sent a message:" before the envelope; exactly that optional line is accepted (#228).
+# The entry itself is isMeta: true with origin.kind "peer" (origin.body = envelope body); such
+# an entry counts as the prompt, origin.body is matched first, the content as fallback. Other
+# meta entries stay ignored.
 BRIDGE_DIR="${CREDO_REMOTE_BRIDGE_DIR:-$HOME/.claude/credo/remote-bridge}"
 BRIDGE_PROG='
     def text_of: if type == "string" then .
@@ -491,7 +494,9 @@ BRIDGE_PROG='
                  else "" end;
     def has_text: (.message.content | type) == "array"
                   and ([.message.content[] | select(.type == "text")] | length) > 0;
-    def user_prompt: .type == "user" and (.isMeta != true)
+    # a delivered peer prompt is a meta entry with origin.kind "peer" in current Claude Code
+    def peer_meta: .isMeta == true and (.origin | type) == "object" and .origin.kind == "peer";
+    def user_prompt: .type == "user" and ((.isMeta != true) or peer_meta)
                      and ((.message.content | type) == "string"
                           or ((.message.content | type) == "array"
                               and ([.message.content[] | select(.type == "tool_result")] | length == 0)));
@@ -501,17 +506,19 @@ BRIDGE_PROG='
     | ([range(0; $e | length) | select($e[.] | user_prompt)] | last) as $p
     | ([range(0; $e | length) | select($e[.].type == "assistant" and ($e[.] | has_text))] | last) as $a
     # the bridge message must have started the turn: the entry before it (assistant or a
-    # non-meta user entry) is none or a finished assistant answer (no tool_use). A message
+    # non-meta or peer user entry) is none or a finished assistant answer (no tool_use). A message
     # injected mid-turn follows a tool call or tool result; then the final text answers the
     # owner, not the bridge, and nothing is captured.
     | (if $p == null then null
        else ([range(0; $p) | select($e[.].type == "assistant"
-                                    or ($e[.].type == "user" and $e[.].isMeta != true))] | last)
+                                    or ($e[.].type == "user" and ($e[.].isMeta != true or ($e[.] | peer_meta))))] | last)
        end) as $q
     | ($q == null or ($e[$q].type == "assistant" and ($e[$q] | has_tool_use | not))) as $start
     | if $p == null or $a == null or $a < $p or ($start | not) then {id: "", text: ""}
       else ($e[$p].message.content | text_of) as $pt
-      | {id: (($pt | capture("^\\s*(Another Claude session sent a message:[ \\t]*\n\\s*)?<cross-session-message[^>]*>\\s*External peer text\\.[^\n]*\n\\[credo-bridge (?<id>[0-9a-f]{16})\\]") | .id) // ""),
+      | (($e[$p].origin.body? // "") | strings) as $pb
+      | {id: (($pb | capture("^\\s*External peer text\\.[^\n]*\n\\[credo-bridge (?<id>[0-9a-f]{16})\\]") | .id)
+              // ($pt | capture("^\\s*(Another Claude session sent a message:[ \\t]*\n\\s*)?<cross-session-message[^>]*>\\s*External peer text\\.[^\n]*\n\\[credo-bridge (?<id>[0-9a-f]{16})\\]") | .id) // ""),
          text: ($e[$a].message.content | text_of)}
       end'
 

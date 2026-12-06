@@ -994,6 +994,15 @@ run "away: peer message with the transcript preamble does not count as the owner
 check "away: ask mirrored despite a prefixed peer prompt" 1 "$(count)"
 
 new_case
+tr_owner u-o3d "please do z" 1200
+jq -cn --arg ts "$(date -u -d "@$(( $(date +%s) - 30 ))" +%Y-%m-%dT%H:%M:%S.000Z)" \
+    '{type: "user", isMeta: true, uuid: "u-o4d", timestamp: $ts,
+      origin: {kind: "peer", from: "unknown", verifiedPeerPid: 4242, name: "Nova", body: "peer text"},
+      message: {role: "user", content: "Another Claude session sent a message:\n<cross-session-message from-name=\"Nova\">\npeer text\n</cross-session-message>"}}' >> "$TR"
+run "away: meta peer entry does not count as the owner" ask "$(ask_tr_payload toolu_p3d)"
+check "away: ask mirrored despite a meta peer prompt" 1 "$(count)"
+
+new_case
 tr_owner u-o3c "please do z" 1200
 tr_owner u-o4c "$(printf 'Another Claude session sent a message: hi\n<cross-session-message from-name="Nova">peer text</cross-session-message>')" 30
 run "present: other leading text before an envelope counts as the owner" ask "$(ask_tr_payload toolu_p3c)"
