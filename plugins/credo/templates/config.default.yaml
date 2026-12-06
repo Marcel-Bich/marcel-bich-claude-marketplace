@@ -463,6 +463,27 @@ remote:
     # true: also stamp replies to remote chats that are not bound to a configured agent
     # (default: only items for the agent are stamped)
     sign_chats: false
+    # pc (default): everything on this machine. mailbox: an optional always-on device (NAS,
+    # mini server) with its own Tailscale node and connector; no sessions, no stamping, it
+    # queues session messages for the pc (see /credo:peer-remote "Always-on mailbox").
+    # Env CREDO_REMOTE_BRIDGE_ROLE overrides. A pc federates once `mailbox-link <url>` ran.
+    role: pc
+    # mailbox: the federation sync API port (127.0.0.1; `tailscale serve` 8443 forwards to it)
+    sync_port: 48621
+    # mailbox: messages for the pc's sessions that may wait at once, and how long (hours,
+    # 1..168) before the sender gets "not delivered"
+    queue_max: 200
+    queue_ttl_hours: 24
+    # mailbox: the Tailscale login sync calls must come from (Tailscale-User-Login header
+    # set by tailscale serve); empty = only the shared secret and the tailnet policy
+    federation_peer_login: ""
+    # shared federation secret file; empty = fed-secret in the bridge state dir
+    federation_secret_file: ""
+    # mailbox: GitHub token file for the wake channel; empty = wake-token in the state dir
+    wake_token_file: ""
+    # tailscaled LocalAPI socket (mailbox container: certificate and host name without the
+    # Tailscale CLI); empty = use the tailscale CLI
+    ts_socket: ""
 
 # --- self-restart plugin update allowlist (/credo:self-restart run --update) --
 # Which plugins `run --update` may update before the session restarts. A mapping

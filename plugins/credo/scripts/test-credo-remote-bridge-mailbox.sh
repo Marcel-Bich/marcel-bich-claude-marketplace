@@ -204,7 +204,10 @@ check "one secret for both sides" "$SECRET" "$(tr -d '\n' < "$MD/data/fed-secret
 has "ts.env holds the node name" "TS_HOSTNAME=mbx-1" "$(cat "$MD/ts.env")"
 hasnt "bridge.env holds no auth key" "TS_AUTHKEY" "$(cat "$MD/bridge.env")"
 pcb mailbox-setup "$MD" >/dev/null 2>&1; check "setup refuses an existing folder" 2 "$?"
+printf '{"repo": "alice/credo-wake", "pr": 1}\n' > "$PCST/wake.json"
 pcb mailbox-setup "$MD" --force >/dev/null 2>&1; check "setup --force" 0 "$?"
+check "setup copies the wake channel" "alice/credo-wake#1" "$(jq -r '"\(.repo)#\(.pr)"' "$MD/data/wake.json")"
+rm -f "$PCST/wake.json"
 check "--force keeps the secret" "$SECRET" "$(tr -d '\n' < "$MD/data/fed-secret")"
 CMP="$(cat "$MD/compose.yaml")"
 for needle in "read_only: true" "- ALL" "no-new-privileges:true" 'TS_USERSPACE: "true"' \
@@ -457,6 +460,65 @@ check "mailbox off: no error spam in the pc log" 1 "$(grep -c 'mailbox not reach
 pcb mailbox-link --off >/dev/null; check "unlink" 0 "$?"
 has "unlinked status" "federation: off" "$(pcb status 2>&1)"
 
+# --- 9b. wake channel on the mailbox (GitHub REST with a token file, fake API) -------------
+cat > "$TMP/fake_github.py" <<'PYEOF'
+import json, sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+port, log = int(sys.argv[1]), sys.argv[2]
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+    def _log(self, body=b""):
+        auth = self.headers.get("Authorization") or ""
+        with open(log, "a") as fh:
+            fh.write("%s %s auth=%s %s\n" % (self.command, self.path,
+                     "yes" if auth == "Bearer " + "fixture_wake_0123456789abcdef" else "no",
+                     body.decode("utf-8", "replace")))
+    def _ok(self, obj, code=200):
+        data = json.dumps(obj).encode()
+        self.send_response(code)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+    def do_POST(self):
+        self._log(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+        self._ok({"id": 7}, 201)
+    def do_GET(self):
+        self._log()
+        self._ok([{"id": 5, "body": "wake"}, {"id": 6, "body": "hello"}])
+    def do_DELETE(self):
+        self._log()
+        self.send_response(204)
+        self.end_headers()
+ThreadingHTTPServer(("127.0.0.1", port), H).serve_forever()
+PYEOF
+GHPORT="$(free_port)"
+python3 "$TMP/fake_github.py" "$GHPORT" "$TMP/github.log" &
+PIDS="$PIDS $!"
+wait_for 5 curl -s -o /dev/null "http://127.0.0.1:$GHPORT/x"
+export CREDO_REMOTE_BRIDGE_GITHUB_API="http://127.0.0.1:$GHPORT"
+: > "$TMP/github.log"
+printf '{"repo": "alice/credo-wake", "pr": 1}\n' > "$MBST/wake.json"
+mbb wake test >/dev/null 2>&1; check "mailbox wake test without a token" 2 "$?"
+printf 'fixture_wake_0123456789abcdef\n' > "$MBST/wake-token"
+chmod 600 "$MBST/wake-token"
+check "mailbox wake test posts" "wake test: posted" "$(mbb wake test 2>&1)"
+has "wake comment through REST with the token" \
+    'POST /repos/alice/credo-wake/issues/1/comments auth=yes {"body": "wake"}' "$(cat "$TMP/github.log")"
+mbb wake setup >/dev/null 2>&1; check "mailbox wake setup refused (runs on the pc)" 2 "$?"
+cat > "$TMP/wake_cleanup.py" <<'PYEOF'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("bridge_mod", sys.argv[1])
+b = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(b)
+b.Wake().cleanup({"repo": "alice/credo-wake", "pr": 1})
+PYEOF
+CREDO_REMOTE_BRIDGE_DIR="$MBST" CREDO_REMOTE_BRIDGE_CONFIG_JSON="$MBCFG" python3 "$TMP/wake_cleanup.py" "$BRIDGE"
+has "wake cleanup lists the comments" "GET /repos/alice/credo-wake/issues/1/comments?per_page=100&page=1 auth=yes" "$(cat "$TMP/github.log")"
+check "wake cleanup deletes only wake comments" "DELETE /repos/alice/credo-wake/issues/comments/5" \
+    "$(awk '$1 == "DELETE" {print $1, $2}' "$TMP/github.log")"
+hasnt "the token never reaches the audit log" "fixture_wake" "$(cat "$MBST/audit.log")"
+
 # --- 10. queue lifetime, queue cap, tailnet login check (second mailbox) --------------------
 M2ST="$TMP/mbx2"
 M2PORT="$(free_port)"
@@ -538,6 +600,9 @@ print("session_bad=%s" % b.fed_clean_session({"session": "../../etc"}))
 bad = {"seq": 3, "fid": "3333333333333333", "type": "session", "session": "x/../y",
        "text": "t", "from": frm}
 print("bad_session_msg=%s" % br.fed.apply_message(bad))
+br.replies.own("4444444444444444", key)
+taken = dict(bad, fid="4444444444444444", session="aaaaaaaa-1111-2222-3333-cccccccccccc")
+print("id_taken=%s,%s" % (br.fed.apply_message(taken), br.replies.owners["4444444444444444"] == key))
 os.environ["CREDO_REMOTE_BRIDGE_ROLE"] = "mailbox"
 os.makedirs(b.sp("stamp"), exist_ok=True)
 open(b.stamp_key(), "w").write("k")
@@ -550,7 +615,7 @@ U="$(CREDO_REMOTE_BRIDGE_DIR="$TMP/unit" CREDO_REMOTE_BRIDGE_CONFIG_JSON='{"sess
     python3 "$TMP/unit.py" "$BRIDGE" 2>"$TMP/unit.err")"
 for want in dedupe=1 via=mailbox mailbox_seq=2 stamp_for_mailbox=False pushed=1 defanged=True \
         local_sees_mailbox_item=False url=True,False,False,True,False peer_bad=None \
-        "peer_clean=bevilx" peer_kind=unknown session_bad=None bad_session_msg=False \
+        "peer_clean=bevilx" peer_kind=unknown session_bad=None bad_session_msg=False id_taken=False,True \
         mailbox_stamp_on=False mailbox_ingest=0 mailbox_inbox_kept=True; do
     has "unit $want" "$want" "$U"
 done

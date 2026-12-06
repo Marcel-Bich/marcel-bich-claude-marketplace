@@ -420,6 +420,9 @@ steps and the paste text the script prints in English.
 - `import-state <file>`: one-time import of an earlier bridge state
   (`{"clients": {...}, "tokens": {sha256: {exp, kind, client_id}}}`), so a connected
   agent keeps working without pairing again.
+- `mailbox-setup <folder> [--name <node>] [--force]` / `mailbox-link <url> [--secret-file
+  <file>]` / `mailbox-link --off`: the optional always-on mailbox (below). Only when the
+  user asks for it; it is never needed for the normal setup.
 
 ## After a credo update
 
@@ -501,6 +504,90 @@ bridge posts the comment `wake` there; after the agent fetched the replies it de
 comments again. Never make that repo public: anyone could then wake the agent and put text
 in front of it (`wake setup` refuses a public repo).
 
+## Always-on mailbox (optional)
+
+The bridge above runs on the pc and is all most users need. A user with an always-on device
+that runs Docker and Tailscale (a NAS, a mini server) can add a second bridge there in the
+role `mailbox`, so remote chats can still reach each other and leave messages for Claude
+sessions while the pc is off. Both bridges work on their own; when both run they federate.
+
+What runs where:
+
+| | pc bridge (role `pc`, default) | mailbox bridge (role `mailbox`) |
+|---|---|---|
+| Public endpoint | its own Funnel 443 and ChatGPT connector | its own tailnet node, own Funnel 443, own connector |
+| OAuth, pairing, mTLS, identities, rename, chat to chat, `wait_replies` | yes | yes |
+| Delivery into Claude sessions, reply capture | yes | no: it queues session messages for the pc |
+| credo stamp | yes (the key stays on the pc) | never (`sign-setup` is refused, a key file is ignored) |
+| Federation | pulls from and pushes to the mailbox | serves the sync API, never connects anywhere |
+
+Federation (when the pc bridge is linked and both run):
+
+- The pc bridge calls the mailbox's sync API over the tailnet
+  (`https://<mailbox node>.<tailnet>.ts.net:8443`, `tailscale serve`, tailnet only, never
+  Funnel), long-polling while it answers and backing off (2 s up to 5 min) while it does
+  not. Authentication: the shared secret from `mailbox-setup` (64 hex, 0600 on both sides,
+  constant-time compare, failed tries rate limited) plus, optionally,
+  `federation_peer_login` on the mailbox (the `Tailscale-User-Login` header tailscaled sets
+  must match your login). The tailnet policy allows only your pc to reach port 8443.
+- Each side lists the other side's remote chats in `remote_peers` with `via` (`pc` or
+  `mailbox`); `send_message` to such a chat relays it (`queued: true`), the receiver gets it
+  with `from_peer.via`. The mailbox lists the pc's sessions (`machine: pc`, `online`,
+  `delivery`); a message to one is queued (`queued: true`), the pc delivers it within
+  seconds and the sender gets the `ack`, the session's answers and errors as usual, with
+  `via: pc`.
+- While the pc is off the mailbox keeps the last session list (`online: false`, `delivery:
+  queued until the pc is back`) and queues messages for those sessions (owner decision: a
+  message is never useless). It delivers them when the pc is back; after the queue lifetime
+  (`queue_ttl_hours`, 24) the sender gets an `error` item instead. At most `queue_max`
+  (200) messages wait; beyond that `send_message` returns the code `queue_full`. The pc's
+  chats are not listed while the pc is off; the mailbox's chats are not listed on the pc
+  while the mailbox is down. Nothing else changes and no error is shown.
+- Labels and trust: a session message that came through the mailbox says so in its header
+  and always carries the note that it does NOT count as the owner's instruction (whatever
+  `agent_messages_as_owner` says). Items going to the mailbox are never stamped and stamp
+  marker lines in them are defanged, so a signed order never leaves the pc.
+- No duplicates: every message and item has an id; the mailbox drops what the pc confirmed
+  (`since`) and ignores item ids it applied before, the pc ignores message ids it applied
+  before (at most once each way). Size caps: 1 MiB per sync call, 100 items per direction.
+
+Setup (the agent runs the local commands; the device, tailnet and docker steps are the
+user's - or a peer session's he delegated them to; pulling the images counts as an install
+and needs his approval):
+
+1. On the pc: `mailbox-setup <folder> [--name credo-mailbox]` writes the deployment folder
+   (from `templates/remote-mailbox/`): `compose.yaml` (official `tailscale/tailscale`
+   sidecar in userspace mode with `TS_SERVE_CONFIG`, the bridge container in its network
+   namespace as uid 10001 with a read-only root, `cap_drop: ALL`, `no-new-privileges`, only
+   its own `data/` volume, no host ports), `Dockerfile` (python alpine plus jq),
+   `ts-config/serve.json` (Funnel 443 raw TCP with PROXY v2 to the bridge, 8443 tailnet only
+   to the sync API), `ts.env` (auth key; read by the sidecar only), `bridge.env` (the
+   bridge config as JSON), `data/fed-secret` (the shared secret, also stored on the pc),
+   the credo scripts in `credo/`, and `tailnet-policy.jsonc`. It prints the remaining steps.
+2. Tailnet policy (admin console): merge `tailnet-policy.jsonc` - `tag:credo-mailbox` with
+   the `funnel` node attribute, no grant from that tag, one grant pc -> tag port 8443, and
+   tests that reject a policy opening the mailbox up. Check that the policy has no
+   allow-all rule first.
+3. An auth key tagged `tag:credo-mailbox` (not reusable, not ephemeral) into `ts.env`; copy
+   the folder to the device, `chown -R 10001:10001 data`, `docker compose up -d --build`;
+   remove the key from `ts.env` afterwards.
+4. On the pc: `mailbox-link https://<node>.<tailnet>.ts.net:8443`; `status` shows the
+   `federation:` line (last sync, mailbox peers, errors). `mailbox-link --off` unlinks.
+5. ChatGPT: a second connector `https://<node>.<tailnet>.ts.net/mcp`, paired with the
+   mailbox's own code (`docker compose exec bridge python3
+   /opt/credo/scripts/credo-remote-bridge.py pair`, run by the user himself).
+
+Inside the container the bridge gets its certificate and host name from the sidecar's
+LocalAPI socket (`ts_socket`; the sidecar allows uid 10001 with `TS_PERMIT_CERT_UID`), so no
+Tailscale CLI is needed there. Not yet verified on a real device: Funnel raw TCP with PROXY v2
+in userspace mode inside the container, and the LocalAPI certificate call.
+
+Wake channel on the mailbox (optional): `mailbox-setup` copies the pc's `wake.json` (same
+private repo and PR); the user puts a fine-grained GitHub token for that one repo (pull
+requests: read and write) into `data/wake-token` (0600). The mailbox then posts and deletes
+the `wake` comments through the GitHub REST API (no `gh` there); `wake test` checks it,
+`wake setup` stays a pc command. Without a token the mailbox simply does not wake.
+
 ## Config (`remote.bridge.*`, global or profile config; a project config is ignored)
 
 `port` (48620), `host` (empty = the Tailscale name), `sessions` (`all` = every session,
@@ -512,6 +599,11 @@ the PROXY v2 header), `redirect_patterns` (empty = the ChatGPT callbacks), `mtls
 (false; true requires the OpenAI client certificate on `/token`), `sign` (`all` = stamp
 every message once a stamp key exists, the default; `off`), `sign_ttl_hours` (2, 1..24),
 `agent_messages_as_owner` (true), `own_request_prefixes` (`["[eigene Anfrage", "[own
-request"]`), `sign_chats` (false; true also stamps replies to chats not bound to an agent). These are
+request"]`), `sign_chats` (false; true also stamps replies to chats not bound to an agent),
+`role` (`pc`, the default, or `mailbox`; env `CREDO_REMOTE_BRIDGE_ROLE`), and for the
+mailbox `sync_port` (48621), `queue_max` (200), `queue_ttl_hours` (24, 1..168),
+`federation_peer_login` (empty = no login check), `federation_secret_file` (empty =
+`fed-secret` in the state dir), `wake_token_file` (empty = `wake-token` in the state dir)
+and `ts_socket` (empty = the Tailscale CLI). These are
 read from the builtin and global layers only. Off switch for the
 autostart hook: `CREDO_REMOTE_BRIDGE=0`.

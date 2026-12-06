@@ -68,6 +68,11 @@ remote.bridge.* - see templates/config.default.yaml.
 Usage: credo-remote-bridge.py <command>
   start | stop | status | ensure | serve | pair | revoke | info | sign-setup | sign-rotate
   import-state <file> | post --session <id> <text> | wake setup|off|status|test
+  mailbox-setup <folder> [--name <node>] | mailbox-link <url> | mailbox-link --off
+
+Roles (item #232): pc (default) does all of the above on this machine. mailbox is an
+optional always-on bridge (own tailnet node, own connector, no sessions, never stamps); the
+pc bridge federates with it over the tailnet (see the federation section below).
 Python 3 stdlib only.
 """
 
@@ -1906,9 +1911,56 @@ def gh(args, timeout=30):
         return 127, "", str(exc)
 
 
+def wake_token():
+    """Mailbox role: the GitHub token for the wake channel (remote.bridge.wake_token_file,
+    default wake-token in the state dir, 0600): fine-grained, the wake repo only, pull
+    requests read/write. None without one."""
+    p = config().get("wake_token_file")
+    tok = read_text(p if isinstance(p, str) and p else sp("wake-token")).strip()
+    return tok if re.fullmatch(r"[A-Za-z0-9_]{20,255}", tok) else None
+
+
+def gh_rest(method, path, body=None, timeout=30):
+    """(rc, decoded json or None) of one GitHub REST call with the wake token (mailbox role:
+    no gh CLI there). No proxy, no redirects; rc 0 on a 2xx answer."""
+    tok = wake_token()
+    if not tok:
+        return 127, None
+    base = os.environ.get("CREDO_REMOTE_BRIDGE_GITHUB_API") or "https://api.github.com"
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect(),
+                                         urllib.request.HTTPSHandler(
+                                             context=ssl.create_default_context()))
+    req = urllib.request.Request(
+        "%s/%s" % (base.rstrip("/"), path), method=method,
+        data=json.dumps(body).encode("utf-8") if body is not None else None,
+        headers={"Authorization": "Bearer " + tok, "Accept": "application/vnd.github+json",
+                 "X-GitHub-Api-Version": "2022-11-28", "Content-Type": "application/json",
+                 "User-Agent": "credo-remote-bridge/%s" % VERSION})
+    try:
+        with opener.open(req, timeout=timeout) as r:
+            raw = r.read(4 * 1024 * 1024)
+    except (urllib.error.URLError, OSError, ValueError):
+        return 1, None
+    try:
+        return 0, json.loads(raw.decode("utf-8")) if raw else None
+    except (ValueError, UnicodeDecodeError):
+        return 0, None
+
+
 class Wake(object):
+    """The wake channel: a `wake` comment on the private PR, deleted again once the agent
+    fetched. The pc role posts with the gh CLI, the mailbox role with gh_rest (token file)."""
+
     def __init__(self):
         self.lock = threading.Lock()
+
+    @staticmethod
+    def comment(w):
+        """Post one `wake` comment; True on success."""
+        path = "repos/%s/issues/%s/comments" % (w["repo"], w["pr"])
+        if is_mailbox():
+            return gh_rest("POST", path, {"body": "wake"})[0] == 0
+        return gh(["api", "-X", "POST", path, "-f", "body=wake"])[0] == 0
 
     def conf(self):
         w = read_json(sp("wake.json"))
@@ -1928,10 +1980,9 @@ class Wake(object):
         return True
 
     def _post(self, w):
-        rc, _, _ = gh(["api", "-X", "POST", "repos/%s/issues/%s/comments" % (w["repo"], w["pr"]),
-                         "-f", "body=wake"])
-        audit("wake_posted" if rc == 0 else "wake_failed", repo_pr=str(w["pr"]))
-        if rc != 0:
+        ok = self.comment(w)
+        audit("wake_posted" if ok else "wake_failed", repo_pr=str(w["pr"]))
+        if not ok:
             with self.lock:
                 w2 = self.conf() or {}
                 w2.pop("outstanding", None)
@@ -1950,6 +2001,20 @@ class Wake(object):
 
     def cleanup(self, w):
         """Delete the PR's wake comments (every page)."""
+        if is_mailbox():
+            ids = []
+            for page in range(1, 11):
+                rc, got = gh_rest("GET", "repos/%s/issues/%s/comments?per_page=100&page=%d"
+                                  % (w["repo"], w["pr"], page))
+                if rc != 0 or not isinstance(got, list):
+                    break
+                ids += [c.get("id") for c in got if isinstance(c, dict)
+                        and c.get("body") == "wake" and isinstance(c.get("id"), int)]
+                if len(got) < 100:
+                    break
+            for cid in ids:
+                gh_rest("DELETE", "repos/%s/issues/comments/%d" % (w["repo"], cid))
+            return
         rc, out, _ = gh(["api", "--paginate", "repos/%s/issues/%s/comments" % (w["repo"], w["pr"]),
                          "--jq", '.[] | select(.body == "wake") | .id'], 120)
         if rc != 0:
@@ -4094,6 +4159,12 @@ class PcFed(object):
             return False
         text = text[:MAX_TEXT]
         replies = self.bridge.replies
+        prev = replies.owners.get(fid)
+        if prev and not prev.startswith(FED_OWNER):
+            # an id the mailbox chose may never take over a local chat's message (and the
+            # replies to it)
+            audit("fed_message_dropped", reason="id_taken")
+            return False
         replies.own(fid, FED_OWNER + sender["handle"])
         rows = [r for r in exposed_sessions() if r["session"] == sid]
         if not rows:
@@ -5184,10 +5255,16 @@ def run_wake(args):
         if not w:
             print("wake channel: off")
             return 2
-        rc, _, _ = gh(["api", "-X", "POST", "repos/%s/issues/%s/comments" % (w["repo"], w["pr"]),
-                         "-f", "body=wake"])
-        print("wake test: %s" % ("posted" if rc == 0 else "failed"))
-        return 0 if rc == 0 else 2
+        if is_mailbox() and not wake_token():
+            print("wake test: no GitHub token (wake-token in the state dir)")
+            return 2
+        ok = Wake.comment(w)
+        print("wake test: %s" % ("posted" if ok else "failed"))
+        return 0 if ok else 2
+    if is_mailbox():
+        print("wake setup: run it on the pc; mailbox-setup copies wake.json, and the mailbox "
+              "needs a fine-grained GitHub token for that repo in data/wake-token (0600)")
+        return 2
     return wake_setup()
 
 
@@ -5364,6 +5441,10 @@ Steps (nothing here touched any device yet):
 5. ChatGPT: add a second connector https://%(name)s.<tailnet>.ts.net/mcp (same settings as
    the pc connector) and pair it with the mailbox's own pairing code:
      docker compose exec bridge python3 /opt/credo/scripts/credo-remote-bridge.py pair
+6. Optional wake channel on the mailbox (data/wake.json is copied when the pc has one): a
+   fine-grained GitHub token for that one repo (pull requests: read and write) into
+   data/wake-token (0600, owner 10001); test with
+     docker compose exec bridge python3 /opt/credo/scripts/credo-remote-bridge.py wake test
 """
 
 
@@ -5417,6 +5498,10 @@ def run_mailbox_setup(args):
         secret = mine if re.fullmatch(r"[0-9a-f]{64}", mine) else secrets.token_hex(32)
         write_private(fed_secret_path(), secret + "\n")
     write_private(os.path.join(dst, "data", "fed-secret"), secret + "\n")
+    w = Wake().conf()
+    if w:
+        # the same wake repo and PR (the token for it is the user's step on the device)
+        write_json(os.path.join(dst, "data", "wake.json"), {"repo": w["repo"], "pr": w["pr"]})
     if not os.path.exists(os.path.join(dst, "ts.env")):
         write_private(os.path.join(dst, "ts.env"), TS_ENV % {"name": name})
     if not os.path.exists(os.path.join(dst, "bridge.env")):
