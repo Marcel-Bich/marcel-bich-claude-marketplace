@@ -80,8 +80,13 @@ the agent it was paired for).
   another conversation moves the binding (all conversations belong to the one OAuth
   owner); the move is audited (`identity_binding_moved`) and the old holder falls back to
   its automatic name. Renaming the bound conversation to a plain name releases the
-  binding. The agent's standing instruction (`info`) therefore tells it to call `rename`
-  with its configured name first.
+  binding.
+- Automatic binding: when no conversation holds the configured dot agent (the one agent
+  whose kind, name or an alias has the word `dot`; none or several -> no automatic binding)
+  and a dot-shaped conversation (kind `dot`) calls any tool, it is bound to that agent
+  (audit `identity_auto_bound`), so the agent works without `rename`. A normal or work chat
+  is never bound automatically; an explicit `rename` from another conversation still moves
+  the binding.
 - Replies per identity: `send_message` records the sending conversation as the owner of the
   message; its `ack` and the session's answers go only to that conversation. A post for the
   agent (`post --to <agent>`) goes to the conversation bound to it (with no binding: only
@@ -90,6 +95,12 @@ the agent it was paired for).
   existed (owner = the bare client) reach that client's conversation bound to an agent, or
   its only live conversation. No chat can read another chat's replies, also not with an
   explicit `cursor`.
+- Sessions -> one chat: `credo-remote-bridge.py post --to <target> --session <id> "<text>"`
+  where the target is a configured agent name or alias (as before) or one remote
+  conversation: its canonical name, display name or handle (live within
+  `peers_live_hours`; an agent name wins over a chat of the same name). The item goes only
+  to that conversation's queue; it is stamped only when that conversation is bound to an
+  agent (or with `sign_chats`), and it wakes only the agent-bound conversation.
 - `remote_peers`: the other identities seen within `remote.bridge.peers_live_hours`
   (default 24): `name` (canonical), `display_name`, `platform`, `kind`, `handle`,
   `last_seen` and `agent` for a bound one. `send_message` to such a peer queues a `message`
@@ -402,8 +413,8 @@ Never in autonomous mode. Steps:
      instructions, `https://chatgpt.com/settings/personalization?instructions=dot`).
      Easiest: the user pastes it into the agent chat and asks the agent to store it there
      itself. Content: it may use list_sessions, send_message, wait_replies and rename
-     without asking; before its first other credo call in a conversation it calls rename
-     with its configured agent name (binds that conversation to the agent); it creates the GitHub trigger on `<user>/credo-wake` PR #1 with comments on; on
+     without asking; it is recognised as the agent automatically (optional: rename with
+     its configured name takes the name back if another conversation took it); it creates the GitHub trigger on `<user>/credo-wake` PR #1 with comments on; on
      every wake (a comment) it calls wait_replies without a cursor, handles the new messages
      from ALL sessions (not only one), verifies each stamp by the stored rule and answers
      each session via send_message (in_reply_to = that message's message_id); the comment

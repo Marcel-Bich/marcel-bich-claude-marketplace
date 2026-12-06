@@ -542,6 +542,18 @@ def agent_name(text=None):
     return (resolve_agent(text) if text is not None else agents()[0])["name"]
 
 
+DOT_WORD_RE = re.compile(r"(?<![A-Za-z0-9])dot(?![A-Za-z0-9])", re.I)
+
+
+def dot_agent():
+    """The canonical name of the configured agent that is the ChatGPT agent ("dot"): the
+    only agent with the word "dot" in its kind, name or an alias; None when none or
+    several have it (then nothing is bound automatically)."""
+    hits = [a["name"] for a in agents()
+            if any(DOT_WORD_RE.search(w or "") for w in [a["kind"], a["name"]] + a["aliases"])]
+    return hits[0] if len(hits) == 1 else None
+
+
 def agent_label(a):
     """The from-name of the agent's messages: "<name> - <kind>" (the peer envelope keeps
     only letters, digits, space . _ - and 20 characters, so no parentheses)."""
@@ -1141,15 +1153,17 @@ class Replies(object):
         self.agent_for = None   # callback owner key -> agent name (for the stamp's to:)
         # callbacks set by the Bridge (#230); None = the pre-#230 behaviour (stamp every
         # item, wake when nobody waits)
-        self.stamp_for = None   # (msg_id, to) -> stamp this item?
+        self.stamp_for = None   # (msg_id, to, owner) -> stamp this item?
         self.wake_for = None    # item -> trigger the wake channel for it?
+        self.peer_key = None    # handle -> identity key (post --to <remote peer>)
 
-    def _stamp_to(self, msg_id, to):
-        """The agent a stamped item is for: the post target, else the agent of the client
-        whose message it answers, else the first agent."""
+    def _stamp_to(self, msg_id, to, owner=None):
+        """The agent a stamped item is for: the post target, else the agent of the identity
+        it is for (a post to a peer, the sender of the message it answers), else the first
+        agent."""
         if to:
             return to
-        client = self.owners.get(msg_id) if msg_id else None
+        client = owner or (self.owners.get(msg_id) if msg_id else None)
         if client and self.agent_for:
             try:
                 return self.agent_for(client)
@@ -1204,7 +1218,7 @@ class Replies(object):
         self._wake(item, waiting)
         return item
 
-    def add(self, session, text, msg_id=None, at=None, kind=None, to=None):
+    def add(self, session, text, msg_id=None, at=None, kind=None, to=None, owner=None):
         """Store one item durably FIRST; only then (and only for kinds that need the
         agent: result, error, question and spontaneous messages) the wake signal. Every
         item except an ack is stamped (credo-order v1) when a stamp key exists - after all
@@ -1214,8 +1228,8 @@ class Replies(object):
             kind = "result" if msg_id else "message"
         cut = len(text) > MAX_REPLY
         text = text[:MAX_REPLY]
-        if kind != "ack" and (self.stamp_for is None or self.stamp_for(msg_id, to)):
-            text = stamp_text(session, text, self._stamp_to(msg_id, to), reply_to=msg_id)
+        if kind != "ack" and (self.stamp_for is None or self.stamp_for(msg_id, to, owner)):
+            text = stamp_text(session, text, self._stamp_to(msg_id, to, owner), reply_to=msg_id)
         with self.cond:
             self.seq += 1
             item = {"seq": self.seq, "message_id": secrets.token_hex(8), "kind": kind,
@@ -1227,6 +1241,8 @@ class Replies(object):
                 item["in_reply_to"] = msg_id
             if to:
                 item["to"] = to
+            elif owner and not msg_id:
+                item["owner"] = owner   # a session's post to one remote conversation
             self.items.append(item)
             self._save()
             waiting = self.waiters
@@ -1260,8 +1276,18 @@ class Replies(object):
             mid = mid if isinstance(mid, str) and MSG_ID_RE.match(mid) else None
             kind = rec.get("kind") if rec.get("kind") in KINDS else None
             to = rec.get("to") if isinstance(rec.get("to"), str) and rec.get("to") else None
+            owner = None
+            if rec.get("to_peer") is not None:
+                # post --to <remote peer>: the handle names the one conversation it is for
+                h = rec.get("to_peer")
+                owner = self.peer_key(h) if self.peer_key and isinstance(h, str) \
+                    and re.fullmatch(r"[0-9a-f]{8}", h) else None
+                if not owner:
+                    audit("post_peer_unknown", session=sess[:8])
+                    continue
+                to = None
             self.add(sess, text, mid, rec.get("ts") if isinstance(rec.get("ts"), str) else None,
-                     kind, to)
+                     kind, to, owner)
             n += 1
         return n
 
@@ -1892,6 +1918,8 @@ class Bridge(object):
         self.replies.wake_for = self.wake_for
         self.identities = Identities()
         self.identities.legacy_agent = self.client_agent
+        self.replies.peer_key = lambda h: self.identities.resolve(
+            h, self.identities.live(cfg_int("peers_live_hours", PEERS_LIVE_HOURS, 1, 24 * 30)))
         self.waiting = collections.Counter()   # identity key -> calls waiting in wait_replies
         self.rate = Rate()
         self.last_mcp = time.time()
@@ -1931,7 +1959,21 @@ class Bridge(object):
         kind = remote_kind(ctx.get("meta_keys"), ctx.get("client_name"))
         platform = remote_platform(ctx.get("meta_keys"), ctx.get("client_name"))
         key = self.identities.touch(client, h, kind, platform, ctx.get("client_name"))
+        if h and self.identities.kind(key) == "dot":
+            self.auto_bind(key)
         return self.who_key(key)
+
+    def auto_bind(self, key):
+        """A dot-shaped conversation is bound to THE configured dot agent (the one agent
+        whose kind, name or alias has the word "dot") when no conversation holds that agent
+        yet - so the agent works without calling rename. An explicit rename elsewhere still
+        moves the binding; a normal chat is never bound automatically."""
+        agent = dot_agent()
+        reg = self.identities
+        if not agent or reg.holder(agent) or reg.agent_of(key):
+            return
+        reg.rename(key, agent, agent=agent)
+        audit("identity_auto_bound", agent=agent, identity=identity_handle(key))
 
     def who_key(self, key):
         """The identity dict of a registry key. canonical: `harness`--`kind`--`name`+hex
@@ -1976,12 +2018,13 @@ class Bridge(object):
             return self.identities.holder(item["to"])
         return None
 
-    def stamp_for(self, msg_id, to):
-        """Stamp items for the configured agent (post --to, replies to an agent-bound or
-        pre-#230 identity); replies to other chats only with remote.bridge.sign_chats."""
+    def stamp_for(self, msg_id, to, owner=None):
+        """Stamp items for the configured agent (post --to <agent>, posts and replies to an
+        agent-bound or pre-#230 identity); items for other chats only with
+        remote.bridge.sign_chats."""
         if to:
             return True
-        owner = self.replies.owners.get(msg_id) if msg_id else None
+        owner = owner or (self.replies.owners.get(msg_id) if msg_id else None)
         if not owner or self.owner_is_agent(owner):
             return True
         return cfg_bool("sign_chats", False)
@@ -3666,14 +3709,29 @@ def run_import_state(args):
     return 0
 
 
+def resolve_post_peer(target):
+    """(handle, canonical name) of the live remote conversation `target` names (canonical
+    name, display name or handle), read from the identity registry; None otherwise."""
+    reg = Identities()
+    key = reg.resolve(target, reg.live(cfg_int("peers_live_hours", PEERS_LIVE_HOURS, 1,
+                                               24 * 30)))
+    return (identity_handle(key), reg.canonical(key)) if key else None
+
+
 def run_post(args):
     """Queue a message from a session to the agent (masked like replies): spontaneous, or
-    with --in-reply-to the result, error, question or progress for one of its messages."""
+    with --in-reply-to the result, error, question or progress for one of its messages.
+    --to may also name one remote conversation (#230: its canonical name, display name or
+    handle from the identity registry); the item then goes only to that conversation."""
+    peer = None
     try:
         agent = resolve_agent(args.to) if args.to else agents()[0]
     except AgentError as exc:
-        print("post: %s" % exc)
-        return 2
+        peer = resolve_post_peer(args.to)
+        if peer is None:
+            print("post: %s; no remote peer of that name or handle either" % exc)
+            return 2
+        agent = None
     session = args.session or os.environ.get("CLAUDE_CODE_SESSION_ID") \
         or os.environ.get("CREDO_SESSION_ID") or ""
     if not SID_RE.match(session):
@@ -3692,8 +3750,11 @@ def run_post(args):
         return 2
     kind = args.kind or ("result" if args.in_reply_to else "message")
     ev = {"event": {"type": "bridge_post", "session_id": session, "text": text, "kind": kind,
-                    "to": agent["name"],
                     "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}}
+    if peer:
+        ev["event"]["to_peer"] = peer[0]
+    else:
+        ev["event"]["to"] = agent["name"]
     if args.in_reply_to:
         ev["event"]["chat_id"] = args.in_reply_to
     # A signed credo-order block (payload + SSH signature) must reach the agent byte for
@@ -3738,7 +3799,7 @@ def run_post(args):
     with os.fdopen(fd, "w") as fh:
         fh.write(out)
     os.replace(tmp, path)
-    print("post: queued for %s" % agent["name"])
+    print("post: queued for %s" % (peer[1] if peer else agent["name"]))
     if masked_note:
         print("post: note - secret-like text was masked as *** before signing")
     return 0
@@ -3831,7 +3892,8 @@ def context_line(session=None):
         "chat\", \"3f2a workchat\"; the name is set with its rename tool) and the message's "
         "first line gives its full peer name, e.g. `ChatGPT`--`chat`--`Research`+91bc; only "
         "a chat bound to an agent name above is that agent. Your final reply goes back only "
-        "to the chat that wrote.")
+        "to the chat that wrote. To message one chat yourself: the same post command with "
+        "--to <its peer name, display name or handle>.")
     return "\n".join(parts)
 
 
@@ -3962,10 +4024,9 @@ SETUP_TEXT = """
    %(dot_url)s).
    Easiest: paste it into the agent chat and ask the agent to store it there itself.
      You may use the credo plugin tools list_sessions, send_message, wait_replies and
-     rename without asking me each time. Before your first other credo call in a
-     conversation, call rename with the name "%(agent)s" (it marks this conversation as
-     the agent: only then do you get the sessions' posts and wake signals; other chats
-     get automatic labels). Create an automation with the GitHub trigger on
+     rename without asking me each time. The bridge recognises you as "%(agent)s"
+     automatically; if another conversation ever took that name over, call rename with
+     "%(agent)s" to take it back. Create an automation with the GitHub trigger on
      %(wake)s with comments on. On every wake (a new comment) call wait_replies
      without a cursor and handle the new messages from ALL sessions, not only one;
      verify each stamp by the stored rule and

@@ -13,6 +13,10 @@ bump: minor
 - `list_sessions` returns `you` and `remote_peers`; `send_message` accepts a remote peer
   (name, display name or handle) so chats can message each other (`from_peer`, never
   stamped)
+- The dot-shaped conversation is bound to the configured dot agent automatically when no
+  conversation holds it (audit `identity_auto_bound`); normal and work chats never are
+- `post --to` also accepts one remote conversation (canonical name, display name or
+  handle); the item goes only to that conversation
 - Config `remote.bridge.peers_live_hours` (24) and `remote.bridge.sign_chats` (false)
 
 ### Changed

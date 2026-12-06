@@ -1715,13 +1715,77 @@ reg.rename("cli-9:%016x" % 1, "Nova", agent="Nova")
 for n in range(4, 8):
     reg.touch("cli-9", "%016x" % n, "chat")
 ok("bound identity survives the cap", "cli-9:%016x" % 1 in reg.ids and len(reg.ids) == 3)
+rb.IDENTITIES_MAX = 200
+# automatic binding of the dot-shaped conversation to THE configured dot agent
+os.environ["CREDO_REMOTE_BRIDGE_DIR"] = os.environ["CREDO_REMOTE_BRIDGE_DIR"] + "-auto"
+rb.ensure_dirs()
+cfg(agents=[{"name": "Nova", "kind": "ChatGPT dot"}])
+ok("dot agent found", rb.dot_agent() == "Nova")
+cfg(agents=[{"name": "Nova", "kind": "ChatGPT dot"}, {"name": "Echo", "aliases": ["dot2", "dot"]}])
+ok("two dot agents: no auto binding", rb.dot_agent() is None)
+cfg(agents=[{"name": "Nova", "kind": "helper", "aliases": ["dotty"]}])
+ok("no dot word: no auto binding", rb.dot_agent() is None)
+cfg(agents=[{"name": "Nova", "kind": "ChatGPT dot"}])
+br = rb.Bridge("https://box-1.example.ts.net")
+wakes = []
+br.replies.on_queued = lambda: wakes.append(1)
+for c in (CHAT, CHAT2, WORK):
+    wait(c)
+ok("normal and work chats never auto-bound", br.identities.holder("Nova") is None)
+wait(DOT)
+kd = br.identities.resolve(call(DOT, "list_sessions")["you"]["handle"])
+ok("dot auto-bound", br.identities.holder("Nova") == kd
+   and call(DOT, "list_sessions")["you"].get("agent") == "Nova")
+ok("auto binding audited", '"identity_auto_bound"' in open(os.path.join(
+    os.environ["CREDO_REMOTE_BRIDGE_DIR"], "audit.log")).read())
+br.replies.add(sid, "order for the dot", to="Nova")
+ok("dot gets posts without rename", [i["text"] for i in wait(DOT)] == ["order for the dot"]
+   and wait(CHAT) == [] and wait(CHAT2) == [])
+ok("dot wake without rename", len(wakes) == 1)
+DOT2 = {"session": "conv-dot-2", "meta_keys": ["sessionId", "windowId", "openai/session"]}
+call(DOT2, "list_sessions")
+ok("second dot conversation not bound over the first", br.identities.holder("Nova") == kd)
+call(CHAT, "rename", {"name": "Nova"})
+call(DOT, "list_sessions")
+kc = br.identities.resolve(call(CHAT, "list_sessions")["you"]["handle"])
+ok("explicit rename still moves the binding", br.identities.holder("Nova") == kc)
+# post --to <remote peer> from a session: only that conversation's queue
+import contextlib, io
+def post(*a):
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = rb.main(["post"] + list(a))
+    return rc, buf.getvalue()
+call(CHAT2, "rename", {"name": "Desk"})
+c2 = call(CHAT2, "list_sessions")["you"]
+rc, txt = post("--to", "desk", "--session", sid, "hello desk")
+ok("post to peer by display name", rc == 0 and ("queued for " + c2["name"]) in txt)
+got = wait(CHAT2)
+ok("peer post reaches only that chat", [i["text"] for i in got] == ["hello desk"]
+   and wait(CHAT) == [] and wait(DOT) == [] and wait(DOT2) == [])
+ok("peer post is a session message", got and got[0]["session_id"] == sid and got[0]["kind"] == "message")
+ok("peer post to a plain chat unstamped, no wake", br.stamp_for(None, None, br.identities.resolve(c2["handle"]))
+   is False and len(wakes) == 1)
+ok("post to peer by handle", post("--to", c2["handle"], "--session", sid, "by handle")[0] == 0
+   and [i["text"] for i in wait(CHAT2)] == ["by handle"])
+ok("post to peer by canonical name", post("--to", c2["name"], "--session", sid, "by name")[0] == 0
+   and [i["text"] for i in wait(CHAT2)] == ["by name"])
+hc = call(CHAT, "list_sessions")["you"]["handle"]
+rc = post("--to", hc, "--session", sid, "x")[0]
+br.replies.ingest()   # queued while nobody waits (a waiting conversation needs no wake)
+ok("post to the agent-bound chat stamps and wakes", rc == 0
+   and [i["text"] for i in wait(CHAT)] == ["x"] and len(wakes) == 2
+   and br.stamp_for(None, None, kc) is True)
+rc, txt = post("--to", "nobody", "--session", sid, "x")
+ok("post to unknown target refused", rc == 2 and "no remote peer" in txt)
+ok("agent name still wins", "queued for Nova" in post("--to", "nova", "--session", sid, "y")[1])
 print("\n".join(out))
 EOF
 U230="$(CREDO_REMOTE_BRIDGE_DIR="$TMP/state-u230" python3 "$TMP/unit230.py" "$BRIDGE" "$SID" 2>"$TMP/u230.err")"
 for ln in $U230; do
     case "$ln" in ok_*) pass=$((pass + 1)) ;; *) fail=$((fail + 1)); echo "FAIL: unit230 $ln" ;; esac
 done
-check "unit230 count" 76 "$(printf '%s\n' $U230 | grep -c '^ok_')"
+check "unit230 count" 95 "$(printf '%s\n' $U230 | grep -c '^ok_')"
 [ -s "$TMP/u230.err" ] && { echo "unit230 stderr:"; head -n 20 "$TMP/u230.err"; }
 
 # HTTP level: _meta / header / clientInfo reach the identity, labels in the frames
