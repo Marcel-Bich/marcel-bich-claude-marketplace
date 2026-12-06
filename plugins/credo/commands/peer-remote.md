@@ -578,13 +578,15 @@ Residual risks (do not skip):
   services on its LAN address); the tailnet policy covers tailnet traffic only. The template
   gives the network a fixed subnet (`172.31.232.0/24`) and ships `docker-user-firewall.sh`:
   run as root on the device after `docker compose up` and after every reboot (`apply`,
-  `remove`, `status`), it drops traffic from that subnet to private, link-local, CGNAT and
-  multicast ranges (DOCKER-USER) and to the device itself (INPUT), and leaves only outbound
+  `remove`, `status`), it drops traffic from that subnet to private, link-local, CGNAT,
+  benchmark, reserved and multicast ranges (DOCKER-USER) and to the device itself (INPUT),
+  and leaves only outbound
   internet (Tailscale control and DERP, api.github.com - iptables cannot limit by host name,
   so other public hosts stay reachable). Direct tailnet paths over the LAN are blocked too,
   so the pc reaches the mailbox through a DERP relay. Without the script a compromised
   bridge can reach the LAN; with it, the blast radius is the containers plus the public
-  internet. IPv6 is not configured on the network; if you enable it, add ip6tables rules.
+  internet. IPv6 is off on the network (`enable_ipv6: false`); if you enable it, add
+  ip6tables rules.
 - Container escape to the device (Docker runs as root there): both containers run without
   capabilities, read-only, without `NET_ADMIN` or `/dev/net/tun`; keep the device updated.
 - A 24/7 public listener (Funnel beta) and, with the optional wake channel, a GitHub token on
@@ -615,8 +617,13 @@ and needs his approval):
    0}}'`, then `image: ...@sha256:...` in `compose.yaml` and `FROM ...@sha256:...` in the
    `Dockerfile`). Copy the folder to the device, `chown -R 10001:10001 data`,
    `docker compose up -d --build`, `sh docker-user-firewall.sh apply` as root (and at every
-   boot); check from inside the bridge container that the device's LAN address (e.g. port
-   445) is not reachable. Remove the key from `ts.env` afterwards. The sidecar hardening
+   boot); check from inside the bridge container that DNS and the internet work
+   (`python3 -c "import socket; socket.getaddrinfo('api.github.com', 443)"` succeeds) and
+   that the device's LAN address is not reachable (a connection to its port 445 times out).
+   DNS goes to public resolvers (`dns: [1.1.1.1, 9.9.9.9]` on the sidecar; the bridge shares
+   its network namespace), because the firewall also drops a LAN resolver. If
+   `172.31.232.0/24` collides with an existing Docker network on the device, set another
+   free /24 in `compose.yaml` (networks) and as `SUBNET` in `docker-user-firewall.sh`. Remove the key from `ts.env` afterwards. The sidecar hardening
    (read-only, no capabilities) is part of spike T1: if it does not start, check its log
    before relaxing anything, never add `NET_ADMIN` or `/dev/net/tun`.
 4. On the pc: `mailbox-link https://<node>.<tailnet>.ts.net:8443`; `status` shows the

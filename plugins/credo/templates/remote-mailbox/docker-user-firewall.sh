@@ -12,13 +12,19 @@
 #     no web UI, no other host service;
 #   - to the public internet is allowed: Tailscale control and DERP, api.github.com (wake).
 #     iptables cannot limit by host name, so other public hosts stay reachable too.
-# Replies to connections the containers did not start (e.g. the docker DNS answer path) are
-# not affected. Check with `status` and test from the bridge container (see peer-remote.md).
+# DNS: Docker's embedded resolver forwards the containers' queries with the container's
+# source address, so a LAN resolver (router, the device itself) is dropped like any other
+# LAN target. compose.yaml therefore sets public resolvers (1.1.1.1, 9.9.9.9), which this
+# script leaves reachable. Replies to connections the containers started are not affected.
+# Check with `status` and test from the bridge container (see peer-remote.md).
 set -eu
 
-SUBNET="172.31.232.0/24"   # must match networks.credo-mailbox in compose.yaml
+# must match networks.credo-mailbox in compose.yaml (change both if the subnet collides
+# with another Docker network on the device)
+SUBNET="172.31.232.0/24"
 CHAIN="CREDO-MAILBOX"
-BLOCK="10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10 224.0.0.0/4"
+BLOCK="0.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10
+198.18.0.0/15 224.0.0.0/4 240.0.0.0/4"
 
 remove() {
     while iptables -D DOCKER-USER -s "$SUBNET" -j "$CHAIN" 2>/dev/null; do :; done

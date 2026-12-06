@@ -5702,8 +5702,14 @@ Steps (nothing here touched any device yet):
      docker compose up -d --build
      sh docker-user-firewall.sh apply      (as root; again after every reboot)
    The node appears as %(name)s.<tailnet>.ts.net; remove TS_AUTHKEY from ts.env afterwards.
-   Check the firewall from inside: docker compose exec bridge python3 -c "import socket;
-   socket.create_connection(('<device LAN IP>', 445), 3)" must time out.
+   Check the firewall from inside the bridge container - DNS and internet must work:
+     docker compose exec bridge python3 -c "import socket;
+       socket.getaddrinfo('api.github.com', 443)"
+   and the device must not be reachable (this must time out):
+     docker compose exec bridge python3 -c "import socket;
+       socket.create_connection(('<device LAN IP>', 445), 3)"
+   If 172.31.232.0/24 collides with an existing Docker network on the device, change it in
+   compose.yaml (networks) and SUBNET in docker-user-firewall.sh to the same free /24.
 5. On this pc: credo-remote-bridge.py mailbox-link https://%(name)s.<tailnet>.ts.net:8443
    (the running pc bridge picks it up within seconds; `status` shows the federation).
 6. ChatGPT: add a second connector https://%(name)s.<tailnet>.ts.net/mcp (same settings as

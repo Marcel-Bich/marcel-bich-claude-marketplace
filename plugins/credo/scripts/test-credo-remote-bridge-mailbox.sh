@@ -230,6 +230,18 @@ has "firewall: same subnet as compose" 'SUBNET="172.31.232.0/24"' "$(cat "$FW")"
 for net in 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10; do
     has "firewall blocks $net" "$net" "$(cat "$FW")"
 done
+for net in 0.0.0.0/8 198.18.0.0/15 240.0.0.0/4; do
+    has "firewall blocks reserved $net" "$net" "$(cat "$FW")"
+done
+has "compose: IPv6 off on the network" "enable_ipv6: false" "$CMP"
+check "compose: public resolvers on the sidecar" "1.1.1.1,9.9.9.9" \
+    "$(awk '/^  ts:/{t=1} /^  bridge:/{t=0} t && /^      - [0-9.]+$/ {print $2}' "$MD/compose.yaml" | paste -sd,)"
+check "compose: no dns on the bridge (shares the sidecar namespace)" 0 \
+    "$(awk '/^  bridge:/{b=1} b && /^    dns:/' "$MD/compose.yaml" | wc -l)"
+has "firewall: DNS note (LAN resolver dropped)" "public resolvers" "$(cat "$FW")"
+hasnt "firewall: no claim that the docker DNS path is unaffected" "docker DNS answer path" "$(cat "$FW")"
+has "setup: DNS check step" "socket.getaddrinfo('api.github.com', 443)" "$OUT"
+has "setup: subnet collision note" "collides with an existing Docker network" "$OUT"
 has "firewall blocks the host (INPUT)" 'iptables -I INPUT 1 -s "$SUBNET" -j DROP' "$(cat "$FW")"
 has "firewall hooks DOCKER-USER" 'iptables -I DOCKER-USER 1 -s "$SUBNET"' "$(cat "$FW")"
 check "compose: bridge never gets the auth key file" 1 "$(grep -c 'env_file: ts.env' "$MD/compose.yaml")"
