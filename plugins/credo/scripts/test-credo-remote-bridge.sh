@@ -328,6 +328,64 @@ mcp "$ACC1" '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' >/dev/null
 check "exactly three tools" "list_sessions,send_message,wait_replies" "$(jq -r '[.result.tools[].name] | join(",")' "$B")"
 check "read-only hints" "true,false,true" "$(jq -r '[.result.tools[].annotations.readOnlyHint] | map(tostring) | join(",")' "$B")"
 
+# --- MCP session id + per-request audit (measurement, item #230 phase 1) -------------------------
+sha8() { printf '%s' "$1" | sha256sum | cut -c1-8; }
+AUDF="$CREDO_REMOTE_BRIDGE_DIR/audit.log"
+H="$TMP/hdr"
+check "initialize with clientInfo" 200 "$(mreq "$B" -D "$H" -H "Authorization: Bearer $ACC1" \
+    -H 'Content-Type: application/json' -H 'X-OpenAI-Probe: hdrvalue-zz91' \
+    -d '{"jsonrpc":"2.0","id":11,"method":"initialize","params":{"protocolVersion":"2025-06-18","clientInfo":{"name":"acme-client-with-a-very-long-name-0123456789abcdef","version":"1.2.3"}}}' \
+    "$U/mcp")"
+MSID="$(tr -d '\r' < "$H" | awk -F': ' 'tolower($1) == "mcp-session-id" { print $2 }')"
+check "initialize returns Mcp-Session-Id (128 bit, url-safe)" 1 \
+    "$(printf '%s' "$MSID" | grep -cE '^[A-Za-z0-9_-]{22,}$')"
+mreq "$B" -D "$H.2" -H "Authorization: Bearer $ACC1" \
+    -d '{"jsonrpc":"2.0","id":12,"method":"initialize","params":{}}' "$U/mcp" >/dev/null
+MSID2="$(tr -d '\r' < "$H.2" | awk -F': ' 'tolower($1) == "mcp-session-id" { print $2 }')"
+check "every initialize gets a fresh session id" 1 "$([ -n "$MSID2" ] && [ "$MSID2" != "$MSID" ] && echo 1)"
+IL="$(grep '"method": "initialize"' "$AUDF" | grep '"mcp_session_issued"' | grep acme-client | tail -n 1)"
+check "audit initialize client_info name cut to 40" "acme-client-with-a-very-long-name-012345" \
+    "$(printf '%s' "$IL" | jq -r .client_info.name)"
+check "audit initialize client_info version" "1.2.3" "$(printf '%s' "$IL" | jq -r .client_info.version)"
+check "audit initialize protocol_version" "2025-06-18" "$(printf '%s' "$IL" | jq -r .protocol_version)"
+check "audit initialize without presented session" "none" "$(printf '%s' "$IL" | jq -r .mcp_session)"
+check "audit initialize issued session hash" "$(sha8 "$MSID")" "$(printf '%s' "$IL" | jq -r .mcp_session_issued)"
+check "audit header names (names only)" '["x-openai-probe"]' "$(printf '%s' "$IL" | jq -c .openai_headers)"
+hasnt "audit has no header value" "hdrvalue-zz91" "$(cat "$AUDF")"
+hasnt "audit has no raw session id" "$MSID" "$(cat "$AUDF")"
+
+META='{"openai/subject":"raw-meta-subject-q7","openai/userLocation":{"city":"raw-meta-city-q7"},"progressToken":5}'
+check "tools/call with session header and _meta" 200 "$(mreq "$B" -H "Authorization: Bearer $ACC1" \
+    -H 'Content-Type: application/json' -H "Mcp-Session-Id: $MSID" \
+    -d "{\"jsonrpc\":\"2.0\",\"id\":14,\"method\":\"tools/call\",\"params\":{\"name\":\"list_sessions\",\"arguments\":{},\"_meta\":$META}}" \
+    "$U/mcp")"
+check "tools/call with session header answers" "$SID" "$(jq -r '.result.structuredContent.sessions[0].session_id' "$B")"
+CL="$(grep '"mcp_call"' "$AUDF" | grep '"meta_keys"' | tail -n 1)"
+check "audit call presented session hash" "$(sha8 "$MSID")" "$(printf '%s' "$CL" | jq -r .mcp_session)"
+check "audit call session header present" true "$(printf '%s' "$CL" | jq -r .mcp_session_header)"
+check "audit call session known" true "$(printf '%s' "$CL" | jq -r .mcp_session_known)"
+check "audit call meta keys sorted" '["openai/subject","openai/userLocation","progressToken"]' \
+    "$(printf '%s' "$CL" | jq -c .meta_keys)"
+check "audit call meta string value hashed" "$(sha8 raw-meta-subject-q7)" \
+    "$(printf '%s' "$CL" | jq -r '.meta_hashes["openai/subject"]')"
+check "audit call meta object value hashed" 1 \
+    "$(printf '%s' "$CL" | jq -r '.meta_hashes["openai/userLocation"]' | grep -cE '^[0-9a-f]{8}$')"
+check "audit call tool name kept" "list_sessions" "$(printf '%s' "$CL" | jq -r .tool)"
+hasnt "audit has no raw _meta string value" "raw-meta-subject-q7" "$(cat "$AUDF")"
+hasnt "audit has no raw _meta object value" "raw-meta-city-q7" "$(cat "$AUDF")"
+
+check "unknown session id still accepted" 200 "$(mreq "$B" -H "Authorization: Bearer $ACC1" \
+    -H 'Content-Type: application/json' -H 'Mcp-Session-Id: not-a-known-session-id' \
+    -d '{"jsonrpc":"2.0","id":15,"method":"tools/list"}' "$U/mcp")"
+UL="$(grep '"method": "tools/list"' "$AUDF" | tail -n 1)"
+check "audit unknown session hash" "$(sha8 not-a-known-session-id)" "$(printf '%s' "$UL" | jq -r .mcp_session)"
+check "audit unknown session not known" false "$(printf '%s' "$UL" | jq -r .mcp_session_known)"
+check "call without session header works" "$SID" "$(call "$ACC1" list_sessions '{}' | jq -r '.sessions[0].session_id')"
+NL="$(grep '"mcp_call"' "$AUDF" | tail -n 1)"
+check "audit no session header -> none" "none" "$(printf '%s' "$NL" | jq -r .mcp_session)"
+check "audit no session header flag" false "$(printf '%s' "$NL" | jq -r .mcp_session_header)"
+check "audit no _meta -> no meta_keys" null "$(printf '%s' "$NL" | jq -r .meta_keys)"
+
 LS="$(call "$ACC1" list_sessions '{}')"
 NAME="$(printf '%s' "$LS" | jq -r '.sessions[0].name')"
 check "list_sessions relay name" '`Claude Code`--`box-1`--`'"$(id -un)"'`--`.claude`--`acme-task`+a-1-2-3-cc' "$NAME"
