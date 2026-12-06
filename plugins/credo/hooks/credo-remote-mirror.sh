@@ -481,7 +481,8 @@ owner_present() {
 # where the bridge serves it through wait_replies. The id is removed from pending, so a turn
 # is captured once. A forged marker without a pending id is ignored, and so is a bridge
 # message injected mid-turn (only a turn the bridge message started is captured). Anything
-# shaped like a pairing code (XXXX-XXXX-XXXX-XXXX) is masked before it leaves.
+# shaped like a pairing code (XXXX-XXXX-XXXX-XXXX) is masked before it leaves. The registered
+# peer names the bridge lists in known-names.json stay readable (#233, bridge_known_names).
 # Newer Claude Code writes the delivered prompt to the transcript with the line "Another Claude
 # session sent a message:" before the envelope; exactly that optional line is accepted (#228).
 # The entry itself is isMeta: true with origin.kind "peer" (origin.body = envelope body); such
@@ -540,6 +541,28 @@ bridge_dbg() {
     return 0
 }
 
+# bridge_known_names: KNOWN_JSON (canonical names of the registered remote conversations
+# and full names of the exposed sessions) and DISPLAY_JSON (their own display names) from
+# the bridge's known-names.json cache (written by the bridge whenever the registry or the
+# session list changes), with one jq read, for the redact filter: an automatic reply keeps
+# exactly the names `post` keeps (#233). Fails safe: a missing, oversized or broken file
+# gives two empty lists, which is the filter's plain behaviour.
+bridge_known_names() {
+    local f="$BRIDGE_DIR/known-names.json" lines
+    KNOWN_JSON='[]' DISPLAY_JSON='[]'
+    [ -f "$f" ] && [ ! -L "$f" ] || return 0
+    [ "$(wc -c < "$f" 2>/dev/null || echo 0)" -le 1048576 ] 2>/dev/null || return 0
+    lines="$(jq -r 'if type == "object" then
+            ([.canonical, .sessions] | map(arrays[]) | map(strings) | tojson),
+            ([.display] | map(arrays[]) | map(strings) | tojson)
+        else empty end' "$f" 2>/dev/null)" || return 0
+    case "$lines" in
+        "["*"
+["*) KNOWN_JSON="${lines%%$'\n'*}"; DISPLAY_JSON="${lines#*$'\n'}" ;;
+    esac
+    return 0
+}
+
 bridge_capture() {
     local pend="$BRIDGE_DIR/pending/$SID" tpath sum id text out f last has_last=false reason
     [ -s "$pend" ] || { bridge_dbg no-pending; return 0; }
@@ -560,11 +583,13 @@ bridge_capture() {
     text="$last"
     [ "$has_last" = true ] || text="$(printf '%s' "$sum" | jq -c '.text // ""' 2>/dev/null)"
     [ -n "$text" ] && [ "$text" != '""' ] || { bridge_dbg "no-text $id"; return 0; }
+    bridge_known_names
     out="$(jq -n -c --arg s "$SID" --arg id "$id" --argjson text "$text" \
         --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
         '{event: {type: "bridge_reply", session_id: $s, chat_id: $id, ts: $t,
                   text: ($text | gsub("[0-9A-Z]{4}(-[0-9A-Z]{4}){3}"; "***"))}}' 2>/dev/null \
-        | jq -c -f "$HOOK_DIR/credo-remote-mirror-redact.jq" 2>/dev/null)"
+        | jq -c --argjson known "$KNOWN_JSON" --argjson known_display "$DISPLAY_JSON" \
+            -f "$HOOK_DIR/credo-remote-mirror-redact.jq" 2>/dev/null)"
     [ -n "$out" ] || { bridge_dbg "redact-failed $id"; return 0; }
     mkdir -p "$BRIDGE_DIR/inbox" 2>/dev/null || { bridge_dbg "write-failed $id"; return 0; }
     f="$BRIDGE_DIR/inbox/$(date +%s%N)-$id.json"
