@@ -604,6 +604,11 @@ has "mailbox down: post says the mailbox is not reachable" "not reachable" "$OUT
 hasnt "mailbox down: post never claims delivered" "delivered to" "$OUT"
 check "mailbox down: the post waits in the pc queue" 1 \
     "$(jq '[.outbox[] | select(.type == "post" and (.text | contains("mailbox is down")))] | length' "$PCST/fed-pc.json")"
+# the waiting post survives a restart of the pc bridge too
+kill "$PCPID"; wait "$PCPID" 2>/dev/null
+start_pc
+check "pc restart: the post still waits in the pc queue" 1 \
+    "$(jq '[.outbox[] | select(.type == "post" and (.text | contains("mailbox is down")))] | length' "$PCST/fed-pc.json")"
 start_mailbox
 check "mailbox back: the queued post reaches alpha" 1 "$([ -n "$(alpha_post "posted while the mailbox is down")" ] && echo 1)"
 sleep 2
@@ -815,6 +820,8 @@ print("relay_left_queue=%s" % all(e["fid"] != "bbbbbbbbbbbbbbb1" for e in br.fed
 # older mailbox, crosses defanged and unstamped, and its outcome is recorded per post id
 S1 = "aaaaaaaa-1111-2222-3333-cccccccccccc"
 br.fed.pushed_seq = br.replies.seq   # the big replies above are not part of this check
+notes = []
+br.notify_session = lambda sid, text: notes.append((sid, text)) or True
 br.fed.mb_posts = False
 br.fed.queue_post(S1, "abcdef12", "p1 " + b.STAMP_BEGIN, "message", None, "d000000000000001")
 print("post_status_queued=%s" % br.fed.posts.get("d000000000000001"))
@@ -837,7 +844,7 @@ req, top, ids = br.fed.build()
 br.fed.apply({"node": "mailbox", "dropped": ["d000000000000002"]}, top, ids)
 print("post_dropped=%s" % br.fed.posts.get("d000000000000002"))
 br.fed.queue_post(S1, "abcdef12", "p3", "message", None, "d000000000000003")
-b.FED_QUEUE_MAX = len(br.fed.outbox)
+b.FED_QUEUE_MAX = sum(1 for e in br.fed.outbox if e.get("type") == "post")
 print("post_full=%s,%s" % (br.fed.queue_post(S1, "abcdef12", "p4", "message", None,
                                              "d000000000000004"),
                            br.fed.posts.get("d000000000000004")))
@@ -860,6 +867,116 @@ open(b.sp("inbox", "6.json"), "w").write(
     '{"session_id": "%s", "text": "bad", "to_fed_peer": "ABC", "post_id": "d0000000000000a2"}' % S1)
 br.replies.ingest()
 print("ingest_post_bad_handle=%s" % all(e["fid"] != "d0000000000000a2" for e in br.fed.outbox))
+import time
+# audit M5: the expired post above (queued long ago) gave its session one notice
+print("notice_expired=%s" % (len(notes) == 1 and notes[0][0] == S1
+                             and "not delivered" in notes[0][1]))
+# audit M2: a sync that finishes before queue_post returns keeps its final outcome
+br.fed.outbox = []
+br.fed.mb_posts = True
+
+
+class InstantSync(object):
+    def set(self):
+        br.fed.post_status("d0000000000000b1", "delivered")
+    def wait(self, t):
+        return False
+    def clear(self):
+        pass
+
+
+real_kick = br.fed.kick_ev
+br.fed.kick_ev = InstantSync()
+br.fed.queue_post(S1, "abcdef12", "race", "message", None, "d0000000000000b1")
+br.fed.kick_ev = real_kick
+br.fed.post_status("d0000000000000b1", "queued")
+print("post_race=%s" % br.fed.posts.get("d0000000000000b1"))
+# audit M4: posts held back for an older mailbox never block the chat-to-chat relays
+br.fed.outbox = []
+br.fed.mb_posts = False
+b.FED_QUEUE_MAX = 2
+for k in range(2):
+    br.fed.queue_post(S1, "abcdef12", "held", "message", None, "d0000000000000c%d" % k)
+print("relay_not_blocked=%s,%s" % (
+    br.fed.queue({"type": "peer", "fid": "d0000000000000c9", "to_handle": "abcdef12",
+                  "text": "relay", "from": frm}) is not None,
+    br.fed.queue_post(S1, "abcdef12", "held 3", "message", None, "d0000000000000c3")))
+b.FED_QUEUE_MAX = 200
+# audit N8: the post text is capped on the pc before it is queued
+br.fed.outbox = []
+br.fed.queue_post(S1, "abcdef12", "x" * (b.MAX_REPLY + 50), "message", None, "d0000000000000d1")
+print("post_capped=%s" % (len(br.fed.outbox[-1]["text"]) == b.MAX_REPLY))
+# audit M3 (pc side): a pending id stays queued, a repeated drop is reported as dropped,
+# the session of a post dropped after `post` stopped waiting gets one notice
+br.fed.outbox = []
+br.fed.mb_posts = True
+del notes[:]
+br.fed.queue_post(S1, "abcdef12", "pend", "message", None, "d0000000000000e1")
+req, top, ids = br.fed.build()
+br.fed.apply({"node": "mailbox", "dropped": [], "pending": ["d0000000000000e1"]}, top, ids)
+print("pending_kept=%s,%s" % (any(e["fid"] == "d0000000000000e1" for e in br.fed.outbox),
+                              br.fed.posts.get("d0000000000000e1")))
+br.fed.outbox[-1]["t"] = time.time() - 600
+req, top, ids = br.fed.build()
+br.fed.apply({"node": "mailbox", "dropped": ["d0000000000000e1"], "pending": []}, top, ids)
+print("pending_then_dropped=%s,%s" % (br.fed.posts.get("d0000000000000e1"),
+                                      len(notes) == 1 and "not delivered" in notes[0][1]))
+br.fed.queue_post(S1, "abcdef12", "fresh drop", "message", None, "d0000000000000e2")
+req, top, ids = br.fed.build()
+br.fed.apply({"node": "mailbox", "dropped": ["d0000000000000e2"]}, top, ids)
+print("fresh_drop_no_notice=%s" % (len(notes) == 1))
+# an older mailbox (no dropped list) after posts were sent: the post stays queued here
+br.fed.queue_post(S1, "abcdef12", "rollback", "message", None, "d0000000000000e3")
+req, top, ids = br.fed.build()
+br.fed.apply({"node": "mailbox"}, top, ids)
+print("older_answer_keeps_post=%s,%s,%s" % (
+    any(e["fid"] == "d0000000000000e3" for e in br.fed.outbox),
+    br.fed.posts.get("d0000000000000e3"), br.fed.mb_posts))
+# audit M6: an epoch reset does not lose a waiting post
+br.fed.outbox = []
+br.fed.mb_posts = True
+br.fed.epoch, br.fed.mailbox_seq = "c" * 16, 40
+br.fed.queue_post(S1, "abcdef12", "epoch", "message", None, "d0000000000000f1")
+req, top, ids = br.fed.build()
+br.fed.apply({"node": "mailbox", "epoch": "d" * 16, "dropped": []}, top, ids)
+print("epoch_post=%s,%s,%d" % (br.fed.posts.get("d0000000000000f1"),
+                               br.fed.epoch == "d" * 16, br.fed.mailbox_seq))
+# audit N7: the older-mailbox hint only after an answer without the capability
+b.daemon_record = lambda: {"pid": os.getpid()}
+os.environ["CREDO_REMOTE_BRIDGE_POST_WAIT"] = "0"
+br.fed.posts["d0000000000000f2"] = "queued"
+br.fed.fails = 0
+peer = {"name": "Alpha-x", "handle": "abcdef12"}
+import io, contextlib
+for mp in (None, False):
+    br.fed.mb_posts = mp
+    br.fed._save()
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        b.report_fed_post(peer, "d0000000000000f2")
+    o = buf.getvalue()
+    print("older_hint_%s=%s" % (mp, "older credo" in o and "docker compose up -d --build" in o
+                                and "copy the folder" in o))
+# audit M6: two mailbox chats with the same name are ambiguous
+br.fed.peers = {"t": time.time(), "rows": [
+    dict(frm, handle="aaaa0001", name="`ChatGPT`--`chat`--`Twin`+aaaa", display_name="Twin"),
+    dict(frm, handle="aaaa0002", name="`ChatGPT`--`chat`--`Twin`+aaaa2", display_name="Twin")]}
+br.fed._save()
+b.write_json(b.sp("fed-link.json"), {"url": "http://127.0.0.1:9"})
+b.write_private(b.sp("fed-secret"), "a" * 64 + "\n")
+import argparse
+ns = argparse.Namespace(to="twin", session=S1, kind=None, in_reply_to=None, text=["hi"])
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    rc = b.run_post(ns)
+print("mailbox_twins=%s,%s" % (rc, "ambiguous on the mailbox" in buf.getvalue()))
+ns.to = "aaaa0002"
+with contextlib.redirect_stdout(io.StringIO()):
+    rc = b.run_post(ns)
+print("mailbox_twin_by_handle=%s" % rc)
+os.environ.pop("CREDO_REMOTE_BRIDGE_POST_WAIT")
+# audit M5: the notice really reaches the session (peer envelope, no message marker)
+print("notice_real=%s" % b.Bridge.notify_session(br, S1, "credo remote bridge notice: test 234"))
 # NITs: GitHub API base and wake.json validation
 os.environ["CREDO_REMOTE_BRIDGE_GITHUB_API"] = "http://evil.example.com"
 g1 = b.github_api()
@@ -911,6 +1028,19 @@ resp = mf.exchange({"node": "pc", "since": 0, "epoch": mf.epoch,
                     "items": [dict(P, fid="e000000000000009", to_handle="00000000"),
                               dict(P, fid="e00000000000000a")]}, 0)
 print("mb_dropped=[%s]" % ",".join(resp.get("dropped") or []))
+# audit M3 (mailbox side): a repeated send gets the first outcome again, never "applied";
+# an id a concurrent call is still applying comes back as pending
+resp = mf.exchange({"node": "pc", "since": 0, "epoch": mf.epoch,
+                    "items": [dict(P, fid="e000000000000009", to_handle="00000000"),
+                              dict(P, fid="e00000000000000a")]}, 0)
+print("mb_repeat_dropped=[%s]" % ",".join(resp.get("dropped") or []))
+mf.seen.append("e00000000000000b")
+mf.applying.add("e00000000000000b")
+resp = mf.exchange({"node": "pc", "since": 0, "epoch": mf.epoch,
+                    "items": [dict(P, fid="e00000000000000b")]}, 0)
+print("mb_repeat_pending=[%s]" % ",".join(resp.get("pending") or []))
+print("mb_failed_saved=%s" % ("e000000000000009" in
+                              b.read_json(b.sp("fed-mailbox.json"))["failed"]))
 EOF
 U="$(CREDO_REMOTE_BRIDGE_DIR="$TMP/unit" CREDO_REMOTE_BRIDGE_CONFIG_JSON='{"sessions": "all"}' \
     python3 "$TMP/unit.py" "$BRIDGE" 2>"$TMP/unit.err")"
@@ -928,9 +1058,17 @@ for want in dedupe=1 via=mailbox mailbox_seq=2 stamp_for_mailbox=False pushed=1 
         post_dropped=dropped post_full=None,full post_expired=expired,True post_saved=delivered \
         ingest_post=True ingest_post_bad_handle=True \
         mb_post_applied=True mb_post_unknown=False mb_post_bad_session=False mb_post_empty=False \
-        mb_post_ack_kind=message "mb_dropped=[e000000000000009]"; do
+        mb_post_ack_kind=message "mb_dropped=[e000000000000009]" \
+        notice_expired=True post_race=delivered relay_not_blocked=True,None post_capped=True \
+        pending_kept=True,queued pending_then_dropped=dropped,True fresh_drop_no_notice=True \
+        older_answer_keeps_post=True,queued,False epoch_post=delivered,True,0 \
+        older_hint_None=False older_hint_False=True mailbox_twins=2,True mailbox_twin_by_handle=0 \
+        notice_real=True "mb_repeat_dropped=[e000000000000009]" "mb_repeat_pending=[e00000000000000b]" \
+        mb_failed_saved=True; do
     has "unit $want" "$want" "$U"
 done
+has "notice reaches the posting session" "credo remote bridge notice: test 234" "$(cat "$FRAMES")"
+hasnt "notice carries no message marker" "[credo-bridge" "$(grep "test 234" "$FRAMES")"
 [ -s "$TMP/unit.err" ] && { echo "unit stderr:"; head -n 20 "$TMP/unit.err"; }
 
 echo "test-credo-remote-bridge-mailbox: $pass passed, $fail failed"

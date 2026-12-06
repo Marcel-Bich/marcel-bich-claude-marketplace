@@ -2662,6 +2662,26 @@ class Bridge(object):
             log("send to lan mirror failed: %s" % type(exc).__name__)
             return False
 
+    def notify_session(self, sid, text):
+        """A notice from the bridge itself into one exposed session (local or LAN mirror),
+        through the same peer envelope as delivered messages but without a message marker,
+        so no reply is captured or sent anywhere. True when delivered."""
+        rows = [r for r in exposed_sessions() if r["session"] == sid]
+        if not rows:
+            return False
+        pl = peerlan()
+        if pl.body_has_envelope_delim(text):
+            return False
+        if rows[0]["kind"] == "local":
+            return bool(pl.deliver_local(profiles.sessions_dirs(), sid, "credo remote bridge",
+                                         text, None))
+        try:
+            pl.inject(rows[0]["socket"], "credo remote bridge", text, None, target=sid)
+            return True
+        except Exception as exc:
+            log("notice to lan mirror failed: %s" % type(exc).__name__)
+            return False
+
     def queue_for_pc(self, who, row, msg_id, text):
         """Mailbox: a message for one of the pc's sessions waits in the federation queue
         until the pc fetches and delivers it (owner decision D3: queue, never reject)."""
@@ -3746,7 +3766,8 @@ def housekeeping_loop(srv):
 #             items: [{fid, type: "reply", in_reply_to, kind, session, text, at}
 #                     | {fid, type: "peer", to_handle, from: {...}, text}
 #                     | {fid, type: "post", to_handle, session, kind, at, text}]}
-#   response {node: "mailbox", seq, applied, dropped: [fid of items not applied], peers,
+#   response {node: "mailbox", seq, applied, dropped: [fid of items not applied, also for a
+#             repeated send], pending: [repeated fid still being applied], peers,
 #             messages: [{seq, fid, type: "session", session, text, from}
 #                        | {seq, fid, type: "peer", to_handle, text, from}]}
 # The mailbox drops messages with seq <= since (the pc has them) and ignores item fids it
@@ -4010,6 +4031,10 @@ class MailboxFed(object):
         self.seq = int(d.get("seq") or 0)
         self.outbox = [e for e in d.get("outbox") or [] if isinstance(e, dict) and "seq" in e]
         self.seen = [x for x in d.get("seen") or [] if isinstance(x, str)]
+        # ids of seen items that could not be applied (reported again for a repeated send)
+        # and ids a concurrent call is applying right now (in memory only)
+        self.failed = [x for x in d.get("failed") or [] if isinstance(x, str)]
+        self.applying = set()
         self.sessions = d.get("sessions") if isinstance(d.get("sessions"), dict) else {}
         self.peers = d.get("peers") if isinstance(d.get("peers"), dict) else {}
         self.last_sync = float(d.get("last_sync") or 0)
@@ -4023,7 +4048,8 @@ class MailboxFed(object):
     def _save(self):
         write_json(sp("fed-mailbox.json"), {
             "epoch": self.epoch, "seq": self.seq, "outbox": self.outbox,
-            "seen": self.seen[-FED_SEEN_KEEP:], "sessions": self.sessions,
+            "seen": self.seen[-FED_SEEN_KEEP:], "failed": self.failed[-FED_SEEN_KEEP:],
+            "sessions": self.sessions,
             "peers": self.peers, "last_sync": self.last_sync})
 
     def on_added(self, item):
@@ -4097,26 +4123,40 @@ class MailboxFed(object):
             if isinstance(req.get("peers"), list):
                 rows = [fed_clean_peer(x) for x in req["peers"][:FED_ROWS_MAX]]
                 self.peers = {"t": now, "rows": [r for r in rows if r]}
+            dropped = []   # item ids that could not be applied (now or when first sent)
+            pending = []   # repeated ids a concurrent call is still applying
             for it in items[:FED_BATCH]:
                 fid = it.get("fid") if isinstance(it, dict) else None
-                if not isinstance(fid, str) or not FED_ID_RE.match(fid) or fid in self.seen:
+                if not isinstance(fid, str) or not FED_ID_RE.match(fid):
+                    continue
+                if fid in self.seen:
+                    # a repeated send (concurrent calls, or a lost answer): the outcome of
+                    # the first one, never a fresh "applied"
+                    if fid in self.applying:
+                        pending.append(fid)
+                    elif fid in self.failed:
+                        dropped.append(fid)
                     continue
                 self.seen.append(fid)
+                self.applying.add(fid)
                 fresh.append(it)
             self.seen = self.seen[-FED_SEEN_KEEP:]
             self._save()
         applied = 0
-        dropped = []   # fresh item ids that could not be applied (the pc reports them)
         for it in fresh:
             try:
                 ok = self.apply(it)
             except Exception as exc:
                 log("fed apply failed: %s" % type(exc).__name__)
                 ok = False
-            if ok:
-                applied += 1
-            else:
-                dropped.append(it["fid"])
+            with self.cond:
+                if ok:
+                    applied += 1
+                else:
+                    dropped.append(it["fid"])
+                    self.failed = (self.failed + [it["fid"]])[-FED_SEEN_KEEP:]
+                    self._save()
+                self.applying.discard(it["fid"])
         deadline = time.time() + wait
         with self.cond:
             while not any(e["seq"] > since for e in self.outbox) and not self.bridge.stop.is_set():
@@ -4128,7 +4168,7 @@ class MailboxFed(object):
             self.last_sync = time.time()
         keys = ("seq", "fid", "type", "session", "to_handle", "text", "from")
         resp = {"node": "mailbox", "version": VERSION, "epoch": self.epoch, "seq": self.seq,
-                "applied": applied, "dropped": dropped,
+                "applied": applied, "dropped": dropped, "pending": pending,
                 "peers": fed_trim_rows(fed_local_peers(self.bridge)), "messages": []}
         out = [{k: e[k] for k in keys if k in e} for e in msgs]
         for m in out:
@@ -4214,6 +4254,7 @@ def fed_post(url, secret, obj, timeout):
 
 
 POST_KEYS = ("fid", "type", "to_handle", "from", "session", "kind", "at")
+POST_FINAL = ("delivered", "dropped", "full", "expired")
 
 
 class PcFed(object):
@@ -4243,7 +4284,10 @@ class PcFed(object):
         # full | expired (read by `post`), and whether the mailbox takes them (it says so
         # with the dropped list in its answer; an older mailbox would drop them silently)
         self.posts = d.get("posts") if isinstance(d.get("posts"), dict) else {}
-        self.mb_posts = d.get("mailbox_posts") is True
+        # True: the mailbox takes posts; False: it answered without saying so (older
+        # credo); None: no answer since the link yet
+        mp = d.get("mailbox_posts")
+        self.mb_posts = mp if mp in (True, False) else None
         if not d:
             self._save()   # fixes the start of what is pushed (nothing older)
 
@@ -4260,7 +4304,7 @@ class PcFed(object):
         with self.lock:
             if url != self.url:
                 self.url, self.epoch, self.mailbox_seq = url, None, 0
-                self.peers, self.mb_posts = {}, False
+                self.peers, self.mb_posts = {}, None
                 self._save()
 
     def linked(self):
@@ -4285,36 +4329,71 @@ class PcFed(object):
             return []
         return [fed_peer_out(p, "mailbox") for p in snap.get("rows") or []]
 
-    def queue(self, entry):
+    def queue(self, entry, post_fid=None):
+        """Store one item for the mailbox; None when its queue is full. Session posts and
+        chat-to-chat relays have a cap of queue_max each, so posts held back for an older
+        mailbox never block the relays. post_fid: the post's outcome "queued" is recorded
+        under the same lock, before any sync can deliver it."""
+        post = entry.get("type") == "post"
         with self.lock:
-            if len(self.outbox) >= fed_queue_max():
+            if sum(1 for e in self.outbox if (e.get("type") == "post") == post) \
+                    >= fed_queue_max():
                 return None
             entry = dict(entry, t=time.time())
             self.outbox.append(entry)
+            if post_fid:
+                self._set_status(post_fid, "queued")
             self._save()
         self.kick_ev.set()
         return entry
 
+    def _set_status(self, fid, status):
+        """(lock held) Record a post outcome; a final one is never turned back into
+        queued. The newest FED_POSTS_KEEP are kept."""
+        if status == "queued" and self.posts.get(fid) in POST_FINAL:
+            return
+        self.posts.pop(fid, None)
+        self.posts[fid] = status
+        while len(self.posts) > FED_POSTS_KEEP:
+            self.posts.pop(next(iter(self.posts)))
+
     def post_status(self, fid, status):
-        """Record the outcome of a session post (the newest FED_POSTS_KEEP are kept)."""
         with self.lock:
-            self.posts.pop(fid, None)
-            self.posts[fid] = status
-            while len(self.posts) > FED_POSTS_KEEP:
-                self.posts.pop(next(iter(self.posts)))
+            self._set_status(fid, status)
             self._save()
 
     def queue_post(self, session, handle, text, kind, at, fid):
-        """A session's post for a chat on the mailbox (item #234): it waits in the same
-        bounded queue as the chat-to-chat relays (queue_max, queue_ttl_hours) and crosses
+        """A session's post for a chat on the mailbox (item #234): it waits in the pc's
+        federation queue (own cap queue_max, lifetime queue_ttl_hours) and crosses
         defanged and unstamped. None when the queue is full."""
         entry = self.queue({"type": "post", "fid": fid, "to_handle": handle,
                             "session": session, "kind": kind, "at": at,
-                            "text": mask_pair_codes(text)})
-        self.post_status(fid, "queued" if entry else "full")
+                            "text": mask_pair_codes(text)[:MAX_REPLY]}, post_fid=fid)
+        if entry is None:
+            self.post_status(fid, "full")
         audit("post_fed_peer", session=session[:8], target=handle, length=len(text),
               queued=entry is not None)
         return entry
+
+    def post_failed(self, entries, why):
+        """A post that ends undelivered after `post` stopped waiting for it: one notice
+        into the posting session (it was told the post is queued)."""
+        for e in entries:
+            if time.time() - float(e.get("t") or 0) < POST_WAIT + 5:
+                continue   # `post` is still waiting and reports it itself
+            h = e.get("to_handle")
+            with self.lock:
+                rows = list((self.peers or {}).get("rows") or [])
+            name = next((p.get("name") for p in rows if isinstance(p, dict)
+                         and p.get("handle") == h), None) or "handle %s" % h
+            try:
+                self.bridge.notify_session(
+                    e.get("session") or "",
+                    "credo remote bridge notice: your post to the mailbox chat %s (posted %s) "
+                    "was not delivered: %s. Nothing reached the chat; post it again if it is "
+                    "still needed." % (name, e.get("at") or "earlier", why))
+            except Exception as exc:
+                log("post notice failed: %s" % type(exc).__name__)
 
     def build(self):
         """(request, highest reply seq covered, relay fids sent). Batches are limited by
@@ -4341,7 +4420,7 @@ class PcFed(object):
                 self._save()
             # session posts wait until the mailbox has said it takes them (an older one
             # would drop them)
-            ready = [e for e in self.outbox if e.get("type") != "post" or self.mb_posts]
+            ready = [e for e in self.outbox if e.get("type") != "post" or self.mb_posts is True]
             waiting = [dict({k: e[k] for k in POST_KEYS if e.get(k) is not None},
                             text=defang(e["text"])) for e in ready[:FED_BATCH]]
             since, epoch = self.mailbox_seq, self.epoch
@@ -4350,6 +4429,8 @@ class PcFed(object):
                 self.post_status(e.get("fid"), "expired")
                 log("federation: a session post to a mailbox chat expired undelivered")
             fed_expired_error(self.bridge, e, "the mailbox")
+        self.post_failed([e for e in old if e.get("type") == "post"],
+                         "the mailbox was not reachable within %d h" % fed_queue_ttl_hours())
         sessions = [{"name": s["name"], "session": s["session"], "status": s["status"],
                      "caption": s.get("caption") or "",
                      "machine": "this" if s["kind"] == "local" else "lan"}
@@ -4392,14 +4473,26 @@ class PcFed(object):
                     audit("fed_epoch_changed")
                 self.epoch, self.mailbox_seq = ep, 0
             self.pushed_seq = max(self.pushed_seq, top)
-            sent = [e["fid"] for e in self.outbox
-                    if e.get("fid") in relay_ids and e.get("type") == "post"]
-            self.outbox = [e for e in self.outbox if e.get("fid") not in relay_ids]
+            # pending: the mailbox is still applying that id for a concurrent call; it stays
+            # here and its outcome comes with a later answer (never guessed)
+            pending = resp.get("pending") if isinstance(resp.get("pending"), list) else []
+            done = set(relay_ids) - set(pending)
+            sent = [e for e in self.outbox if e.get("fid") in done and e.get("type") == "post"]
             dropped = resp.get("dropped")
+            if not isinstance(dropped, list):
+                # no outcome reported (an older mailbox): a sent post stays queued here
+                done -= set(e["fid"] for e in sent)
+            self.outbox = [e for e in self.outbox if e.get("fid") not in done]
+            failed = []
             if isinstance(dropped, list):
                 self.mb_posts = True
-                for fid in sent:
-                    self.post_status(fid, "dropped" if fid in dropped else "delivered")
+                for e in sent:
+                    lost = e["fid"] in dropped
+                    self._set_status(e["fid"], "dropped" if lost else "delivered")
+                    if lost:
+                        failed.append(e)
+            else:
+                self.mb_posts = False   # an older mailbox: posts stay held back
             if isinstance(resp.get("peers"), list):
                 rows = [fed_clean_peer(x) for x in resp["peers"][:FED_ROWS_MAX]]
                 self.peers = {"t": now, "rows": [p for p in rows if p]}
@@ -4407,6 +4500,7 @@ class PcFed(object):
                 log("federation: mailbox reachable again")
             self.last_ok, self.fails, self.last_error = now, 0, ""
             self._save()
+        self.post_failed(failed, "the mailbox does not know that chat any more")
         save_known_names(self.bridge.identities, None, self.peer_rows())
         msgs = resp.get("messages") if isinstance(resp.get("messages"), list) else []
         for m in msgs[:FED_BATCH]:
@@ -5543,10 +5637,12 @@ def report_fed_post(fpeer, post_id):
     if status == "queued" and d.get("fails"):
         print("post: queued on the pc for %s: the mailbox is not reachable right now; it is "
               "delivered on the next successful sync (waits up to %d h)" % (name, ttl))
-    elif status == "queued" and d.get("mailbox_posts") is not True:
-        print("post: queued on the pc for %s: the mailbox has not confirmed that it takes "
-              "session posts (an older credo there needs an update: mailbox-setup --force); "
-              "it waits up to %d h" % (name, ttl))
+    elif status == "queued" and d.get("mailbox_posts") is False:
+        # only after a mailbox answer without the capability, never right after a link
+        print("post: queued on the pc for %s: the mailbox runs an older credo that cannot "
+              "take session posts; update it: mailbox-setup <folder> --force on the pc, copy "
+              "the folder to the device again and rebuild there (docker compose up -d "
+              "--build). The post waits up to %d h" % (name, ttl))
     else:
         print("post: queued for %s; the bridge has not confirmed the delivery yet (it sends "
               "it on the next sync, waits up to %d h)" % (name, ttl))

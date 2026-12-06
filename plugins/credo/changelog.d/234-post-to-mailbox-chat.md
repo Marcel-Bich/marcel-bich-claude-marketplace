@@ -11,8 +11,12 @@ bump: patch
   `wait_replies`, never stamped and with stamp marker lines defanged. `post` says honestly
   whether it was delivered, queued on the pc (mailbox unreachable or bridge not running)
   or refused; a name both sides carry is refused as ambiguous
-- The mailbox reports item ids it could not apply (`dropped` in the sync answer); the pc
-  holds session posts back from a mailbox that does not report them (older credo)
+- The mailbox reports item ids it could not apply (`dropped` in the sync answer, also
+  again for a repeated send, and `pending` while a concurrent call still applies one);
+  the pc holds session posts back from a mailbox that does not report them (older credo)
+  and keeps them under a cap of their own, so they never block chat-to-chat relays
+- A post that ends undelivered after `post` stopped waiting gives the posting session one
+  notice
 
 ### Fixed
 

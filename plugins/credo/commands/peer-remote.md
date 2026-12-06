@@ -576,18 +576,25 @@ Federation (when the pc bridge is linked and both run):
   mailbox chats the pc bridge last heard of (kept for the queue lifetime, so it resolves
   while the mailbox is down too). A configured agent name still wins; a name that a chat
   on the pc and a chat on the mailbox both carry (or several mailbox chats) is refused as
-  ambiguous - use the handle. The post is masked like any post, waits in the pc bridge's
-  federation queue (the same `queue_max` and `queue_ttl_hours` as the mailbox queue),
-  crosses on the next sync and lands only in that chat's `wait_replies` (`session_id` of
-  the sender, `via: pc`). It is never stamped (a signed order never leaves the pc) and
-  stamp marker lines are defanged. `post` waits a few seconds for the outcome and says it
-  honestly: `delivered to <name> through the mailbox`, `queued on the pc` (mailbox not
-  reachable right now, delivered on the next successful sync), `queued ... the bridge is
-  not running` (sent once it runs), or refused (`not queued` when the queue is full, `not
-  delivered` when the mailbox no longer knows the chat or the queue lifetime ran out).
-  A mailbox running an older credo does not confirm session posts; the pc then keeps them
-  queued instead of losing them and `post` says to update the mailbox
-  (`mailbox-setup --force`). An answer to a message that came through the mailbox
+  ambiguous - use the handle. The post is masked like any post (and cut to the reply
+  limit), waits in the pc bridge's federation queue (`queue_max` posts, a cap of their
+  own so they never block chat-to-chat relays, and `queue_ttl_hours` like the mailbox
+  queue), crosses on the next sync and lands only in that chat's `wait_replies`
+  (`session_id` of the sender, `via: pc`). It is never stamped (a signed order never
+  leaves the pc) and stamp marker lines are defanged. `post` waits a few seconds for the
+  outcome and says it honestly: `delivered to <name> through the mailbox`, `queued on the
+  pc` (mailbox not reachable right now, delivered on the next successful sync), `queued
+  ... the bridge is not running` (sent once it runs), or refused (`not queued` when the
+  queue is full, `not delivered` when the mailbox no longer knows the chat or the queue
+  lifetime ran out). A post that ends undelivered after `post` stopped waiting gives the
+  posting session one notice from `credo remote bridge` (no message marker, so nothing is
+  sent back). The mailbox reports the outcome per item id (`dropped`, also again for a
+  repeated send; `pending` while a concurrent call still applies it), so a post is never
+  reported delivered on a guess. A mailbox running an older credo answers without that
+  report; the pc then keeps posts queued instead of losing them and `post` says to update
+  the mailbox (`mailbox-setup <folder> --force` on the pc, copy the folder to the device
+  again, `docker compose up -d --build`). An answer to a message that came through the
+  mailbox
   (`--in-reply-to M`, with or without `--to <that chat>`) goes back to its sender the same
   way, and `post` names that chat as the target.
 
