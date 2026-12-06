@@ -1,0 +1,12 @@
+{
+  "TCP": {
+    "443": {"TCPForward": "127.0.0.1:48620", "ProxyProtocol": 2},
+    "8443": {"HTTPS": true}
+  },
+  "Web": {
+    "${TS_CERT_DOMAIN}:8443": {
+      "Handlers": {"/": {"Proxy": "http://127.0.0.1:48621"}}
+    }
+  },
+  "AllowFunnel": {"${TS_CERT_DOMAIN}:443": true}
+}

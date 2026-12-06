@@ -565,7 +565,9 @@ Threat model and defences:
 - **Secrets in replies.** Replies pass the remote mirror's masking (fail-closed). The audit log (`~/.claude/credo/remote-bridge/audit.log`) records events without message text or tokens.
 - **The optional wake channel** (a PRIVATE GitHub repo `<user>/credo-wake` with a draft PR the agent triggers on) only ever receives the comment `wake`; a public repo is refused, because anyone could then wake the agent and put text in front of it.
 
-Config keys: `remote.bridge.*` in `templates/config.default.yaml` (global or profile layer; a project config is ignored). Test: `scripts/test-credo-remote-bridge.sh`.
+- **The optional always-on mailbox** (role `mailbox`, e.g. on a NAS): its own tagged tailnet node with its own Funnel 443 and connector, in a container without capabilities, read-only root and only its own data volume. It holds no stamp key and no session access; the tailnet policy gives it no outbound tailnet reach, and the pc bridge pulls from it over the tailnet with a shared secret. Messages that came through it never count as the owner's instruction. Residual risk: on Docker's bridge network the containers can reach the device's LAN and the device itself unless the shipped `docker-user-firewall.sh` is applied on the device (and re-applied after every reboot); it blocks private ranges and the host and leaves only outbound internet. See `/credo:peer-remote` "Always-on mailbox (optional)" and `templates/remote-mailbox/`.
+
+Config keys: `remote.bridge.*` in `templates/config.default.yaml` (global or profile layer; a project config is ignored). Tests: `scripts/test-credo-remote-bridge.sh`, `scripts/test-credo-remote-bridge-mailbox.sh` (mailbox role and federation).
 
 ## Requirements
 
