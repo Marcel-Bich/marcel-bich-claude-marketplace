@@ -2,11 +2,20 @@
 """credo-remote-bridge.py - MCP server that lets a cloud agent (e.g. a ChatGPT agent with a
 custom plugin) talk to the local Claude Code sessions like any other credo peer.
 
-The agent gets exactly three tools and nothing else (no shell, no files):
+The agent gets exactly four tools and nothing else (no shell, no files):
 
-  list_sessions                 the sessions it may talk to (read-only)
+  list_sessions                 the sessions it may talk to, itself and the other remote
+                                chats seen recently (read-only)
   send_message(session, text)   deliver a message into one session (external peer envelope)
-  wait_replies(session, timeout) long-poll for the sessions' replies (read-only)
+                                or queue it for another remote chat
+  wait_replies(session, timeout) long-poll for the replies meant for it (read-only)
+  rename(name)                  set its display name (a configured agent name binds it)
+
+Remote identities (item #230): one OAuth client serves many remote conversations (ChatGPT
+chats, work chats, the agent). Each tool call's conversation id (params._meta
+"openai/session") is hashed (remote_session_key) and, with the client id, forms the
+caller's identity: its own label, reply queue and read position. Without that id the
+client alone is the identity (the pre-#230 behaviour).
 
 Transport: MCP streamable HTTP with plain JSON responses (no SSE), POST /mcp.
 
@@ -46,8 +55,8 @@ Security model
 Replies: send_message puts a marker "[credo-bridge <id>]" into the message and records
 the id as pending for that session. The Stop hook (hooks/credo-remote-mirror.sh) sees a
 reply to such a prompt, masks it and drops it into the bridge inbox; the server picks it up
-and serves it through wait_replies, only to the client that sent the message. Each OAuth
-client has its own read position per session, so the agent needs no cursor.
+and serves it through wait_replies, only to the remote identity (conversation) that sent
+the message. Each identity has its own read position, so the agent needs no cursor.
 
 State (machine-wide, all profiles): $CREDO_REMOTE_BRIDGE_DIR, default
 ~/.claude/credo/remote-bridge (0700): oauth-state.json, pair.json, replies.json,
@@ -168,6 +177,7 @@ ERR_SESSION_OFFLINE = "session_offline"      # known, but delivery failed (not r
 ERR_INVALID_ARGUMENT = "invalid_argument"    # empty or too long text, bad parameters
 ERR_MESSAGE_REJECTED = "message_rejected"    # text carries a peer envelope delimiter
 ERR_INTERNAL = "internal_error"              # a bridge fault; retry later
+ERR_NAME_TAKEN = "name_taken"                # rename: another live conversation uses it
 ERR_UNAUTHORIZED = "access_expired_or_unauthorized"  # HTTP 401 body: refresh or reconnect
 
 
@@ -1128,7 +1138,11 @@ class Replies(object):
         self.cursors = c if isinstance(c, dict) else {}
         self.waiters = 0
         self.on_queued = None   # callback (wake channel), called after the item is stored
-        self.agent_for = None   # callback client id -> agent name (for the stamp's to:)
+        self.agent_for = None   # callback owner key -> agent name (for the stamp's to:)
+        # callbacks set by the Bridge (#230); None = the pre-#230 behaviour (stamp every
+        # item, wake when nobody waits)
+        self.stamp_for = None   # (msg_id, to) -> stamp this item?
+        self.wake_for = None    # item -> trigger the wake channel for it?
 
     def _stamp_to(self, msg_id, to):
         """The agent a stamped item is for: the post target, else the agent of the client
@@ -1151,11 +1165,44 @@ class Replies(object):
         write_json(sp("replies.json"), {"seq": self.seq, "items": self.items,
                                         "owners": self.owners})
 
-    def own(self, msg_id, client):
-        """Remember which client sent a message: only it gets the replies to it."""
+    def own(self, msg_id, owner):
+        """Remember which identity (pre-#230: which client) sent a message: only it gets the
+        replies to it."""
         with self.cond:
-            self.owners[msg_id] = client
+            self.owners[msg_id] = owner
             self._save()
+
+    def _wake(self, item, waiting):
+        if item["kind"] not in WAKE_KINDS or not self.on_queued:
+            return
+        if self.wake_for is not None:
+            go = self.wake_for(item)
+        else:
+            go = not waiting
+        if go:
+            try:
+                self.on_queued()
+            except Exception as exc:
+                log("wake failed: %s" % type(exc).__name__)
+
+    def add_peer(self, owner, sender, text):
+        """A message from one remote identity to another (item #230): kind message, owned
+        by the target, never stamped (it is not from the owner's sessions)."""
+        text = mask_pair_codes(text)[:MAX_TEXT]
+        with self.cond:
+            self.seq += 1
+            item = {"seq": self.seq, "message_id": secrets.token_hex(8), "kind": "message",
+                    "session": "", "text": text, "t": time.time(), "owner": owner,
+                    "from_peer": sender,
+                    "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+            self.items.append(item)
+            self._save()
+            waiting = self.waiters
+            self.cond.notify_all()
+        audit("peer_message_queued", length=len(text), sender=sender.get("handle"),
+              target=identity_handle(owner))
+        self._wake(item, waiting)
+        return item
 
     def add(self, session, text, msg_id=None, at=None, kind=None, to=None):
         """Store one item durably FIRST; only then (and only for kinds that need the
@@ -1167,7 +1214,7 @@ class Replies(object):
             kind = "result" if msg_id else "message"
         cut = len(text) > MAX_REPLY
         text = text[:MAX_REPLY]
-        if kind != "ack":
+        if kind != "ack" and (self.stamp_for is None or self.stamp_for(msg_id, to)):
             text = stamp_text(session, text, self._stamp_to(msg_id, to), reply_to=msg_id)
         with self.cond:
             self.seq += 1
@@ -1186,11 +1233,7 @@ class Replies(object):
             self.cond.notify_all()
         audit("reply_queued", session=session[:8], length=len(text), in_reply_to=msg_id,
               kind=kind)
-        if not waiting and kind in WAKE_KINDS and self.on_queued:
-            try:
-                self.on_queued()
-            except Exception as exc:
-                log("wake failed: %s" % type(exc).__name__)
+        self._wake(item, waiting)
         return item
 
     def ingest(self):
@@ -1239,14 +1282,47 @@ class Replies(object):
                 write_json(sp("cursors.json"), self.cursors)
             return c
 
-    def take(self, client, sid=None, cursor=None, allowed=None, in_reply_to=None, agent=None,
-             skip_ack=False):
-        """Items for this client not delivered yet (or, with an explicit cursor, every
+    def visible(self, i, who, holders=None, single=True):
+        """May identity `who` read item i? who: {"key", "client", "legacy", "agent"}.
+        - an owned item (a reply to one of its messages, a message for it from another
+          chat): only that identity; an owner recorded before #230 (a bare client id) also
+          reaches that client's identity bound to an agent, or its only identity;
+        - an item addressed to a configured agent (post --to): the identity bound to that
+          agent (and pre-#230 clients paired for it); with no binding, only the single
+          live identity;
+        - anything else (queued before #230): legacy clients, agent-bound identities, or
+          the single live identity."""
+        irt = i.get("in_reply_to")
+        if irt or i.get("owner"):
+            owner = self.owners.get(irt) if irt else i.get("owner")
+            if not owner:
+                return False
+            if owner == who["key"]:
+                return True
+            return ":" not in owner and owner == who["client"] \
+                and (who.get("agent") is not None or single)
+        to = i.get("to")
+        if to:
+            if who.get("legacy"):
+                return who.get("agent") is None or who["agent"] == to
+            if i.get("taken_by") and i["taken_by"] != who["key"]:
+                return False   # another conversation of the agent already got it
+            holder = (holders or {}).get(to)
+            return holder == who["key"] if holder else single
+        return bool(who.get("legacy")) or who.get("agent") is not None or single
+
+    def take(self, who, sid=None, cursor=None, allowed=None, in_reply_to=None, agent=None,
+             skip_ack=False, holders=None, single=True):
+        """Items for this identity not delivered yet (or, with an explicit cursor, every
         item after it again), optionally one session or the replies to one message. Never
-        items before the client's first use (a cursor is clamped to it), never a reply to
-        another client's message, never a session outside the allowlist."""
+        items before the identity's first use (a cursor is clamped to it), never an item
+        another identity owns (see visible), never a session outside the allowlist.
+        who: the identity dict, or a client id string (a pre-#230 client paired for
+        `agent`)."""
+        if not isinstance(who, dict):
+            who = {"key": who, "client": who, "legacy": True, "agent": agent}
         with self.cond:
-            c = self.cursors.setdefault(client, {"_base": self.seq})
+            c = self.cursors.setdefault(who["key"], {"_base": self.seq})
             c.setdefault("_base", self.seq)
             base = c["_base"]
             seen = set(c.get("seen", []))
@@ -1256,14 +1332,13 @@ class Replies(object):
                     continue
                 if sid and i["session"] != sid:
                     continue
-                if allowed is not None and i["session"] not in allowed:
+                if allowed is not None and not i.get("from_peer") \
+                        and i["session"] not in allowed:
                     continue
                 irt = i.get("in_reply_to")
-                if irt and self.owners.get(irt) != client:
-                    continue
                 if in_reply_to and irt != in_reply_to:
                     continue
-                if i.get("to") and agent is not None and i["to"] != agent:
+                if not self.visible(i, who, holders, single):
                     continue
                 if skip_ack and i.get("kind") == "ack":
                     seen.add(i["seq"])   # delivered silently: the caller waits for an answer
@@ -1279,7 +1354,292 @@ class Replies(object):
                 live = set(i["seq"] for i in self.items)
                 c["seen"] = sorted((seen | set(i["seq"] for i in out)) & live)
                 write_json(sp("cursors.json"), self.cursors)
+            if out:
+                # an item for a configured agent goes to ONE of its conversations: a later
+                # binding holder does not get what an earlier one already read
+                got = set(i["seq"] for i in out if i.get("to"))
+                fresh = [i for i in self.items if i["seq"] in got and not i.get("taken_by")]
+                for i in fresh:
+                    i["taken_by"] = who["key"]
+                if fresh:
+                    self._save()
             return out
+
+
+# ---------------------------------------------------------------------------
+# remote identities (one per remote conversation, item #230)
+# ---------------------------------------------------------------------------
+IDENTITIES_MAX = 200         # registry entries kept (least recently seen dropped first)
+PEERS_LIVE_HOURS = 24        # remote_peers lists identities seen within this window
+DISPLAY_NAME_MAX = 40
+REMOTE_SESSION_MAX = 512     # longest openai/session value accepted
+PLATFORM_WORDS = {"chatgpt": "ChatGPT", "mcp": "MCP"}
+# kind tokens (single words, no spaces): what remote_kind returns and every name shows
+KINDS_REMOTE = ("dot", "workchat", "chat", "unknown")
+
+
+def remote_session_key(raw):
+    """How a remote conversation id (ChatGPT `openai/session`) is kept: the first 16 hex of
+    its sha256, never the raw value. The one place to change if the plain value should be
+    stored instead. None for a missing or malformed value (the caller then falls back to
+    the OAuth client alone)."""
+    if not isinstance(raw, str) or not raw or len(raw) > REMOTE_SESSION_MAX \
+            or not raw.isprintable():
+        return None
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+
+def remote_kind(meta_keys, client_name=""):
+    """Heuristic only (shapes measured on ChatGPT in item #230, not a documented contract):
+    which kind of remote conversation made a tool call, from the KEYS of params._meta and
+    the clientInfo name of the MCP session it presented.
+      workchat: clientInfo "openai-mcp (Codex)", or sessionId/windowId plus
+                openai/organization
+      dot:      sessionId/windowId without openai/organization (the ChatGPT agent)
+      chat:     no sessionId, but openai/locale, openai/userAgent or timezone
+      unknown:  anything else
+    The kind only shapes the names; it never grants anything."""
+    keys = set(meta_keys or ())
+    if "codex" in str(client_name or "").lower():
+        return "workchat"
+    if "sessionId" in keys or "windowId" in keys:
+        return "workchat" if "openai/organization" in keys else "dot"
+    if keys & {"openai/locale", "openai/userAgent", "timezone"}:
+        return "chat"
+    return "unknown"
+
+
+def remote_platform(meta_keys, client_name=""):
+    """Which remote platform made a call: "chatgpt" when the clientInfo name starts with
+    "openai-mcp" or params._meta carries "openai/..." keys (normal ChatGPT chats send no
+    initialize of their own), else the generic "mcp". Display only, never grants anything."""
+    if str(client_name or "").lower().startswith("openai-mcp") \
+            or any(str(k).startswith("openai/") for k in (meta_keys or ())):
+        return "chatgpt"
+    return "mcp"
+
+
+def remote_harness(platform, app=""):
+    """The harness slot of a remote peer name: "ChatGPT", else the generic MCP client's
+    own clientInfo name (cleaned), else "MCP"."""
+    if platform == "chatgpt":
+        return PLATFORM_WORDS["chatgpt"]
+    return session_name.clean(app or "", DISPLAY_NAME_MAX) or PLATFORM_WORDS["mcp"]
+
+
+def canonical_peer_name(harness, kind, name, handle):
+    """credo's peer naming scheme (credo-peer-lan.py mirror_name, same cleaning) for a
+    remote identity: `harness`--`kind`--`name`+<4 hex of the identity>, e.g.
+    `ChatGPT`--`dot`--`Nova`+3f2a. The mirror tail (a Claude session's sid-short) is
+    replaced by the identity's short hex."""
+    head = peerlan().mirror_name([harness, kind if kind in KINDS_REMOTE else ""], name, "x")
+    return "%s+%s" % (head.rsplit("+", 1)[0], handle[:4])
+
+
+def display_name_error(name):
+    """None for a valid display name (1-40 printable characters, no angle brackets, no
+    line breaks), else the reason."""
+    if not isinstance(name, str) or not name.strip():
+        return "name must be a non-empty string"
+    if len(name.strip()) > DISPLAY_NAME_MAX:
+        return "name too long (at most %d characters)" % DISPLAY_NAME_MAX
+    if not name.isprintable() or "<" in name or ">" in name:
+        return "name may not contain line breaks, control characters or angle brackets"
+    if AUTO_LABEL_RE.match(re.sub(r"\s+", " ", name.strip())):
+        return "name looks like an automatic label; choose another"
+    return None
+
+
+# names that would pass for an automatic name or a bare handle are refused in rename
+AUTO_LABEL_RE = re.compile(r"(?:\S+ (?:dot|workchat|chat|unknown) )?[0-9a-f]{4,8}\Z", re.I)
+
+
+def identity_handle(key):
+    """Short stable handle of an identity (8 hex of the sha256 of its key)."""
+    return hashlib.sha256(key.encode("utf-8")).hexdigest()[:8]
+
+
+class Identities(object):
+    """Registry of remote identities, identities.json (0600) in the state dir. An identity
+    is the OAuth client plus the hashed remote conversation id ("<client>:<hash16>"), or
+    the client alone when the call carries none (pre-#230 clients). Entries: client, hash,
+    kind, name (set by `rename`), agent (configured agent bound by `rename`), created,
+    last_seen. bindings: agent name -> identity key. Capped, least recently seen first
+    (identities bound to an agent last)."""
+
+    def __init__(self):
+        self.lock = threading.RLock()
+        d = read_json(sp("identities.json"), {}) or {}
+        d = d if isinstance(d, dict) else {}
+        self.ids = d.get("ids") if isinstance(d.get("ids"), dict) else {}
+        self.bindings = d.get("bindings") if isinstance(d.get("bindings"), dict) else {}
+        self.legacy_agent = None   # callback client id -> agent name (identities without hash)
+
+    def _save(self):
+        if len(self.ids) > IDENTITIES_MAX:
+            bound = set(self.bindings.values())
+            order = sorted(self.ids, key=lambda k: (k in bound, self.ids[k].get("last_seen", 0)))
+            for k in order[:len(self.ids) - IDENTITIES_MAX]:
+                del self.ids[k]
+        self.bindings = {a: k for a, k in self.bindings.items() if k in self.ids}
+        for k, e in self.ids.items():
+            if e.get("agent") and self.bindings.get(e["agent"]) != k:
+                e.pop("agent", None)
+        write_json(sp("identities.json"), {"ids": self.ids, "bindings": self.bindings})
+
+    def touch(self, client, session_hash, kind, platform="mcp", app=""):
+        """The caller's identity key; records it (created, last_seen, kind, platform and,
+        for a generic MCP client, its cleaned clientInfo name as app)."""
+        key = "%s:%s" % (client, session_hash) if session_hash else client
+        now = time.time()
+        with self.lock:
+            e = self.ids.get(key)
+            if e is None:
+                e = self.ids[key] = {"client": client, "hash": session_hash or "",
+                                     "kind": kind, "platform": platform, "created": now}
+                audit("identity_new", client=client[:6], identity=identity_handle(key),
+                      kind=kind, platform=platform)
+            else:
+                if kind != "unknown" and e.get("kind") != kind:
+                    e["kind"] = kind
+                if platform != "mcp" and e.get("platform") != platform:
+                    e["platform"] = platform
+            app = session_name.clean(app or "", DISPLAY_NAME_MAX)
+            if app and e.get("platform") == "mcp":
+                e["app"] = app
+            e["last_seen"] = now
+            self._save()
+        return key
+
+    def get(self, key):
+        with self.lock:
+            return dict(self.ids.get(key) or {})
+
+    def agent_of(self, key):
+        with self.lock:
+            e = self.ids.get(key) or {}
+            a = e.get("agent")
+            return a if a and self.bindings.get(a) == key else None
+
+    def holder(self, agent):
+        with self.lock:
+            return self.bindings.get(agent)
+
+    def live(self, hours=None):
+        """Keys seen within the live window, most recent first."""
+        hours = PEERS_LIVE_HOURS if hours is None else hours
+        cut = time.time() - hours * 3600
+        with self.lock:
+            keys = [k for k, e in self.ids.items() if e.get("last_seen", 0) >= cut]
+            return sorted(keys, key=lambda k: -self.ids[k].get("last_seen", 0))
+
+    def rename(self, key, name, agent=None, live_keys=None):
+        """Set the display name of `key`. agent: the configured agent this name names (the
+        identity is then bound to it, taking the binding over from another identity).
+        Returns (moved_from_key or None, error or None). A name already used by another
+        live identity is refused."""
+        name = re.sub(r"\s+", " ", name.strip())
+        with self.lock:
+            if key not in self.ids:
+                return None, "unknown identity"
+            if agent is None:
+                fold = name.casefold()
+                for k in (live_keys if live_keys is not None else self.live()):
+                    if k != key and self.display_name(k).casefold() == fold:
+                        return None, "name %r is already used by %s" % (
+                            name, self.canonical(k))
+            e = self.ids[key]
+            moved = None
+            old_agent = self.agent_of(key)
+            if old_agent and old_agent != agent:
+                self.bindings.pop(old_agent, None)
+                e.pop("agent", None)
+            if agent:
+                prev = self.bindings.get(agent)
+                if prev and prev != key:
+                    moved = prev
+                    pe = self.ids.get(prev) or {}
+                    pe.pop("agent", None)
+                    pe.pop("name", None)
+                self.bindings[agent] = key
+                e["agent"] = agent
+                e["name"] = agent
+            else:
+                e["name"] = name
+            self._save()
+        return moved, None
+
+    def _agent(self, key):
+        """The agent an identity stands for: its binding, or for a pre-#230 client without
+        conversation ids the agent it was paired for."""
+        e = self.ids.get(key) or {}
+        agent = self.agent_of(key)
+        if not agent and not e.get("hash") and self.legacy_agent:
+            agent = self.legacy_agent(key)
+        return agent
+
+    def harness(self, key):
+        e = self.ids.get(key) or {}
+        return remote_harness(e.get("platform"), e.get("app"))
+
+    def kind(self, key):
+        k = (self.ids.get(key) or {}).get("kind")
+        return k if k in KINDS_REMOTE else "unknown"
+
+    def display_name(self, key):
+        """The name part: the bound agent's name, the name set by `rename`, else the
+        automatic "<harness> <kind> <4 hex>" - never a configured agent name unless bound
+        (or a pre-#230 client paired for it)."""
+        with self.lock:
+            e = self.ids.get(key) or {}
+            agent = self._agent(key)
+            if agent:
+                return agent
+            if e.get("name"):
+                return e["name"]
+            return "%s %s %s" % (self.harness(key), self.kind(key), identity_handle(key)[:4])
+
+    def renamed(self, key):
+        with self.lock:
+            return bool(self._agent(key) or (self.ids.get(key) or {}).get("name"))
+
+    def name_part(self, key):
+        """The session slot of the canonical name: the display name, or the 4 hex when the
+        identity has no name of its own (like a Claude session without a caption)."""
+        return self.display_name(key) if self.renamed(key) else identity_handle(key)[:4]
+
+    def canonical(self, key):
+        """`harness`--`kind`--`name`+<4 hex> (credo's peer naming scheme)."""
+        with self.lock:
+            return canonical_peer_name(self.harness(key), self.kind(key), self.name_part(key),
+                                       identity_handle(key))
+
+    def label(self, key):
+        """The short from-name for the peer envelope (Claude Code keeps 20 characters of
+        letters, digits, space . _ -): "<name> <kind>" ("Research chat", "3f2a workchat");
+        an agent (bound, or a pre-#230 client) keeps its configured "<name> - <kind>"."""
+        with self.lock:
+            agent = self._agent(key)
+            if agent:
+                return agent_label(agent_by_name(agent))
+            return session_name.clean("%s %s" % (self.name_part(key), self.kind(key)),
+                                      session_name.NAME_MAX) or "remote peer"
+
+    def resolve(self, target, live_keys=None):
+        """A live identity key by handle, canonical name, display name or short label
+        (case-insensitive; a name has to be unambiguous), else None."""
+        t = str(target or "").strip()
+        if not t:
+            return None
+        keys = live_keys if live_keys is not None else self.live()
+        for k in keys:
+            if identity_handle(k) == t.lower():
+                return k
+        f = t.casefold()
+        hits = [k for k in keys if f in (self.canonical(k).casefold(),
+                                         self.display_name(k).casefold(),
+                                         self.label(k).casefold())]
+        return hits[0] if len(hits) == 1 else None
 
 
 # ---------------------------------------------------------------------------
@@ -1446,18 +1806,25 @@ def read_proxy_header(sock):
 TOOLS = [
     {"name": "list_sessions",
      "description": "List the Claude Code sessions you may talk to. Use the name (or "
-                    "session id) with send_message and wait_replies.",
+                    "session id) with send_message and wait_replies. Also returns you (this "
+                    "conversation's display name, kind and handle) and remote_peers: other "
+                    "remote chats and agents seen recently (name, kind, handle); "
+                    "send_message accepts their handle or name too.",
      "inputSchema": {"type": "object", "properties": {}},
      "annotations": {"readOnlyHint": True, "title": "List sessions"}},
     {"name": "send_message",
-     "description": "Send a text message to one Claude Code session. It arrives as a "
-                    "peer message. Returns message_id; an automatic reply of kind ack "
-                    "confirms the delivery, and the session's answers (kind result, error, "
-                    "question or progress) carry in_reply_to = that message_id. Errors have "
+     "description": "Send a text message to one Claude Code session (it arrives as a "
+                    "peer message labelled with your display name) or to another remote "
+                    "chat or agent from list_sessions' remote_peers (by handle or name; it "
+                    "gets it from wait_replies with from_peer). Returns message_id; for a "
+                    "session an automatic reply of kind ack confirms the delivery, and the "
+                    "session's answers (kind result, error, question or progress) carry "
+                    "in_reply_to = that message_id and reach only you. Errors have "
                     "a code: session_unknown, session_offline, invalid_argument, "
                     "message_rejected, internal_error.",
      "inputSchema": {"type": "object", "properties": {
-         "session": {"type": "string", "description": "Session name or session id"},
+         "session": {"type": "string", "description": "Session name or session id, or a "
+                                                      "remote peer's handle or name"},
          "text": {"type": "string", "maxLength": MAX_TEXT}},
          "required": ["session", "text"]},
      "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False,
@@ -1465,7 +1832,9 @@ TOOLS = [
     {"name": "wait_replies",
      "description": "Wait up to timeout seconds (max %d) for new replies and messages. "
                     "Each item has message_id, kind (ack, result, error, question, "
-                    "progress, message) and in_reply_to (absent for spontaneous messages). "
+                    "progress, message) and in_reply_to (absent for spontaneous messages); "
+                    "a message from another remote chat carries from_peer (name, kind, "
+                    "handle). You only get items meant for this conversation. "
                     "Omit session for every session; in_reply_to waits only for the answers "
                     "to one message (other items stay waiting; its ack is skipped unless "
                     "skip_ack is false). The server remembers what "
@@ -1479,6 +1848,17 @@ TOOLS = [
          "timeout": {"type": "integer", "minimum": 0, "maximum": WAIT_MAX},
          "cursor": {"type": "integer", "minimum": 0}}},
      "annotations": {"readOnlyHint": True, "title": "Wait for replies"}},
+    {"name": "rename",
+     "description": "Set the display name other sessions and chats see for this "
+                    "conversation. Call it when the user writes `/rename <name>`, "
+                    "`.rename <name>` or asks to rename / introduce this chat. Prefer a "
+                    "name without spaces (e.g. Research). Returns the current name "
+                    "(`platform`--`kind`--`name`+hex), display_name, kind and handle.",
+     "inputSchema": {"type": "object", "properties": {
+         "name": {"type": "string", "minLength": 1, "maxLength": DISPLAY_NAME_MAX}},
+         "required": ["name"]},
+     "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False,
+                     "title": "Rename this chat"}},
 ]
 
 
@@ -1507,7 +1887,12 @@ class Bridge(object):
         self.replies = Replies()
         self.wake = Wake()
         self.replies.on_queued = self.wake.post
-        self.replies.agent_for = self.client_agent
+        self.replies.agent_for = self.owner_agent
+        self.replies.stamp_for = self.stamp_for
+        self.replies.wake_for = self.wake_for
+        self.identities = Identities()
+        self.identities.legacy_agent = self.client_agent
+        self.waiting = collections.Counter()   # identity key -> calls waiting in wait_replies
         self.rate = Rate()
         self.last_mcp = time.time()
         self.stop = threading.Event()
@@ -1530,49 +1915,206 @@ class Bridge(object):
         with self.mcp_lock:
             return sid in self.mcp_sessions
 
+    def mcp_session_name(self, sid, client):
+        """clientInfo name of the MCP session `sid` if this client opened it, else ""."""
+        with self.mcp_lock:
+            s = self.mcp_sessions.get(sid) if sid else None
+            return (s.get("name") or "") if s and s.get("client") == client else ""
+
+    # remote identities (#230) ---------------------------------------------------
+    def who(self, client, ctx=None):
+        """The calling identity: {key, client, legacy, agent, kind, label, handle, name,
+        created}. ctx: {"session": raw openai/session or None, "meta_keys": [...],
+        "client_name": clientInfo name}. Without a conversation id: the client alone."""
+        ctx = ctx or {}
+        h = remote_session_key(ctx.get("session"))
+        kind = remote_kind(ctx.get("meta_keys"), ctx.get("client_name"))
+        platform = remote_platform(ctx.get("meta_keys"), ctx.get("client_name"))
+        key = self.identities.touch(client, h, kind, platform, ctx.get("client_name"))
+        return self.who_key(key)
+
+    def who_key(self, key):
+        """The identity dict of a registry key. canonical: `harness`--`kind`--`name`+hex
+        (lists, message header, targets); label: the short envelope from-name;
+        display_name: the name part alone."""
+        reg = self.identities
+        e = reg.get(key)
+        client = e.get("client") or key
+        legacy = not e.get("hash")
+        agent = reg.agent_of(key) or (self.client_agent(client) if legacy else None)
+        return {"key": key, "client": client, "legacy": legacy, "agent": agent,
+                "kind": reg.kind(key), "platform": e.get("platform") or "mcp",
+                "canonical": reg.canonical(key), "label": reg.label(key),
+                "display_name": reg.display_name(key), "handle": identity_handle(key),
+                "created": e.get("created")}
+
+    def single(self):
+        """True when at most one remote identity is live (nothing to keep apart then)."""
+        return len(self.identities.live()) <= 1
+
+    def holders(self):
+        with self.identities.lock:
+            return dict(self.identities.bindings)
+
+    def owner_agent(self, owner):
+        """The agent an owner key stands for (stamp to:): a pre-#230 client's paired agent,
+        an identity's bound agent, else the first agent."""
+        if owner and ":" not in owner:
+            return self.client_agent(owner)
+        return (self.identities.agent_of(owner) if owner else None) or agents()[0]["name"]
+
+    def owner_is_agent(self, owner):
+        return bool(owner) and (":" not in owner or self.identities.agent_of(owner) is not None)
+
+    def item_owner(self, item):
+        """The identity key an item is for (None: no single owner)."""
+        if item.get("in_reply_to"):
+            return self.replies.owners.get(item["in_reply_to"])
+        if item.get("owner"):
+            return item["owner"]
+        if item.get("to"):
+            return self.identities.holder(item["to"])
+        return None
+
+    def stamp_for(self, msg_id, to):
+        """Stamp items for the configured agent (post --to, replies to an agent-bound or
+        pre-#230 identity); replies to other chats only with remote.bridge.sign_chats."""
+        if to:
+            return True
+        owner = self.replies.owners.get(msg_id) if msg_id else None
+        if not owner or self.owner_is_agent(owner):
+            return True
+        return cfg_bool("sign_chats", False)
+
+    def wake_for(self, item):
+        """Wake the agent only for items it owns (or addressed to it by name) and only when
+        that identity is not already waiting in wait_replies."""
+        owner = self.item_owner(item)
+        if item.get("to") and not owner:
+            return not self.replies.waiters
+        if owner is None:
+            return not item.get("owner") and not item.get("in_reply_to") \
+                and not self.replies.waiters
+        if not self.owner_is_agent(owner):
+            return False
+        return not self.waiting.get(owner)
+
     # tools -------------------------------------------------------------------
-    def tool_list(self, client, args):
+    def me(self, who):
+        """The caller's own identity as tools report it."""
+        out = {"name": who["canonical"], "display_name": who["display_name"],
+               "platform": who["platform"], "kind": who["kind"], "handle": who["handle"]}
+        if who.get("agent"):
+            out["agent"] = who["agent"]
+        return out
+
+    def remote_peers(self, who):
+        """Other live remote identities (seen within remote.bridge.peers_live_hours)."""
+        out = []
+        for k in self.identities.live(cfg_int("peers_live_hours", PEERS_LIVE_HOURS, 1, 24 * 30)):
+            if k == who["key"]:
+                continue
+            w = self.who_key(k)
+            e = self.identities.get(k)
+            p = {"name": w["canonical"], "display_name": w["display_name"],
+                 "platform": w["platform"],
+                 "kind": w["kind"], "handle": w["handle"],
+                 "last_seen": time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                            time.gmtime(e.get("last_seen", 0)))}
+            if w.get("agent") and not w["legacy"]:
+                p["agent"] = w["agent"]
+            out.append(p)
+        return out
+
+    def base_since(self, who):
+        """Read start of an identity: a pre-#230 client keeps its creation time, a new
+        conversation starts when it was first seen (it never gets older items)."""
+        if who["legacy"]:
+            return self.client_created(who["client"])
+        return who.get("created")
+
+    def tool_list(self, who, args):
         rows = exposed_sessions()
         return text_result({"sessions": [
             {"name": r["name"], "session_id": r["session"], "status": r["status"],
              "machine": "this" if r["kind"] == "local" else "lan",
-             "auto_reply": r["kind"] == "local"} for r in rows]})
+             "auto_reply": r["kind"] == "local"} for r in rows],
+            "you": self.me(who), "remote_peers": self.remote_peers(who)})
 
-    def tool_send(self, client, args):
-        row = resolve_session(args.get("session"))
-        if row is None:
-            return tool_error(ERR_SESSION_UNKNOWN, "unknown session (list_sessions shows the "
-                                                   "ones you may use)")
+    def tool_rename(self, who, args):
+        """Set the caller's display name (like /rename). A configured agent's name or alias
+        binds this conversation to that agent (it then gets the agent's posts and wake)."""
+        name = args.get("name")
+        err = display_name_error(name)
+        if err:
+            return tool_error(ERR_INVALID_ARGUMENT, err)
+        agent = None
+        try:
+            agent = resolve_agent(name)["name"]
+        except AgentError:
+            agent = None
+        if who["legacy"] and agent is None:
+            return tool_error(ERR_INVALID_ARGUMENT, "this connection sends no conversation id; "
+                                                    "it keeps the name of its agent")
+        moved, err = self.identities.rename(
+            who["key"], name, agent,
+            self.identities.live(cfg_int("peers_live_hours", PEERS_LIVE_HOURS, 1, 24 * 30)))
+        if err:
+            return tool_error(ERR_NAME_TAKEN if "already used" in err else ERR_INVALID_ARGUMENT,
+                              err)
+        now = self.who_key(who["key"])
+        audit("identity_rename", identity=now["handle"], kind=now["kind"], agent=agent,
+              moved_from=identity_handle(moved) if moved else None)
+        if moved:
+            audit("identity_binding_moved", agent=agent, identity=now["handle"],
+                  moved_from=identity_handle(moved))
+        res = self.me(now)
+        if moved:
+            res["note"] = "the name %s was taken over from another conversation" % agent
+        return text_result(res)
+
+    def tool_send(self, who, args):
         text = args.get("text")
         if not isinstance(text, str) or not text.strip():
             return tool_error(ERR_INVALID_ARGUMENT, "empty text")
         if len(text) > MAX_TEXT:
             return tool_error(ERR_INVALID_ARGUMENT, "text too long", limit=MAX_TEXT)
+        row = resolve_session(args.get("session"))
+        if row is None:
+            peer = self.identities.resolve(
+                args.get("session"),
+                self.identities.live(cfg_int("peers_live_hours", PEERS_LIVE_HOURS, 1, 24 * 30)))
+            if peer is not None:
+                return self.send_peer(who, peer, text)
+            return tool_error(ERR_SESSION_UNKNOWN, "unknown session or remote peer "
+                                                   "(list_sessions shows the ones you may use)")
         pl = peerlan()
         msg_id = secrets.token_hex(8)
         note = agent_message_note(text)
-        body = "%s Message from a remote agent via the credo remote bridge.%s Answer in " \
-               "your normal reply; its final text is sent back automatically.\n\n%s" \
-               % (MARKER_FMT % msg_id, " " + note if note else "", text)
+        body = "%s Message from %s, handle %s, via the credo remote bridge.%s Answer " \
+               "in your normal reply; its final text is sent back automatically, only to " \
+               "that sender.\n\n%s" \
+               % (MARKER_FMT % msg_id, who["canonical"], who["handle"],
+                  " " + note if note else "", text)
         if pl.body_has_envelope_delim(body):
             return tool_error(ERR_MESSAGE_REJECTED, "the text contains a peer envelope tag")
-        from_name = agent_label(agent_by_name(self.client_agent(client)))
+        from_name = session_name.clean(who["label"], session_name.NAME_MAX) or "remote chat"
         sid = row["session"]
-        self.replies.base(client, self.client_created(client))
+        self.replies.base(who["key"], self.base_since(who))
         if row["kind"] == "local":
             add_pending(sid, msg_id)
-            self.replies.own(msg_id, client)
+            self.replies.own(msg_id, who["key"])
             ok = bool(pl.deliver_local(profiles.sessions_dirs(), sid, from_name, body, None))
         else:
-            self.replies.own(msg_id, client)
+            self.replies.own(msg_id, who["key"])
             try:
                 pl.inject(row["socket"], from_name, body, None, target=sid)
                 ok = True
             except Exception as exc:
                 log("send to lan mirror failed: %s" % type(exc).__name__)
                 ok = False
-        audit("send_message", client=client[:6], session=sid[:8], length=len(text),
-              delivered=ok, message_id=msg_id)
+        audit("send_message", client=who["client"][:6], identity=who["handle"],
+              session=sid[:8], length=len(text), delivered=ok, message_id=msg_id)
         if not ok:
             return tool_error(ERR_SESSION_OFFLINE, "session not reachable (not running?)",
                               message_id=msg_id)
@@ -1582,7 +2124,18 @@ class Bridge(object):
             res["note"] = "session on another machine: its reply is not relayed automatically"
         return text_result(res)
 
-    def tool_wait(self, client, args):
+    def send_peer(self, who, peer, text):
+        """Queue a message for another remote identity (chat to chat), labelled with the
+        sender. Never stamped, never delivered into a Claude session."""
+        if peer == who["key"]:
+            return tool_error(ERR_INVALID_ARGUMENT, "that is this conversation itself")
+        target = self.who_key(peer)
+        item = self.replies.add_peer(peer, self.me(who), text)
+        audit("send_peer", identity=who["handle"], target=target["handle"], length=len(text))
+        return text_result({"delivered": True, "message_id": item["message_id"],
+                            "peer": target["canonical"], "handle": target["handle"]})
+
+    def tool_wait(self, who, args):
         rows = exposed_sessions()
         allowed = allowed_sids(rows)
         sid = None
@@ -1605,14 +2158,15 @@ class Bridge(object):
         cursor = cursor if isinstance(cursor, int) and not isinstance(cursor, bool) and cursor >= 0 \
             else None
         deadline = time.time() + timeout
-        self.replies.base(client, self.client_created(client))
+        self.replies.base(who["key"], self.base_since(who))
         with self.replies.cond:
             self.replies.waiters += 1
+            self.waiting[who["key"]] += 1
         try:
             while True:
                 self.replies.ingest()
-                items = self.replies.take(client, sid, cursor, allowed, irt,
-                                          self.client_agent(client), skip_ack)
+                items = self.replies.take(who, sid, cursor, allowed, irt, skip_ack=skip_ack,
+                                          holders=self.holders(), single=self.single())
                 left = deadline - time.time()
                 if items or left <= 0 or self.stop.is_set():
                     break
@@ -1621,9 +2175,13 @@ class Bridge(object):
         finally:
             with self.replies.cond:
                 self.replies.waiters -= 1
+                self.waiting[who["key"]] -= 1
+                if self.waiting[who["key"]] <= 0:
+                    del self.waiting[who["key"]]
         names = {}
         if items:
-            self.wake.fetched()
+            if self.owner_is_agent(who["key"]):
+                self.wake.fetched()
             names = {r["session"]: r["name"] for r in rows}
         out = []
         for i in items:
@@ -1631,15 +2189,15 @@ class Bridge(object):
                  "kind": i.get("kind") or ("result" if i.get("in_reply_to") else "message"),
                  "session": names.get(i["session"], i["session"]), "session_id": i["session"],
                  "text": i["text"], "at": i["at"], "seq": i["seq"]}
-            for k in ("in_reply_to", "cut", "redelivered"):
+            for k in ("in_reply_to", "cut", "redelivered", "from_peer"):
                 if k in i:
                     r[k] = i[k]
             out.append(r)
-        audit("wait_replies", client=client[:6], count=len(out))
+        audit("wait_replies", client=who["client"][:6], identity=who["handle"], count=len(out))
         return text_result({"replies": out, "cursor": self.replies.seq})
 
     TOOL_FNS = {"list_sessions": tool_list, "send_message": tool_send,
-                "wait_replies": tool_wait}
+                "wait_replies": tool_wait, "rename": tool_rename}
 
     def client_agent(self, client):
         """The agent an OAuth client was paired for (default: the first agent)."""
@@ -1654,18 +2212,20 @@ class Bridge(object):
         except (TypeError, ValueError):
             return None
 
-    def call_tool(self, client, name, args):
+    def call_tool(self, client, name, args, ctx=None):
+        """ctx: the caller's conversation facts (see who); the tool gets the identity."""
         fn = self.TOOL_FNS.get(name)
         if fn is None:
             return None
         try:
-            return fn(self, client, args)
+            return fn(self, self.who(client, ctx), args)
         except Exception as exc:
             log("tool %s failed: %s" % (name, type(exc).__name__))
             return tool_error(ERR_INTERNAL, "bridge internal error; try again later")
 
-    def mcp(self, client, req):
-        """One JSON-RPC request object (already validated as a dict with jsonrpc 2.0)."""
+    def mcp(self, client, req, ctx=None):
+        """One JSON-RPC request object (already validated as a dict with jsonrpc 2.0).
+        ctx: the caller's conversation facts for tools/call (Handler.caller_ctx)."""
         rid = req.get("id")
         method = req.get("method")
         if "id" not in req:
@@ -1693,7 +2253,7 @@ class Bridge(object):
                 return rpc_error(rid, -32602, "invalid params")
             if not isinstance(name, str):
                 return rpc_error(rid, -32602, "invalid params")
-            res = self.call_tool(client, name, args)
+            res = self.call_tool(client, name, args, ctx)
             if res is None:
                 return rpc_error(rid, -32602, "unknown tool")
         elif method == "ping":
@@ -2122,7 +2682,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, rpc_error(None, -32600, "invalid request"))
         self.bridge.last_mcp = time.time()
         try:
-            resp = self.bridge.mcp(client, req)
+            resp = self.bridge.mcp(client, req, self.caller_ctx(client, req))
         except Exception as exc:
             log("mcp request failed: %s" % type(exc).__name__)
             resp = rpc_error(req.get("id") if isinstance(req.get("id"), (str, int)) else None,
@@ -2135,6 +2695,19 @@ class Handler(BaseHTTPRequestHandler):
         if resp is None:
             return self._send(202)
         return self._send(200, resp, extra={"Mcp-Session-Id": issued} if issued else None)
+
+    def caller_ctx(self, client, req):
+        """Facts that tell remote conversations apart (item #230): the conversation id
+        (params._meta "openai/session", else the x-openai-session header; hashed before it
+        is stored), the _meta KEYS and the clientInfo name of the presented MCP session."""
+        params = req.get("params") if isinstance(req.get("params"), dict) else {}
+        meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
+        raw = meta.get("openai/session")
+        if not isinstance(raw, str) or not raw:
+            raw = self.headers.get("x-openai-session")
+        return {"session": raw, "meta_keys": [str(k) for k in list(meta)[:AUDIT_META_KEYS * 5]],
+                "client_name": self.bridge.mcp_session_name(self.headers.get("Mcp-Session-Id"),
+                                                            client)}
 
     @staticmethod
     def _client_info(req):
@@ -3252,6 +3825,13 @@ def context_line(session=None):
             "send it a pairing code."
             % (a["name"], " (%s)" % a["kind"] if a["kind"] else "", ", ".join(words),
                a["name"], agent_label(a), os.path.abspath(__file__), a["name"], sess, note))
+    parts.append(
+        "[credo-bridge] Other remote chats (e.g. normal or work ChatGPT chats) can message "
+        "you through the same bridge: each arrives from \"<name> <kind>\" (e.g. \"Research "
+        "chat\", \"3f2a workchat\"; the name is set with its rename tool) and the message's "
+        "first line gives its full peer name, e.g. `ChatGPT`--`chat`--`Research`+91bc; only "
+        "a chat bound to an agent name above is that agent. Your final reply goes back only "
+        "to the chat that wrote.")
     return "\n".join(parts)
 
 
@@ -3352,7 +3932,8 @@ def print_info(host=None):
     wake = "%s PR #%s" % (w["repo"], w["pr"]) if isinstance(w, dict) and w.get("repo") \
         else "<github-user>/%s PR #1 (after `wake setup`)" % WAKE_REPO_NAME
     print(SETUP_TEXT % {"host": host, "scope": SCOPE, "wait": WAIT_MAX, "wake": wake,
-                        "repo": wake.split(" ")[0], "dot_url": DOT_INSTRUCTIONS_URL})
+                        "repo": wake.split(" ")[0], "dot_url": DOT_INSTRUCTIONS_URL,
+                        "agent": agents()[0]["name"]})
 
 
 # The production setup steps for any user. The agent running /credo:peer-remote shows them
@@ -3371,7 +3952,8 @@ SETUP_TEXT = """
    Never paste the code into any chat or message.
 
 2. Plugin permissions (Settings > Plugins > credo > permissions): "allow all tools" is
-   recommended (the plugin has only list_sessions, send_message and wait_replies);
+   recommended (the plugin has only list_sessions, send_message, wait_replies and
+   rename);
    "allow low-risk tools" is the stricter alternative (send_message may then ask).
 
 3. Standing instruction for the agent. Store it in the agent's persistent instructions,
@@ -3379,8 +3961,11 @@ SETUP_TEXT = """
    (ChatGPT dot: Settings > Personalization > the dot's instructions,
    %(dot_url)s).
    Easiest: paste it into the agent chat and ask the agent to store it there itself.
-     You may use the credo plugin tools list_sessions, send_message and wait_replies
-     without asking me each time. Create an automation with the GitHub trigger on
+     You may use the credo plugin tools list_sessions, send_message, wait_replies and
+     rename without asking me each time. Before your first other credo call in a
+     conversation, call rename with the name "%(agent)s" (it marks this conversation as
+     the agent: only then do you get the sessions' posts and wake signals; other chats
+     get automatic labels). Create an automation with the GitHub trigger on
      %(wake)s with comments on. On every wake (a new comment) call wait_replies
      without a cursor and handle the new messages from ALL sessions, not only one;
      verify each stamp by the stored rule and
