@@ -487,6 +487,9 @@ owner_present() {
 # The entry itself is isMeta: true with origin.kind "peer" (origin.body = envelope body); such
 # an entry counts as the prompt, origin.body is matched first, the content as fallback. Other
 # meta entries stay ignored.
+# The Stop hook can run before the final assistant entry is written to the transcript (#229):
+# with a non-empty last_assistant_message in the hook input that text is the reply and the
+# transcript only has to show the bridge prompt as the last prompt that started the turn.
 BRIDGE_DIR="${CREDO_REMOTE_BRIDGE_DIR:-$HOME/.claude/credo/remote-bridge}"
 BRIDGE_PROG='
     def text_of: if type == "string" then .
@@ -514,39 +517,62 @@ BRIDGE_PROG='
                                     or ($e[.].type == "user" and ($e[.].isMeta != true or ($e[.] | peer_meta))))] | last)
        end) as $q
     | ($q == null or ($e[$q].type == "assistant" and ($e[$q] | has_tool_use | not))) as $start
-    | if $p == null or $a == null or $a < $p or ($start | not) then {id: "", text: ""}
+    # with a non-empty last_assistant_message in the hook input ($has_last) the reply is known
+    # even when the final assistant entry is not yet in the transcript (#229)
+    | if $p == null then {id: "", text: "", reason: "no-prompt"}
+      elif ($start | not) then {id: "", text: "", reason: "not-turn-start"}
+      elif ($has_last | not) and ($a == null or $a < $p) then {id: "", text: "", reason: "no-answer"}
       else ($e[$p].message.content | text_of) as $pt
       | (($e[$p].origin.body? // "") | strings) as $pb
       | {id: (($pb | capture("^\\s*External peer text\\.[^\n]*\n\\[credo-bridge (?<id>[0-9a-f]{16})\\]") | .id)
               // ($pt | capture("^\\s*(Another Claude session sent a message:[ \\t]*\n\\s*)?<cross-session-message[^>]*>\\s*External peer text\\.[^\n]*\n\\[credo-bridge (?<id>[0-9a-f]{16})\\]") | .id) // ""),
-         text: ($e[$a].message.content | text_of)}
+         text: (if $a == null or $a < $p then "" else ($e[$a].message.content | text_of) end),
+         reason: "no-id"}
       end'
 
+# bridge_dbg <result>: with CREDO_REMOTE_BRIDGE_DEBUG=1 one line per Stop run goes to
+# $BRIDGE_DIR/capture-debug.log (time, session id prefix, captured id or the reason nothing was
+# captured). Never message or prompt text.
+bridge_dbg() {
+    [ "${CREDO_REMOTE_BRIDGE_DEBUG:-}" = 1 ] || return 0
+    ( umask 077; printf '%s %s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${SID:0:8}" "$1" \
+        >> "$BRIDGE_DIR/capture-debug.log" ) 2>/dev/null
+    return 0
+}
+
 bridge_capture() {
-    local pend="$BRIDGE_DIR/pending/$SID" tpath sum id text out f
-    [ -s "$pend" ] || return 0
+    local pend="$BRIDGE_DIR/pending/$SID" tpath sum id text out f last has_last=false reason
+    [ -s "$pend" ] || { bridge_dbg no-pending; return 0; }
     tpath="$(printf '%s' "$INPUT" | jq -r '.transcript_path // empty' 2>/dev/null)"
-    [ -n "$tpath" ] && [ -f "$tpath" ] || return 0
-    sum="$(transcript_tail "$tpath" | jq -c -s "$BRIDGE_PROG" 2>/dev/null)"
+    [ -n "$tpath" ] && [ -f "$tpath" ] || { bridge_dbg no-transcript; return 0; }
+    last="$(printf '%s' "$INPUT" | jq -c '.last_assistant_message // "" | strings' 2>/dev/null)"
+    [ -n "$last" ] && [ "$last" != '""' ] && has_last=true
+    sum="$(transcript_tail "$tpath" | jq -c -s --argjson has_last "$has_last" "$BRIDGE_PROG" 2>/dev/null)"
     [ -n "$sum" ] || sum="$(transcript_tail "$tpath" | jq -R -s -c '[split("\n")[] | fromjson?]' 2>/dev/null \
-        | jq -c "$BRIDGE_PROG" 2>/dev/null)"
+        | jq -c --argjson has_last "$has_last" "$BRIDGE_PROG" 2>/dev/null)"
     id="$(printf '%s' "$sum" | jq -r '.id // empty' 2>/dev/null)"
-    case "$id" in ""|*[!0-9a-f]*) return 0 ;; esac
-    grep -q "^$id	" "$pend" 2>/dev/null || return 0
-    text="$(printf '%s' "$INPUT" | jq -c '.last_assistant_message // "" | strings' 2>/dev/null)"
-    [ -n "$text" ] && [ "$text" != '""' ] || text="$(printf '%s' "$sum" | jq -c '.text // ""' 2>/dev/null)"
-    [ -n "$text" ] && [ "$text" != '""' ] || return 0
+    case "$id" in
+        "") reason="$(printf '%s' "$sum" | jq -r '.reason // empty' 2>/dev/null)"
+            bridge_dbg "${reason:-unreadable}"; return 0 ;;
+        *[!0-9a-f]*) bridge_dbg no-id; return 0 ;;
+    esac
+    grep -q "^$id	" "$pend" 2>/dev/null || { bridge_dbg "not-pending-id $id"; return 0; }
+    text="$last"
+    [ "$has_last" = true ] || text="$(printf '%s' "$sum" | jq -c '.text // ""' 2>/dev/null)"
+    [ -n "$text" ] && [ "$text" != '""' ] || { bridge_dbg "no-text $id"; return 0; }
     out="$(jq -n -c --arg s "$SID" --arg id "$id" --argjson text "$text" \
         --arg t "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
         '{event: {type: "bridge_reply", session_id: $s, chat_id: $id, ts: $t,
                   text: ($text | gsub("[0-9A-Z]{4}(-[0-9A-Z]{4}){3}"; "***"))}}' 2>/dev/null \
         | jq -c -f "$HOOK_DIR/credo-remote-mirror-redact.jq" 2>/dev/null)"
-    [ -n "$out" ] || return 0
-    mkdir -p "$BRIDGE_DIR/inbox" 2>/dev/null || return 0
+    [ -n "$out" ] || { bridge_dbg "redact-failed $id"; return 0; }
+    mkdir -p "$BRIDGE_DIR/inbox" 2>/dev/null || { bridge_dbg "write-failed $id"; return 0; }
     f="$BRIDGE_DIR/inbox/$(date +%s%N)-$id.json"
-    ( umask 077; printf '%s\n' "$out" > "$f.tmp" ) 2>/dev/null && mv -f "$f.tmp" "$f" 2>/dev/null || return 0
+    ( umask 077; printf '%s\n' "$out" > "$f.tmp" ) 2>/dev/null && mv -f "$f.tmp" "$f" 2>/dev/null \
+        || { bridge_dbg "write-failed $id"; return 0; }
     grep -v "^$id	" "$pend" > "$pend.tmp" 2>/dev/null
     mv -f "$pend.tmp" "$pend" 2>/dev/null
+    bridge_dbg "captured $id"
     return 0
 }
 

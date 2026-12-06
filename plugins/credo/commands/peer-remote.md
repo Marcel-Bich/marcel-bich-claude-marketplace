@@ -33,7 +33,10 @@ own `message_id`, a `kind` and, when it answers a message, `in_reply_to`:
 
 - `ack`: the bridge delivered the message into the session (automatic, right away);
 - `result`: the session's final reply text (the Stop hook captures it, masks secrets with
-  the remote mirror's filter and queues it; only when the bridge message started the turn);
+  the remote mirror's filter and queues it; only when the bridge message started the turn;
+  with `CREDO_REMOTE_BRIDGE_DEBUG=1` in the session's environment each Stop run appends one
+  line to `capture-debug.log` in the bridge directory: session id prefix plus the captured id
+  or the reason nothing was captured, never message text);
 - `error`, `question`, `progress`: sent by the session itself with `post --in-reply-to`;
 - `message`: something a session sends on its own (no `in_reply_to`).
 

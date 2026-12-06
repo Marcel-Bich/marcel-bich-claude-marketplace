@@ -470,6 +470,53 @@ check "meta peer replies captured, others not" "pong-meta,pong-meta-content" \
 check "meta peer reply in_reply_to" "$MID4,$MID5" \
     "$(printf '%s' "$W3" | jq -r '[.replies[] | select(.kind == "result") | .in_reply_to] | join(",")')"
 
+# race: the Stop hook runs before the final assistant entry is written to the transcript; the
+# hook input's last_assistant_message is then the reply (#229)
+check "no debug log without the debug flag" "" "$(ls "$CREDO_REMOTE_BRIDGE_DIR/capture-debug.log" 2>/dev/null)"
+MID6="$(call "$ACC1" send_message "{\"session\":\"$SID\",\"text\":\"sixth\"}" | jq -r .message_id)"
+sleep 0.3
+ENV6="$(tail -n 1 "$TMP/fake/frames.jsonl" | jq -r '.message.content')"
+PRE6="$(printf 'Another Claude session sent a message:\n%s' "$ENV6")"
+tr_cut() { # content, origin json, [mid-turn]: the peer prompt is the last message entry
+    : > "$TR"
+    jq -n -c '{type: "user", uuid: "u0", message: {content: "earlier question"}}' >> "$TR"
+    if [ -n "${3:-}" ]; then
+        jq -n -c '{type: "assistant", message: {content: [{type: "tool_use", id: "t1", name: "Bash", input: {}}]}}' >> "$TR"
+    else
+        jq -n -c '{type: "assistant", message: {content: [{type: "text", text: "earlier answer"}]}}' >> "$TR"
+    fi
+    meta_entry "$1" "$2" >> "$TR"
+    for t in attachment api-request-blob api-request last-prompt; do
+        jq -n -c --arg t "$t" '{type: $t}' >> "$TR"
+    done
+}
+export CREDO_REMOTE_BRIDGE_DEBUG=1
+tr_cut "$PRE6" "$(peer_origin "$(body_of "$ENV6")")"
+hook_stop "" >/dev/null
+has "cut transcript without last_assistant_message: id pending" "$MID6" "$(cat "$CREDO_REMOTE_BRIDGE_DIR/pending/$SID")"
+tr_cut "$PRE6" "$(peer_origin "$(body_of "$ENV6")")" mid
+hook_stop "cut-mid-turn" >/dev/null
+has "cut transcript mid-turn: id pending" "$MID6" "$(cat "$CREDO_REMOTE_BRIDGE_DIR/pending/$SID")"
+tr_cut "$PRE6" "$(peer_origin "$(body_of "$ENV6")")"
+hook_stop "pong-cut $SECRET" >/dev/null
+hasnt "cut transcript with last_assistant_message: pending cleared" "$MID6" "$(cat "$CREDO_REMOTE_BRIDGE_DIR/pending/$SID")"
+unset CREDO_REMOTE_BRIDGE_DEBUG
+W4="$(call "$ACC1" wait_replies '{"timeout": 5}')"
+check "cut transcript reply captured from last_assistant_message" "pong-cut password=***" \
+    "$(printf '%s' "$W4" | jq -r '[.replies[] | select(.kind == "result") | .text] | join(",")')"
+check "cut transcript reply in_reply_to" "$MID6" \
+    "$(printf '%s' "$W4" | jq -r '[.replies[] | select(.kind == "result") | .in_reply_to] | join(",")')"
+DBG="$CREDO_REMOTE_BRIDGE_DIR/capture-debug.log"
+check "debug log one line per stop run" 3 "$(wc -l < "$DBG" 2>/dev/null | tr -d ' ')"
+check "debug log reasons" "no-answer,not-turn-start,captured $MID6" \
+    "$(awk '{ $1 = ""; $2 = ""; sub(/^  /, ""); print }' "$DBG" | paste -sd, -)"
+check "debug log session prefix" "${SID:0:8}" "$(awk 'NR == 1 { print $2 }' "$DBG")"
+hasnt "debug log has no message text" "pong-cut" "$(cat "$DBG")"
+hasnt "debug log has no prompt text" "sixth" "$(cat "$DBG")"
+check "debug log private" 600 "$(stat -c %a "$DBG")"
+hook_stop "after-debug" >/dev/null
+check "no debug line without the flag" 3 "$(wc -l < "$DBG" | tr -d ' ')"
+
 # a second client has its own read position
 full_pair
 ACC2="$ACC"
