@@ -2045,6 +2045,26 @@ br.replies.ingest()
 got = br.replies.items[-1]["text"]
 ok("post keeps known peer names, masks the rest", rc == 0
    and got == "ask %s and %s, not ***, key ***" % (plain_c, canon_c))
+# owner rule: an exact registered long name with a digit stays readable; rename refuses
+# names that the filter's rules 1-8 (or a credential shape) would mask
+D = {"session": "conv-231-d", "meta_keys": ["openai/locale"]}
+yd = call(D, "list_sessions")["you"]
+LONG = "sehr-lange-unterhaltung-mit-namen-1"
+ok("long mixed-run name allowed", call(D, "rename", {"name": LONG}).get("display_name") == LONG)
+plain_d = br.identities.canonical(br.identities.resolve(yd["handle"])).replace("`", "")
+ok("plain long name masked without known names", rb.redact_text(plain_d) == "***")
+rc, _ = post("--session", sid, "ask %s please" % plain_d)
+br.replies.ingest()
+ok("known long name with a digit stays readable in post", rc == 0
+   and br.replies.items[-1]["text"] == "ask %s please" % plain_d)
+rn = lambda n: call(D, "rename", {"name": n})
+for bad_name in ("ghp_abcdefghijklmnop12", "TOKEN=abc", "password: hunter2",
+                 "AK" + "IA" + "ABCDEFGHIJKLMNOP", "eyJhbGciOi.eyJzdWIiOi"):
+    r = rn(bad_name)
+    ok("rename refuses credential-like %s" % bad_name.split("=")[0][:6], r.get("code") == "invalid_argument"
+       and ("secret" in r["error"] or "credential" in r["error"]))
+ok("name kept after refused renames", call(D, "list_sessions")["you"]["display_name"] == LONG)
+ok("plain words with secret in them allowed", rn("secret-garden").get("display_name") == "secret-garden")
 rb.exposed_sessions = real
 # 7. version and tool names in list_sessions
 ls = call(A, "list_sessions")
@@ -2057,7 +2077,7 @@ U231="$(CREDO_REMOTE_BRIDGE_DIR="$TMP/state-u231" python3 "$TMP/unit231.py" "$BR
 for ln in $U231; do
     case "$ln" in ok_*) pass=$((pass + 1)) ;; *) fail=$((fail + 1)); echo "FAIL: unit231 $ln" ;; esac
 done
-check "unit231 count" 33 "$(printf '%s\n' $U231 | grep -c '^ok_')"
+check "unit231 count" 43 "$(printf '%s\n' $U231 | grep -c '^ok_')"
 [ -s "$TMP/u231.err" ] && { echo "unit231 stderr:"; head -n 20 "$TMP/u231.err"; }
 
 # HTTP level: _meta / header / clientInfo reach the identity, labels in the frames

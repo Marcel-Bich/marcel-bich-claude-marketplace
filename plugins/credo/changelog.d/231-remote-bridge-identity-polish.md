@@ -11,8 +11,11 @@ bump: patch
   chat), the agent's name only when the item really goes to the agent
 - `post` no longer masks the peer names it knows (registered remote conversations and
   exposed sessions, with or without backticks) as secrets: it passes them to the redact
-  filter as `--argjson known`, which keeps exactly those strings unless a part looks like
-  a secret on its own; nothing else is exempt and the mirror hook gets no exemption
+  filter as `--argjson known`, which keeps exactly those strings where they stand alone,
+  also long names with a digit; nothing else is exempt and the mirror hook gets no
+  exemption
+- `rename` refuses credential-like display names (what the redact filter's token and
+  credential rules would mask, access key ids, JWTs, key headers)
 
 ### Changed
 

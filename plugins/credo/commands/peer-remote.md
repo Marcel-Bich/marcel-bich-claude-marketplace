@@ -86,7 +86,10 @@ what belongs to the agent or another conversation, and it cannot rename itself.
   apart.
   A conversation that never ran `rename` is NEVER labelled with a configured agent name.
 - `rename(name)`: 1-40 printable characters, no line breaks or angle brackets, not shaped
-  like an automatic name or a bare 4-8 hex handle (names without spaces are preferred); a
+  like an automatic name or a bare 4-8 hex handle (names without spaces are preferred),
+  not credential-like (refused when the redact filter's token and credential rules would
+  mask it - token prefixes such as `ghp_`, `NAME=value`, `password: x`, `user:pass@` - or
+  it holds an access key id, a JWT or a key header; long mixed names stay allowed); a
   plain name may not contain a configured agent's name or alias as a whole word (so
   "Casanova" is fine next to an agent "Nova") nor start with an agent's envelope label,
   and the short from-name of an unbound chat never equals or starts with an agent's label;
@@ -204,9 +207,11 @@ resolve <words>` prints the canonical name or a clear error for an unknown alias
 a remote conversation (`--to <peer>`, or `--in-reply-to` a message of a chat that is not
 bound to an agent), `post: queued for <agent>` only when it goes to the agent. `post`
 passes the exact peer names it knows (registered remote conversations, exposed sessions)
-to the redact filter, which keeps exactly those strings (with or without backticks)
-unless one of their parts looks like a secret on its own; nothing else is exempt. When
-masking (redact filter or pairing codes) changed the text, one more line follows:
+to the redact filter, which keeps exactly those strings (with or without backticks,
+only where they stand alone, not glued to a longer run), also a long name with a digit
+(an exact registered name cannot leak an unknown secret; `rename` refuses names that
+look like credentials); nothing else is exempt. When masking (redact filter or pairing
+codes) changed the text, one more line follows:
 `post: note - secret-like text was masked as *** before signing` (the masked content
 itself is never printed; exit code stays 0).
 

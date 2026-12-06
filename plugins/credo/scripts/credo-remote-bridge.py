@@ -1584,6 +1584,28 @@ def display_name_error(name):
     return None
 
 
+# credential shapes the redact filter has no own rule for (a 20-character AWS access key id,
+# a JWT, a PEM header); checked in rename besides the filter's rules 1-8
+SECRET_NAME_RE = re.compile(r"\bA(?:KIA|SIA)[0-9A-Z]{16}\b|\beyJ[A-Za-z0-9_-]+\.eyJ|-----BEGIN ")
+
+
+def secret_name_error(name):
+    """None when a display name holds nothing credential-like, else the reason. A known
+    peer name is kept by the redact filter even where its long-run rule (9) would mask it,
+    so a name may not hold what rules 1-8 mask (token prefixes, NAME=value, password: x,
+    user:pass@host, ...) or another credential shape. Fails closed when jq is missing."""
+    text = re.sub(r"\s+", " ", str(name or "").strip())
+    if SECRET_NAME_RE.search(text):
+        return "name looks like a credential (access key, JWT or key header); choose another"
+    masked = redact_text(text, skip_runs=True)
+    if masked is None:
+        return "name could not be checked (jq missing?); try again later"
+    if masked != text:
+        return "name looks like a secret (the redact filter would mask %r); choose another" \
+            % masked
+    return None
+
+
 # names that would pass for an automatic name or a bare handle are refused in rename
 AUTO_LABEL_RE = re.compile(r"(?:\S+ (?:dot|workchat|chat|unknown) )?[0-9a-f]{4,8}\Z", re.I)
 
@@ -2271,7 +2293,7 @@ class Bridge(object):
         """Set the caller's display name (like /rename). A configured agent's name or alias
         binds this conversation to that agent (it then gets the agent's posts and wake)."""
         name = args.get("name")
-        err = display_name_error(name)
+        err = display_name_error(name) or secret_name_error(name)
         if err:
             return tool_error(ERR_INVALID_ARGUMENT, err)
         if self.identities.get(who["key"]).get("hash") == NO_SESSION:
@@ -4086,13 +4108,16 @@ def known_peer_names():
     return [n for n in dict.fromkeys(names) if isinstance(n, str) and n][:KNOWN_NAMES_MAX]
 
 
-def redact_json(obj, known=None):
+def redact_json(obj, known=None, skip_runs=False):
     """obj masked by the shared redact filter (JSON string), or None when jq fails.
-    known: exact peer names the filter keeps as they are (see known_peer_names)."""
+    known: exact peer names the filter keeps as they are (see known_peer_names);
+    skip_runs: leave out the long-run rule 9 (secret_name_error)."""
     redact = os.path.join(HERE, "..", "hooks", "credo-remote-mirror-redact.jq")
     argv = ["jq", "-c"]
     if known:
         argv += ["--argjson", "known", json.dumps(list(known))]
+    if skip_runs:
+        argv += ["--argjson", "skip_runs", "true"]
     try:
         r = subprocess.run(argv + ["-f", redact], input=json.dumps(obj).encode("utf-8"),
                            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30)
@@ -4102,9 +4127,9 @@ def redact_json(obj, known=None):
     return out if r.returncode == 0 and out else None
 
 
-def redact_text(text, known=None):
+def redact_text(text, known=None, skip_runs=False):
     """text masked by the redact filter (as an event text field), or None on failure."""
-    out = redact_json({"event": {"type": "bridge_post", "text": text}}, known)
+    out = redact_json({"event": {"type": "bridge_post", "text": text}}, known, skip_runs)
     if out is None:
         return None
     try:

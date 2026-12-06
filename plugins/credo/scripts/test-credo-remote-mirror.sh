@@ -389,7 +389,7 @@ redact_case "peer-name shape: three 40-char parts" "x $M40--$M40--$M40+abcd y" "
 redact_case "peer-name shape: base64url-like parts" "x abcDEF123456--ghiJKL789012_mnoPQR345678+beef y" "x *** y"
 redact_case "mirror hook keeps no long peer name (no known names)" "ChatGPT--workchat--acme-work-desk+7c1d" "***"
 # known names (--argjson known, passed by the remote bridge): exactly those strings stay
-KNOWN='["`ChatGPT`--`workchat`--`acme-work-desk`+7c1d","`Claude`--`box-1`--`acme-task`+a-e-4-8-d8","x--'"$M40"'+abcd","'"$R30"'--'"$R30"'+abcd"]'
+KNOWN='["`ChatGPT`--`chat`--`sehr-lange-unterhaltung-mit-namen-1`+3f2a","`ChatGPT`--`workchat`--`acme-work-desk`+7c1d","`Claude`--`box-1`--`acme-task`+a-e-4-8-d8","x--'"$M40"'+abcd","'"$R30"'--'"$R30"'+abcd"]'
 known_case() { # name, text, expected
     check "known: $1" "$3" "$(jq -n -c --arg t "$2" '{event: {type: "bridge_post", text: $t}}' \
         | jq -c --argjson known "$KNOWN" -f "$REDACT" | jq -r '.text')"
@@ -398,11 +398,31 @@ known_case "known name without backticks" "reply to ChatGPT--workchat--acme-work
 known_case "known name with backticks" 'ask `Claude`--`box-1`--`acme-task`+a-e-4-8-d8 first' 'ask `Claude`--`box-1`--`acme-task`+a-e-4-8-d8 first'
 known_case "secret next to a known name" "ChatGPT--workchat--acme-work-desk+7c1d TOKEN=abc123 $H40" "ChatGPT--workchat--acme-work-desk+7c1d TOKEN=*** ***"
 known_case "unknown name of the same shape" "ChatGPT--workchat--acme-work-desk+7c1e" "***"
-known_case "known entry with a part rule 9 masks alone stays masked" "x--$M40+abcd" "***"
-known_case "secret glued to a known name" "ChatGPT--workchat--acme-work-desk+7c1d$H40" "ChatGPT--workchat--acme-work-desk+7c1d***"
+known_case "known entry with a long mixed part is kept (owner rule: exact registered name)" "x--$M40+abcd" "x--$M40+abcd"
 known_case "the five shapes unknown are masked" "$H40--y+1234 abcDEF123456--ghiJKL789012_mnoPQR345678+beef" "*** ***"
-known_case "known entry whose last part with its tail hits rule 9 stays masked" "$R30--$R30+abcd" "***"
+known_case "known entry of two long parts is kept" "$R30--$R30+abcd" "$R30--$R30+abcd"
+known_case "known long name with a digit stays readable" "ask ChatGPT--chat--sehr-lange-unterhaltung-mit-namen-1+3f2a now" "ask ChatGPT--chat--sehr-lange-unterhaltung-mit-namen-1+3f2a now"
+check "skip_runs leaves long runs alone, rules 1-8 still apply" "$H40 TOKEN=***" "$(jq -n -c --arg t "$H40 TOKEN=abc" '{event: {text: $t}}' | jq -c --argjson skip_runs true -f "$REDACT" | jq -r .text)"
 check "known: no --argjson works as before" "***" "$(jq -n -c '{event: {text: "ChatGPT--workchat--acme-work-desk+7c1d"}}' | jq -r -f "$REDACT" | jq -r .text)"
+# m-B: a name glued to a longer run is not hidden, so it never splits a secret
+known_case "secret glued after a known name" "ChatGPT--workchat--acme-work-desk+7c1d$H40" "***"
+known_case "known name inside a secret" "${R30}ChatGPT--workchat--acme-work-desk+7c1d${R30}" "***"
+known_case "known name at start and end and in brackets" "ChatGPT--workchat--acme-work-desk+7c1d (ChatGPT--workchat--acme-work-desk+7c1d)" "ChatGPT--workchat--acme-work-desk+7c1d (ChatGPT--workchat--acme-work-desk+7c1d)"
+known_case "known name twice in a row stays masked" "ChatGPT--workchat--acme-work-desk+7c1dChatGPT--workchat--acme-work-desk+7c1d" "***"
+known_case "empty text" "" ""
+# m-A: only entries shaped like a peer name (12+ characters, "--" and "+") count
+known_with() { # name, known-json, text, expected
+    check "known: $1" "$4" "$(jq -n -c --arg t "$3" '{event: {type: "bridge_post", text: $t}}' \
+        | jq -c --argjson known "$2" -f "$REDACT" | jq -r '.text')"
+}
+known_with "short entry 0 does not split a secret" '["0"]' "$H40" "***"
+known_with "short entry AbCd does not split a secret" '["AbCd"]' "aB3dE5fG7hJ9kL1mAbCdN2pQ4rS6tU8vW0xY2zA4bC6d" "***"
+known_with "entry without -- or + ignored" '["acme-work-room-7c1d0123456789abcdef"]' "acme-work-room-7c1d0123456789abcdef" "***"
+known_with "under 12 characters ignored" '["a--b+c"]' "x a--b+c y" "x a--b+c y"
+known_with "short entry cannot break a placeholder" '["1","0","`ChatGPT`--`workchat`--`acme-work-desk`+7c1d"]' "ChatGPT--workchat--acme-work-desk+7c1d 1 0" "ChatGPT--workchat--acme-work-desk+7c1d 1 0"
+# m-C: a forged placeholder in the input never turns into a known name
+FORGED="$(jq -n -c '{event: {type: "bridge_post", text: "x\u00010\u0001y \u00011\u0001"}}' | jq -c --argjson known "$KNOWN" -f "$REDACT" | jq -r '.text')"
+check "known: forged placeholder is dropped, not expanded" "x0y 1" "$FORGED"
 run "redact: ask question" ask "$(ask_payload toolu_X1 'Use TOKEN=abc123 for the run?')"
 check "redact: ask question masked" "Use TOKEN=*** for the run?" "$(jqf '.questions[0].question')"
 new_case
