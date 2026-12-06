@@ -145,6 +145,8 @@ VERIFIER_RE = re.compile(r"[A-Za-z0-9._~-]{43,128}\Z")
 CHALLENGE_RE = re.compile(r"[A-Za-z0-9_-]{43}\Z")
 PAIR_CODE_RE = re.compile(r"[0-9A-Z]{4}(?:-[0-9A-Z]{4}){3}")
 PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
+MCP_SESSIONS_MAX = 1000      # Mcp-Session-Id entries kept in memory (oldest dropped)
+AUDIT_META_KEYS = 20         # params._meta keys recorded per tools/call (names only)
 DEFAULT_FIELDS = ("harness", "network", "device", "user", "profile")
 PAIR_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"  # Crockford base32
 MARKER_FMT = "[credo-bridge %s]"
@@ -261,6 +263,17 @@ def audit(event, **fields):
                 fh.write(json.dumps(rec, sort_keys=True) + "\n")
         except OSError:
             pass
+
+
+def hash8(value):
+    """First 8 hex chars of sha256: lets the audit log correlate a value without holding it.
+    Non-string values are hashed as canonical JSON."""
+    if not isinstance(value, str):
+        try:
+            value = json.dumps(value, sort_keys=True, separators=(",", ":"))
+        except (TypeError, ValueError, RecursionError):
+            value = repr(type(value))
+    return hashlib.sha256(value.encode("utf-8", "replace")).hexdigest()[:8]
 
 
 def write_json(path, obj):
@@ -1498,6 +1511,24 @@ class Bridge(object):
         self.rate = Rate()
         self.last_mcp = time.time()
         self.stop = threading.Event()
+        # MCP sessions issued at initialize (Mcp-Session-Id): id -> client, created,
+        # clientInfo. In memory only, oldest dropped past MCP_SESSIONS_MAX. Measurement only
+        # for now: requests with an unknown or missing id are still served.
+        self.mcp_sessions = collections.OrderedDict()
+        self.mcp_lock = threading.Lock()
+
+    def mcp_session_new(self, client, info):
+        sid = secrets.token_urlsafe(16)
+        with self.mcp_lock:
+            self.mcp_sessions[sid] = {"client": client, "created": time.time(),
+                                      "name": info.get("name"), "version": info.get("version")}
+            while len(self.mcp_sessions) > MCP_SESSIONS_MAX:
+                self.mcp_sessions.popitem(last=False)
+        return sid
+
+    def mcp_session_known(self, sid):
+        with self.mcp_lock:
+            return sid in self.mcp_sessions
 
     # tools -------------------------------------------------------------------
     def tool_list(self, client, args):
@@ -2090,15 +2121,56 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(req, dict) or req.get("jsonrpc") != "2.0":
             return self._send(200, rpc_error(None, -32600, "invalid request"))
         self.bridge.last_mcp = time.time()
-        if req.get("method") == "tools/call" and isinstance(req.get("params"), dict):
-            audit("mcp_call", client=client[:6], tool=str(req["params"].get("name"))[:32])
         try:
             resp = self.bridge.mcp(client, req)
         except Exception as exc:
             log("mcp request failed: %s" % type(exc).__name__)
             resp = rpc_error(req.get("id") if isinstance(req.get("id"), (str, int)) else None,
                              -32603, "internal error")
-        return self._send(200, resp) if resp is not None else self._send(202)
+        issued = None
+        if req.get("method") == "initialize" and isinstance(resp, dict) and "result" in resp:
+            # a successful initialize opens an MCP session (streamable HTTP transport)
+            issued = self.bridge.mcp_session_new(client, self._client_info(req))
+        self._mcp_audit(client, req, issued)
+        if resp is None:
+            return self._send(202)
+        return self._send(200, resp, extra={"Mcp-Session-Id": issued} if issued else None)
+
+    @staticmethod
+    def _client_info(req):
+        params = req.get("params") if isinstance(req.get("params"), dict) else {}
+        info = params.get("clientInfo") if isinstance(params.get("clientInfo"), dict) else {}
+        return {k: info[k][:40] for k in ("name", "version") if isinstance(info.get(k), str)}
+
+    def _mcp_audit(self, client, req, issued):
+        """One audit line per MCP request, to learn how a remote client separates its chats:
+        hashed session ids and _meta values, clientInfo, header NAMES only; never bodies,
+        arguments, raw _meta values or header values."""
+        method = req.get("method")
+        params = req.get("params") if isinstance(req.get("params"), dict) else {}
+        presented = self.headers.get("Mcp-Session-Id")
+        fields = {"client": client[:6], "method": str(method)[:40],
+                  "mcp_session": hash8(presented) if presented else "none",
+                  "mcp_session_header": presented is not None}
+        if presented:
+            fields["mcp_session_known"] = self.bridge.mcp_session_known(presented)
+        names = sorted({k.lower()[:60] for k in self.headers.keys()
+                        if k.lower().startswith(("x-openai", "openai"))})[:20]
+        if names:
+            fields["openai_headers"] = names
+        if method == "initialize":
+            fields["client_info"] = self._client_info(req)
+            pv = params.get("protocolVersion")
+            fields["protocol_version"] = pv[:40] if isinstance(pv, str) else None
+            fields["mcp_session_issued"] = hash8(issued) if issued else None
+        if method == "tools/call":
+            fields["tool"] = str(params.get("name"))[:32]
+            meta = params.get("_meta")
+            if isinstance(meta, dict) and meta:
+                keys = sorted(meta, key=str)[:AUDIT_META_KEYS]
+                fields["meta_keys"] = [str(k)[:60] for k in keys]
+                fields["meta_hashes"] = {str(k)[:60]: hash8(meta[k]) for k in keys}
+        audit("mcp_call" if method == "tools/call" else "mcp_request", **fields)
 
 
 class Server(ThreadingHTTPServer):

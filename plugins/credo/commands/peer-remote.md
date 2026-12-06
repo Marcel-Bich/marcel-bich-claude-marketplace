@@ -234,6 +234,17 @@ confirm a Claude Code permission dialog, and the session's own safety rules stil
 - Size caps, bare errors, an audit log without message text or tokens
   (`~/.claude/credo/remote-bridge/audit.log`, rotated) and a ntfy push on every new client,
   token issue after pairing, pairing lockout (window or client) and refresh token reuse.
+- MCP sessions in the audit log: every successful `initialize` answers with an
+  `Mcp-Session-Id` header (random, 128 bit, kept in memory only); requests with an unknown or
+  missing id are still served. Each MCP request writes one line (`mcp_call` for tool calls,
+  `mcp_request` for the rest) with `method`, `mcp_session` (first 8 hex of the sha256 of the
+  presented `Mcp-Session-Id`, or `none`), `mcp_session_header` and `mcp_session_known`, and
+  `openai_headers` (names of request headers starting with `x-openai` or `openai`, never their
+  values). `initialize` adds `client_info` (name/version, cut to 40 chars),
+  `protocol_version` and `mcp_session_issued` (hash of the new id); `tools/call` adds the tool
+  name, `meta_keys` (sorted keys of `params._meta`, at most 20) and `meta_hashes` (an 8-hex
+  sha256 per `_meta` value, never the value). This shows whether the remote client keeps one
+  MCP session per chat, per turn or per connector.
 - `revoke` drops every client and token at once. `stop` is the kill switch: it stops the
   server (SIGKILL if needed), removes the Funnel forward, verifies both and exits non-zero
   when something is still up (then `tailscale funnel status`; `tailscale funnel reset`
