@@ -446,7 +446,7 @@ LAST_OWNER_PROG='def text_of: if type == "string" then .
                or ((.message.content | type) == "array"
                    and ([.message.content[] | select(.type == "tool_result")] | length == 0)))
       | {ts: .timestamp, t: (.message.content | text_of | sub("^\\s*<pasted_content[^>]*>\\s*"; ""))}
-      | select((.t | test("^\\s*(<cross-session-message|\\[Cross-session|\\[remote chat |<task-notification>|\\[SYSTEM NOTIFICATION|\\[credo-|\\[CREDO-|<local-command|<command-name>/(reload-plugins|reload-skills|compact)<)")) | not)
+      | select((.t | test("^\\s*((Another Claude session sent a message:[ \\t]*\n\\s*)?<cross-session-message|\\[Cross-session|\\[remote chat |<task-notification>|\\[SYSTEM NOTIFICATION|\\[credo-|\\[CREDO-|<local-command|<command-name>/(reload-plugins|reload-skills|compact)<)")) | not)
       | select((.t | gsub("\\s"; "")) != "." and (.t | gsub("\\s"; "")) != "")
       | .ts ] | last
     | if . == null then null else (sub("\\.[0-9]+"; "") | fromdateiso8601) end'
@@ -482,6 +482,8 @@ owner_present() {
 # is captured once. A forged marker without a pending id is ignored, and so is a bridge
 # message injected mid-turn (only a turn the bridge message started is captured). Anything
 # shaped like a pairing code (XXXX-XXXX-XXXX-XXXX) is masked before it leaves.
+# Newer Claude Code writes the delivered prompt to the transcript with the line "Another Claude
+# session sent a message:" before the envelope; exactly that optional line is accepted (#228).
 BRIDGE_DIR="${CREDO_REMOTE_BRIDGE_DIR:-$HOME/.claude/credo/remote-bridge}"
 BRIDGE_PROG='
     def text_of: if type == "string" then .
@@ -509,7 +511,7 @@ BRIDGE_PROG='
     | ($q == null or ($e[$q].type == "assistant" and ($e[$q] | has_tool_use | not))) as $start
     | if $p == null or $a == null or $a < $p or ($start | not) then {id: "", text: ""}
       else ($e[$p].message.content | text_of) as $pt
-      | {id: (($pt | capture("^\\s*<cross-session-message[^>]*>\\s*External peer text\\.[^\n]*\n\\[credo-bridge (?<id>[0-9a-f]{16})\\]") | .id) // ""),
+      | {id: (($pt | capture("^\\s*(Another Claude session sent a message:[ \\t]*\n\\s*)?<cross-session-message[^>]*>\\s*External peer text\\.[^\n]*\n\\[credo-bridge (?<id>[0-9a-f]{16})\\]") | .id) // ""),
          text: ($e[$a].message.content | text_of)}
       end'
 

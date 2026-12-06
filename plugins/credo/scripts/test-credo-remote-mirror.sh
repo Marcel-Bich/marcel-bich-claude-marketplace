@@ -988,6 +988,18 @@ run "away: peer, app, reload and dot prompts do not count as the owner at the PC
 check "away: ask mirrored despite recent automated prompts" 1 "$(count)"
 
 new_case
+tr_owner u-o3b "please do z" 1200
+tr_owner u-o4b "$(printf 'Another Claude session sent a message:\n<cross-session-message from-name="Nova">peer text</cross-session-message>')" 30
+run "away: peer message with the transcript preamble does not count as the owner" ask "$(ask_tr_payload toolu_p3b)"
+check "away: ask mirrored despite a prefixed peer prompt" 1 "$(count)"
+
+new_case
+tr_owner u-o3c "please do z" 1200
+tr_owner u-o4c "$(printf 'Another Claude session sent a message: hi\n<cross-session-message from-name="Nova">peer text</cross-session-message>')" 30
+run "present: other leading text before an envelope counts as the owner" ask "$(ask_tr_payload toolu_p3c)"
+check "present: ask not mirrored after a prompt with other leading text" 0 "$(count)"
+
+new_case
 tr_owner u-o8 "please do w" 60
 CREDO_REMOTE_MIRROR_IDLE_MINUTES=0 run "idle 0: always mirror" ask "$(ask_tr_payload toolu_p4)"
 check "idle 0: ask mirrored even with the owner present" 1 "$(count)"

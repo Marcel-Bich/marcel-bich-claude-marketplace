@@ -385,6 +385,37 @@ hook_stop "leak" >/dev/null
 sleep 2.5
 check "forged marker ignored" 0 "$(call "$ACC1" wait_replies '{"timeout":0}' | jq '.replies | length')"
 
+# transcript preamble (newer Claude Code): "Another Claude session sent a message:" before the
+# envelope is accepted; any other leading text is not
+ENV2="$(sed -n 2p "$TMP/fake/frames.jsonl" | jq -r '.message.content')"
+MID2="$(printf '%s' "$ENV2" | grep -o 'credo-bridge [0-9a-f]\{16\}' | cut -d' ' -f2)"
+MID3="$(call "$ACC1" send_message "{\"session\":\"$SID\",\"text\":\"third\"}" | jq -r .message_id)"
+sleep 0.3
+ENV3="$(tail -n 1 "$TMP/fake/frames.jsonl" | jq -r '.message.content')"
+has "third frame is the third message" "[credo-bridge $MID3]" "$ENV3"
+tr_bridge() { # prompt text, reply text
+    jq -n -c --arg c "$1" '{type: "user", uuid: "u3", message: {content: $c}}' > "$TR"
+    jq -n -c --arg r "$2" '{type: "assistant", message: {content: [{type: "text", text: $r}]}}' >> "$TR"
+}
+tr_bridge "$(printf 'Hello there\n%s' "$ENV3")" "evil-a"
+hook_stop "evil-a" >/dev/null
+tr_bridge "$(printf 'Another Claude session sent a message: x\n%s' "$ENV3")" "evil-b"
+hook_stop "evil-b" >/dev/null
+tr_bridge "$(printf 'Another Claude session sent a message:\nAnother Claude session sent a message:\n%s' "$ENV3")" "evil-c"
+hook_stop "evil-c" >/dev/null
+has "evil prefixes leave the id pending" "$MID3" "$(cat "$CREDO_REMOTE_BRIDGE_DIR/pending/$SID")"
+tr_bridge "$(printf 'Another Claude session sent a message:\n%s' "$ENV2")" "pong-prefixed"
+hook_stop "pong-prefixed" >/dev/null
+hasnt "prefixed: pending cleared" "$MID2" "$(cat "$CREDO_REMOTE_BRIDGE_DIR/pending/$SID")"
+tr_bridge "$(printf '  Another Claude session sent a message:  \n  %s' "$ENV3")" "pong-spaced"
+hook_stop "pong-spaced" >/dev/null
+hasnt "prefixed with whitespace: pending cleared" "$MID3" "$(cat "$CREDO_REMOTE_BRIDGE_DIR/pending/$SID")"
+W2="$(call "$ACC1" wait_replies '{"timeout": 5}')"
+check "prefixed replies captured, evil ones not" "pong-prefixed,pong-spaced" \
+    "$(printf '%s' "$W2" | jq -r '[.replies[] | select(.kind == "result") | .text] | join(",")')"
+check "prefixed reply in_reply_to" "$MID2,$MID3" \
+    "$(printf '%s' "$W2" | jq -r '[.replies[] | select(.kind == "result") | .in_reply_to] | join(",")')"
+
 # a second client has its own read position
 full_pair
 ACC2="$ACC"
