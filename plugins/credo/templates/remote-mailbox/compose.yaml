@@ -1,0 +1,62 @@
+# credo remote bridge - optional always-on mailbox (credo-remote-bridge.py mailbox-setup
+# copies this folder; see commands/peer-remote.md "Always-on mailbox (optional)").
+#
+# Two containers and nothing published on the host:
+#   ts      the official Tailscale image as its own tailnet node (userspace networking: no
+#           /dev/net/tun, no NET_ADMIN). TS_SERVE_CONFIG: Funnel 443 in raw TCP mode with
+#           PROXY protocol v2 to the bridge (the bridge terminates TLS and checks OpenAI's
+#           client certificate) and 8443 tailnet-only for the federation sync API.
+#   bridge  the credo script in role mailbox, in the sidecar's network namespace, as an
+#           unprivileged user with a read-only root, no capabilities and only its own data
+#           volume. It never connects into the tailnet; the pc bridge pulls from it.
+#
+# Pin both images (version and digest) before you rely on it.
+name: credo-mailbox
+
+services:
+  ts:
+    image: tailscale/tailscale:stable
+    hostname: credo-mailbox
+    env_file: ts.env              # TS_AUTHKEY (tag:credo-mailbox), TS_HOSTNAME, TS_EXTRA_ARGS
+    environment:
+      TS_STATE_DIR: /var/lib/tailscale
+      TS_SERVE_CONFIG: /config/serve.json
+      TS_USERSPACE: "true"
+      TS_AUTH_ONCE: "true"
+      TS_SOCKET: /var/run/tailscale/tailscaled.sock
+      TS_PERMIT_CERT_UID: "10001" # the bridge user may fetch the node certificate
+    volumes:
+      - ./ts-state:/var/lib/tailscale
+      - ./ts-config:/config:ro
+      - ./ts-sock:/var/run/tailscale
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  bridge:
+    build: .
+    image: credo-remote-mailbox:local
+    network_mode: service:ts
+    depends_on:
+      - ts
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    env_file: bridge.env          # CREDO_REMOTE_BRIDGE_CONFIG_JSON (role mailbox, agents, ...)
+    environment:
+      CREDO_REMOTE_BRIDGE_ROLE: mailbox
+      CREDO_REMOTE_BRIDGE_DIR: /data
+      CREDO_REMOTE_BRIDGE_TS_SOCKET: /var/run/tailscale/tailscaled.sock
+      HOME: /data
+      PYTHONDONTWRITEBYTECODE: "1"
+    volumes:
+      - ./data:/data
+      - ./credo:/opt/credo:ro
+      - ./ts-sock:/var/run/tailscale
+    tmpfs:
+      - /tmp
+    command: ["python3", "/opt/credo/scripts/credo-remote-bridge.py", "serve", "--port", "48620"]
+    restart: unless-stopped
