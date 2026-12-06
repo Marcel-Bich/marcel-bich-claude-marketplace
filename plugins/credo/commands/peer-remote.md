@@ -74,18 +74,21 @@ what belongs to the agent or another conversation, and it cannot rename itself.
   A conversation that never ran `rename` is NEVER labelled with a configured agent name.
 - `rename(name)`: 1-40 printable characters, no line breaks or angle brackets, not shaped
   like an automatic name or a bare 4-8 hex handle (names without spaces are preferred); a
-  plain name may not contain a configured agent's name, alias or envelope label, and the
-  short from-name of an unbound chat never equals or starts with an agent's label;
-  unique among live identities (case-insensitive, else error `name_taken` naming the
-  holder). A name that is a configured agent's name or alias (`remote.bridge.agents`;
-  never its kind, never the built-in default agent) binds the conversation to that agent: it then shows the agent's name and configured
-  `<name> - <kind>` from-name, gets the posts sent with `post --to <agent>` and is the only
-  conversation the wake channel wakes for. A later `rename` to the same agent name from
-  another conversation moves the binding (all conversations belong to the one OAuth
-  owner); the move is audited (`identity_binding_moved`), pushes one ntfy and the old
+  plain name may not contain a configured agent's name or alias as a whole word (so
+  "Casanova" is fine next to an agent "Nova") nor start with an agent's envelope label,
+  and the short from-name of an unbound chat never equals or starts with an agent's label;
+  unique among registered identities (case-insensitive, else error `name_taken` naming
+  the holder). A name that is a configured agent's name or alias (`remote.bridge.agents`;
+  never its kind; the built-in default agent `agent` only while no agents are configured,
+  so its automatic binding can be taken back) binds the conversation to that agent: it
+  then shows the agent's name and configured `<name> - <kind>` from-name, gets the posts
+  sent with `post --to <agent>` and is the only conversation the wake channel wakes for.
+  A later `rename` to the same agent name from another conversation moves the binding
+  (all conversations belong to the one OAuth owner); the move is audited
+  (`identity_binding_moved`), pushes an ntfy (at most one per 10 minutes) and the old
   holder falls back to its automatic name. A newly bound conversation reads from its
-  client's start (what the client read before stays read), so the post that woke it is not
-  lost. Renaming the bound conversation to a plain name releases the
+  client's start; what the client read before and, on a takeover, what the previous holder
+  read stays read, so nothing is delivered twice and the post that woke it is not lost. Renaming the bound conversation to a plain name releases the
   binding.
 - Automatic binding: when no conversation holds the configured dot agent (the one agent
   whose kind, name or an alias has the word `dot`; if none says so, the only configured

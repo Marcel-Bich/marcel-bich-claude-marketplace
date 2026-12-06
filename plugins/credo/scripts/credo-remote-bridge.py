@@ -568,30 +568,33 @@ def agents_configured():
 
 def rename_agent(name):
     """The configured agent a rename binds to: one whose NAME or an ALIAS the name is
-    (case-insensitive, trailing "peer" allowed) - never its kind, never the built-in
-    default agent. None otherwise."""
-    if not agents_configured():
-        return None
+    (case-insensitive, trailing "peer" allowed) - never its kind. The built-in default
+    agent (no agents configured) only when it is the dot agent the bridge binds
+    automatically, so a wrong automatic binding can be taken back. None otherwise."""
     want = _norm_word(name)
+    if not agents_configured():
+        dot = dot_agent()
+        return dot if dot and want == _norm_word(dot) else None
     hits = [a["name"] for a in agents()
             if want in [_norm_word(w) for w in [a["name"]] + a["aliases"] if w]]
     return hits[0] if len(hits) == 1 else None
 
 
 def agent_name_conflict(name):
-    """For a plain (non-binding) rename: the agent word the name contains (an agent's name,
-    alias or envelope label, case-insensitive), else None - a chat must never pass for an
-    agent. The built-in default agent only blocks its exact label."""
+    """For a plain (non-binding) rename: the agent word the name contains (an agent's name
+    or alias as a whole word, or a name starting with its envelope label; case-insensitive),
+    else None - a chat must never pass for an agent. The built-in default agent only blocks
+    its exact label (a rename to exactly that name binds, see rename_agent)."""
     fold = re.sub(r"\s+", " ", str(name or "")).strip().casefold()
     configured = agents_configured()
     for a in agents():
         label = agent_label(a).casefold()
-        if fold == label or (configured and label in fold):
+        if fold == label or (configured and fold.startswith(label)):
             return agent_label(a)
         if not configured:
             continue
         for w in [a["name"]] + a["aliases"]:
-            if w and w.casefold() in fold:
+            if w and re.search(r"(?<![^\W_])%s(?![^\W_])" % re.escape(w.casefold()), fold):
                 return w
     return None
 
@@ -1462,6 +1465,7 @@ REMOTE_SESSION_MAX = 512     # longest openai/session value accepted
 NO_SESSION = "none"          # hash slot of a call without conversation id from a client
 #                              that does send them (never a hex hash, so never a real one)
 TOUCH_SAVE_EVERY = 60        # seconds: last_seen alone is written at most this often
+TAKEOVER_PUSH_EVERY = 600    # seconds: at most one ntfy about a taken-over agent name
 PLATFORM_WORDS = {"chatgpt": "ChatGPT", "mcp": "MCP"}
 # kind tokens (single words, no spaces): what remote_kind returns and every name shows
 KINDS_REMOTE = ("dot", "workchat", "chat", "unknown")
@@ -2018,6 +2022,7 @@ class Bridge(object):
         self.replies.peer_key = lambda h: self.identities.resolve(
             h, self.identities.live())
         self.waiting = collections.Counter()   # identity key -> calls waiting in wait_replies
+        self.takeover_pushed = 0.0             # last ntfy about a taken-over agent name
         self.rate = Rate()
         self.last_mcp = time.time()
         self.stop = threading.Event()
@@ -2080,11 +2085,12 @@ class Bridge(object):
         self.lower_base(key)
         audit("identity_auto_bound", agent=agent, identity=identity_handle(key))
 
-    def lower_base(self, key):
+    def lower_base(self, key, prev=None):
         """A conversation just bound to an agent reads from its client's start: the item
         that caused the wake may lie before the conversation was first seen (e.g. the
         upgrade from a client without conversation ids). What the client read before (its
-        pre-#230 cursor) stays read; visibility is still limited by to/holder/taken_by."""
+        pre-#230 cursor) and, on a takeover, what the previous holder `prev` read stays
+        read; visibility is still limited by to/holder/taken_by."""
         client = self.identities.get(key).get("client") or key
         r = self.replies
         with r.cond:
@@ -2093,7 +2099,14 @@ class Bridge(object):
             c = r.cursors.setdefault(key, {})
             if "_base" not in c or start < c["_base"]:
                 c["_base"] = start
-            c["seen"] = sorted(set(c.get("seen", [])) | set(old.get("seen", [])))
+            seen = set(c.get("seen", [])) | set(old.get("seen", []))
+            p = r.cursors.get(prev) if prev else None
+            if p:
+                # everything up to the previous holder's read start counts as read too
+                seen |= set(i["seq"] for i in r.items
+                            if c["_base"] < i["seq"] <= p.get("_base", 0))
+                seen |= set(p.get("seen", []))
+            c["seen"] = sorted(seen)
             write_json(sp("cursors.json"), r.cursors)
 
     def who_key(self, key):
@@ -2237,12 +2250,15 @@ class Bridge(object):
         audit("identity_rename", identity=now["handle"], kind=now["kind"], agent=agent,
               moved_from=identity_handle(moved) if moved else None)
         if agent:
-            self.lower_base(who["key"])
+            self.lower_base(who["key"], moved)
         if moved:
             audit("identity_binding_moved", agent=agent, identity=now["handle"],
                   moved_from=identity_handle(moved))
-            ntfy("credo bridge: agent name taken over",
-                 "%s now belongs to another remote conversation (%s)." % (agent, now["handle"]))
+            if time.time() - self.takeover_pushed >= TAKEOVER_PUSH_EVERY:
+                self.takeover_pushed = time.time()
+                ntfy("credo bridge: agent name taken over",
+                     "%s now belongs to another remote conversation (%s)."
+                     % (agent, now["handle"]))
         res = self.me(now)
         if moved:
             res["note"] = "the name %s was taken over from another conversation" % agent
@@ -3845,7 +3861,7 @@ def run_import_state(args):
 
 def resolve_post_peer(target):
     """(handle, canonical name, key) of the registered remote conversation `target` names
-    (canonical name, display name or handle; any registered one, owner 13:20), read from
+    (canonical name, display name or handle; any registered one, no time limit), read from
     the identity registry; None otherwise."""
     reg = Identities()
     key = reg.resolve(target)

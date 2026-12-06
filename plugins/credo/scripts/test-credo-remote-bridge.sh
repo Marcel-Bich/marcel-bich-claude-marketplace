@@ -1852,7 +1852,7 @@ with contextlib.redirect_stdout(buf):
     rb.print_info("box-1.example.ts.net")
 ok("M4 setup text asks for rename", 'call rename with "A1"' in buf.getvalue())
 cfg(agents=[{"name": "Nova", "kind": "ChatGPT dot", "aliases": ["Echo"]}])
-# owner 13:20: every registered identity is listed and reachable, newest first
+# every registered identity is listed and reachable, newest first (owner decision)
 ko = br.identities.resolve(ych["handle"])
 br.identities.ids[ko]["last_seen"] = _t.time() - 30 * 3600
 peers = call(DOTM, "list_sessions", client="cli-m")["remote_peers"]
@@ -1866,13 +1866,53 @@ for n in range(3):
     call({"session": "conv-m-x%d" % n, "meta_keys": ["openai/locale"]}, "wait_replies", {"timeout": 0}, client="cli-m")
 ok("m3 cursors pruned with identities", all(k in br.identities.ids or ":" not in k for k in br.replies.cursors))
 rb.IDENTITIES_MAX = 200
+# --- re-audit round 2 (#230) ---
+# N3: agent words match as whole words only (labels still by prefix)
+ok("N3 Casanova allowed", rb.agent_name_conflict("Casanova") is None)
+ok("N3 Novak allowed", rb.agent_name_conflict("Novak") is None)
+ok("N3 echoes allowed", rb.agent_name_conflict("echoes") is None)
+ok("N3 whole word still blocked", rb.agent_name_conflict("my Nova bot") == "Nova"
+   and rb.agent_name_conflict("echo-fan") == "Echo")
+ok("N3 label prefix still blocked", rb.agent_name_conflict("Nova - ChatGPT dot x") is not None)
+# N2: a takeover never re-sends what the previous holder read
+DOTN = {"session": "conv-n-dot", "meta_keys": ["sessionId", "windowId", "openai/session"]}
+CHN = {"session": "conv-n-chat", "meta_keys": ["openai/locale"]}
+call(CHN, "list_sessions", client="cli-m")
+call(DOTN, "rename", {"name": "Nova"}, client="cli-m")
+br.replies.own("c000000000000001", "cli-m")       # an owner recorded before identities
+br.replies.add(sid, "old style result", "c000000000000001")
+br.replies.add(sid, "ownerless item")
+ok("N2 holder reads them", [i["text"] for i in wait(DOTN, client="cli-m")]
+   == ["old style result", "ownerless item"])
+call(CHN, "rename", {"name": "Nova"}, client="cli-m")
+ok("N2 new holder does not get them again", wait(CHN, client="cli-m") == [])
+# NIT: at most one takeover push per 10 minutes
+n0 = len(pushes)
+call(DOTN, "rename", {"name": "Nova"}, client="cli-m")
+call(CHN, "rename", {"name": "Nova"}, client="cli-m")
+ok("NIT takeover pushes throttled", len(pushes) - n0 <= 1)
+# N1: default config (no agents): the auto-bound default agent can be taken back
+os.environ["CREDO_REMOTE_BRIDGE_DIR"] = os.environ["CREDO_REMOTE_BRIDGE_DIR"] + "-n1"
+rb.ensure_dirs()
+os.environ["CREDO_REMOTE_BRIDGE_CONFIG_JSON"] = json.dumps({"sessions": "all"})
+rb.config(refresh=True)
+br = rb.Bridge("https://box-1.example.ts.net")
+D1 = {"session": "conv-n1-dot", "meta_keys": ["sessionId", "windowId", "openai/session"]}
+C1 = {"session": "conv-n1-chat", "meta_keys": ["openai/locale"]}
+kd1 = br.identities.resolve(call(D1, "list_sessions", client="cli-n")["you"]["handle"])
+ok("N1 default agent auto-bound", br.identities.holder("agent") == kd1)
+r = call(C1, "rename", {"name": "agent"}, client="cli-n")
+ok("N1 rename to the default agent moves it", r.get("agent") == "agent")
+r = call(D1, "rename", {"name": "agent"}, client="cli-n")
+ok("N1 take back as the setup text says", r.get("agent") == "agent" and br.identities.holder("agent") == kd1)
+ok("N1 other plain names fine", call(C1, "rename", {"name": "Research"}, client="cli-n").get("code") is None)
 print("\n".join(out))
 EOF
 U230="$(CREDO_REMOTE_BRIDGE_DIR="$TMP/state-u230" python3 "$TMP/unit230.py" "$BRIDGE" "$SID" 2>"$TMP/u230.err")"
 for ln in $U230; do
     case "$ln" in ok_*) pass=$((pass + 1)) ;; *) fail=$((fail + 1)); echo "FAIL: unit230 $ln" ;; esac
 done
-check "unit230 count" 119 "$(printf '%s\n' $U230 | grep -c '^ok_')"
+check "unit230 count" 131 "$(printf '%s\n' $U230 | grep -c '^ok_')"
 [ -s "$TMP/u230.err" ] && { echo "unit230 stderr:"; head -n 20 "$TMP/u230.err"; }
 
 # HTTP level: _meta / header / clientInfo reach the identity, labels in the frames
