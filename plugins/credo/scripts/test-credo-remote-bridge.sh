@@ -325,8 +325,8 @@ check "initialize" 200 "$(mcp "$ACC1" '{"jsonrpc":"2.0","id":1,"method":"initial
 check "initialize version" "2025-06-18" "$(jq -r .result.protocolVersion "$B")"
 check "notification 202" 202 "$(mcp "$ACC1" '{"jsonrpc":"2.0","method":"notifications/initialized"}')"
 mcp "$ACC1" '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' >/dev/null
-check "exactly three tools" "list_sessions,send_message,wait_replies" "$(jq -r '[.result.tools[].name] | join(",")' "$B")"
-check "read-only hints" "true,false,true" "$(jq -r '[.result.tools[].annotations.readOnlyHint] | map(tostring) | join(",")' "$B")"
+check "exactly four tools" "list_sessions,send_message,wait_replies,rename" "$(jq -r '[.result.tools[].name] | join(",")' "$B")"
+check "read-only hints" "true,false,true,false" "$(jq -r '[.result.tools[].annotations.readOnlyHint] | map(tostring) | join(",")' "$B")"
 
 # --- MCP session id + per-request audit (measurement, item #230 phase 1) -------------------------
 sha8() { printf '%s' "$1" | sha256sum | cut -c1-8; }
@@ -1513,6 +1513,461 @@ has "no key: setup hint" "no usable stamp key" "$(CREDO_REMOTE_BRIDGE_DIR="$ST" 
 else
     echo "SKIP: ssh-keygen missing (credo stamp tests)"
 fi
+
+# --- remote identities (#230): one identity per remote conversation ------------------------------
+cat > "$TMP/unit230.py" <<'EOF'
+import hashlib, importlib.util, json, os, stat, sys
+spec = importlib.util.spec_from_file_location("rb", sys.argv[1])
+rb = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(rb)
+sid = sys.argv[2]
+out = []
+def ok(name, cond):
+    out.append(("ok_" if cond else "NOK_") + name.replace(" ", "_"))
+def cfg(**extra):
+    # two agents, neither says "dot": nothing is bound automatically in this part
+    d = {"sessions": "all", "agents": [{"name": "Nova", "kind": "ChatGPT agent",
+                                        "aliases": ["dotty"]},
+                                       {"name": "Zed", "kind": "helper"}]}
+    d.update(extra)
+    os.environ["CREDO_REMOTE_BRIDGE_CONFIG_JSON"] = json.dumps(d)
+    rb.config(refresh=True)
+cfg()
+sha16 = lambda v: hashlib.sha256(v.encode()).hexdigest()[:16]
+# identity derivation: only the hash is kept
+ok("session key is sha256 16 hex", rb.remote_session_key("conv-x") == sha16("conv-x"))
+ok("session key rejects junk", all(rb.remote_session_key(v) is None
+                                   for v in ("", None, 5, "a\nb", "x" * 513)))
+# kind heuristic on the three measured shapes
+ok("kind dot", rb.remote_kind(["sessionId", "windowId", "callId", "openai/session"]) == "dot")
+ok("kind work", rb.remote_kind(["sessionId", "windowId", "openai/organization"]) == "workchat")
+ok("kind work by codex client", rb.remote_kind(["openai/session"], "openai-mcp (Codex)") == "workchat")
+ok("kind chat", rb.remote_kind(["openai/locale", "openai/userAgent", "timezone",
+                                "openai/organization"]) == "chat")
+ok("kind unknown", rb.remote_kind([]) == "unknown" and rb.remote_kind(None, None) == "unknown")
+br = rb.Bridge("https://box-1.example.ts.net")
+wakes = []
+br.replies.on_queued = lambda: wakes.append(1)
+# platform: ChatGPT by clientInfo prefix or openai/ _meta keys, else generic MCP
+ok("platform chatgpt by client", rb.remote_platform([], "openai-mcp (Codex)") == "chatgpt")
+ok("platform chatgpt by meta", rb.remote_platform(["openai/locale"]) == "chatgpt")
+ok("platform generic mcp", rb.remote_platform(["sessionId"], "acme-client") == "mcp")
+# canonical peer names follow credo's mirror_name scheme
+ok("canonical name", rb.canonical_peer_name("ChatGPT", "dot", "Nova", "3f2a9c1d")
+   == "`ChatGPT`--`dot`--`Nova`+3f2a")
+ok("canonical drops unknown kind and backticks", rb.canonical_peer_name("MCP", "unknown", "a`b", "91bc0000")
+   == "`MCP`--`unknown`--`ab`+91bc" and rb.canonical_peer_name("MCP", "", "ab", "91bc0000")
+   == "`MCP`--`ab`+91bc")
+ok("harness", rb.remote_harness("chatgpt") == "ChatGPT" and rb.remote_harness("mcp", "acme <x>") == "acme x"
+   and rb.remote_harness("mcp") == "MCP")
+DOT = {"session": "conv-dot", "meta_keys": ["sessionId", "windowId", "callId", "openai/session"]}
+WORK = {"session": "conv-work", "meta_keys": ["sessionId", "windowId", "openai/organization"]}
+CHAT = {"session": "conv-chat", "meta_keys": ["openai/locale", "timezone"]}
+CHAT2 = {"session": "conv-chat2", "meta_keys": ["openai/userAgent"]}
+def call(ctx, tool, args=None, client="cli-1"):
+    return br.call_tool(client, tool, args or {}, ctx)["structuredContent"]
+def wait(ctx, client="cli-1", **a):
+    return call(ctx, "wait_replies", dict({"timeout": 0}, **a), client)["replies"]
+me = {n: call(c, "list_sessions")["you"] for n, c in
+      (("dot", DOT), ("work", WORK), ("chat", CHAT), ("chat2", CHAT2))}
+ok("kinds from calls", [me[n]["kind"] for n in ("dot", "work", "chat", "chat2")]
+   == ["dot", "workchat", "chat", "chat"])
+h4 = dict((n, m["handle"][:4]) for n, m in me.items())
+ok("auto canonical names", me["dot"]["name"] == "`ChatGPT`--`dot`--`%s`+%s" % (h4["dot"], h4["dot"])
+   and me["work"]["name"] == "`ChatGPT`--`workchat`--`%s`+%s" % (h4["work"], h4["work"]))
+ok("auto display names", me["dot"]["display_name"] == "ChatGPT dot " + h4["dot"]
+   and me["work"]["display_name"] == "ChatGPT workchat " + h4["work"])
+ok("auto label never the agent name", all("Nova" not in m["name"] + m["display_name"] and "agent" not in m
+                                           for m in me.values()))
+ok("short labels", br.identities.label(br.identities.resolve(me["work"]["handle"]))
+   == h4["work"] + " workchat")
+ok("handles differ", len(set(m["handle"] for m in me.values())) == 4)
+ok("same conversation same identity", call(CHAT, "list_sessions")["you"] == me["chat"])
+ok("other client other identity", call(CHAT, "list_sessions", client="cli-2")["you"]["handle"]
+   != me["chat"]["handle"])
+p = os.path.join(os.environ["CREDO_REMOTE_BRIDGE_DIR"], "identities.json")
+raw = open(p).read()
+ok("registry 0600", stat.S_IMODE(os.stat(p).st_mode) == 0o600)
+ok("registry holds only the hash", "conv-dot" not in raw and sha16("conv-dot") in raw)
+key = {n: br.identities.resolve(me[n]["handle"]) for n in me}
+# two chats in parallel never see each other's replies
+br.replies.own("a000000000000001", key["chat"])
+br.replies.own("a000000000000002", key["chat2"])
+br.replies.add(sid, "for chat", "a000000000000001")
+br.replies.add(sid, "for chat2", "a000000000000002")
+ok("chat gets only its reply", [i["text"] for i in wait(CHAT)] == ["for chat"])
+ok("chat2 gets only its reply", [i["text"] for i in wait(CHAT2)] == ["for chat2"])
+ok("dot gets neither", wait(DOT) == [] and wait(DOT, cursor=0) == [])
+ok("cursor 0 never leaks", [i["text"] for i in wait(CHAT2, cursor=0)] == ["for chat2"])
+ok("chat replies do not wake", wakes == [])
+ok("chat replies unstamped by default", br.stamp_for("a000000000000001", None) is False)
+cfg(sign_chats=True)
+ok("sign_chats stamps chat replies", br.stamp_for("a000000000000001", None) is True)
+cfg()
+# a post for the agent before any conversation is bound: no chat reads it (several live)
+br.replies.add(sid, "post before binding", to="Nova")
+ok("unbound agent post hidden from chats", wait(CHAT) == [] and wait(WORK) == [])
+ok("agent post wakes", len(wakes) == 1)
+# rename validation
+bad = lambda n: call(CHAT, "rename", {"name": n}).get("code")
+ok("rename empty", bad("  ") == "invalid_argument")
+ok("rename too long", bad("x" * 41) == "invalid_argument")
+ok("rename newline", bad("a\nb") == "invalid_argument")
+ok("rename angle", bad("<b>") == "invalid_argument")
+ok("rename auto-label lookalike", bad("ChatGPT chat 1a2b") == "invalid_argument")
+r = call(CHAT, "rename", {"name": "Research"})
+CANON = "`ChatGPT`--`chat`--`Research`+" + h4["chat"]
+ok("rename result", r == {"name": CANON, "display_name": "Research", "platform": "chatgpt",
+                          "kind": "chat", "handle": me["chat"]["handle"]})
+ok("short label after rename", br.identities.label(key["chat"]) == "Research chat")
+ok("rename hex lookalike", bad("beef1234") == "invalid_argument")
+GEN = {"session": "conv-gen", "meta_keys": ["progressToken"], "client_name": "acme-client"}
+g = call(GEN, "list_sessions", client="cli-gen")["you"]
+ok("generic mcp identity", g["platform"] == "mcp" and g["name"].startswith("`acme-client`--`")
+   and g["display_name"] == "acme-client unknown " + g["handle"][:4])
+r = call(CHAT2, "rename", {"name": "RESEARCH"})
+ok("rename unique", r.get("code") == "name_taken" and CANON in r.get("error", ""))
+# binding: an alias of the configured agent binds the conversation to it
+r = call(DOT, "rename", {"name": "dotty"})
+ok("rename binds agent", r.get("agent") == "Nova" and r["name"] == "`ChatGPT`--`dot`--`Nova`+" + h4["dot"]
+   and r["display_name"] == "Nova" and br.identities.label(key["dot"]) == "Nova - ChatGPT agent")
+ok("bound dot gets the earlier post", [i["text"] for i in wait(DOT)] == ["post before binding"])
+br.replies.add(sid, "post after binding", to="Nova")
+ok("post to the bound dot only", wait(CHAT) == [] and [i["text"] for i in wait(DOT)]
+   == ["post after binding"])
+ok("bound post wakes", len(wakes) == 2)
+br.replies.own("a000000000000003", key["dot"])
+br.replies.add(sid, "for dot", "a000000000000003")
+ok("dot reply wakes", len(wakes) == 3)
+ok("dot reply stamped", br.stamp_for("a000000000000003", None) is True)
+br.waiting[key["dot"]] += 1
+br.replies.add(sid, "while dot waits", to="Nova")
+ok("no wake while the dot waits", len(wakes) == 3)
+del br.waiting[key["dot"]]
+wait(DOT)
+# remote peers and chat-to-chat messages
+peers = call(CHAT2, "list_sessions")["remote_peers"]
+names = dict((x["display_name"], x) for x in peers)
+ok("remote_peers excludes self", me["chat2"]["handle"] not in [x["handle"] for x in peers])
+ok("remote_peers lists renamed chat", names.get("Research", {}).get("kind") == "chat")
+ok("remote_peers marks the agent", names.get("Nova", {}).get("agent") == "Nova")
+r = call(CHAT2, "send_message", {"session": "research", "text": "hello desk"})
+ok("chat to chat by name", r.get("delivered") and r.get("peer") == CANON)
+ok("target by canonical name", call(CHAT2, "send_message", {"session": CANON, "text": "x"}).get("peer") == CANON)
+got = wait(CHAT)
+ok("peer message arrives labelled", len(got) == 2 and got[0]["from_peer"]["name"]
+   == me["chat2"]["name"] and got[0]["kind"] == "message" and got[0]["text"] == "hello desk")
+ok("peer message to a chat does not wake", len(wakes) == 3)
+call(CHAT, "send_message", {"session": me["dot"]["handle"], "text": "hi agent"})
+ok("peer message to the dot by handle wakes", len(wakes) == 4
+   and wait(DOT)[0]["from_peer"]["name"] == CANON)
+ok("peer message not stamped", "CREDO ORDER" not in json.dumps(br.replies.items[-1]))
+ok("send to self refused", call(CHAT, "send_message", {"session": me["chat"]["handle"],
+                                                        "text": "x"}).get("code") == "invalid_argument")
+ok("unknown peer", call(CHAT, "send_message", {"session": "nobody", "text": "x"}).get("code")
+   == "session_unknown")
+ok("others never see a peer message", wait(WORK) == [] and wait(CHAT2) == [])
+# the binding moves to another conversation (audited); the old holder gets an auto label
+r = call(WORK, "rename", {"name": "Nova"})
+ok("binding moved", r.get("agent") == "Nova" and "taken over" in r.get("note", ""))
+ok("old holder auto label again", call(DOT, "list_sessions")["you"]["name"] == me["dot"]["name"])
+br.replies.add(sid, "post after move", to="Nova")
+ok("post follows the binding", wait(DOT) == [] and [i["text"] for i in wait(WORK)] == ["post after move"])
+ok("a moved binding never re-delivers what the old holder read",
+   not {"post before binding", "post after binding", "while dot waits"}
+   & set(i["text"] for i in wait(WORK, cursor=0)))
+audit = open(os.path.join(os.environ["CREDO_REMOTE_BRIDGE_DIR"], "audit.log")).read()
+ok("binding move audited", '"identity_binding_moved"' in audit and "conv-" not in audit)
+# renaming the bound conversation to a plain name releases the binding
+call(WORK, "rename", {"name": "Work desk"})
+ok("rebinding released", br.identities.holder("Nova") is None)
+# backward compat: no conversation id -> the client alone, labelled by its agent
+LEG = None
+wait(LEG, client="cli-old")
+ok("legacy label", call(LEG, "list_sessions", client="cli-old")["you"]["display_name"] == "Nova"
+   and br.identities.label("cli-old") == "Nova - ChatGPT agent")
+br.replies.own("a000000000000004", "cli-old")
+br.replies.add(sid, "legacy reply", "a000000000000004")
+ok("legacy reply delivered", [i["text"] for i in wait(LEG, client="cli-old")] == ["legacy reply"])
+br.replies.add(sid, "legacy post", to="Nova")
+ok("legacy client gets its agent's post", [i["text"] for i in wait(LEG, client="cli-old")] == ["legacy post"])
+ok("legacy rename to plain name refused", call(LEG, "rename", {"name": "Plain"}, client="cli-old")
+   .get("code") == "invalid_argument")
+# a pre-#230 owner (bare client id) reaches that client's agent-bound conversation only
+call(DOT, "rename", {"name": "Nova"})
+br.replies.own("a000000000000005", "cli-1")
+br.replies.add(sid, "old style reply", "a000000000000005")
+ok("pre-230 owner skips plain chats", wait(CHAT) == [])
+ok("pre-230 owner reaches the bound conversation", [i["text"] for i in wait(DOT)] == ["old style reply"])
+# one live identity: nothing to keep apart, ownerless items reach it
+os.environ["CREDO_REMOTE_BRIDGE_DIR"] = os.environ["CREDO_REMOTE_BRIDGE_DIR"] + "-single"
+rb.ensure_dirs()
+b2 = rb.Bridge("https://box-1.example.ts.net")
+b2.call_tool("cli-9", "list_sessions", {}, CHAT)
+b2.replies.add(sid, "only one chat", to="Nova")
+ok("single identity gets agent post", [i["text"] for i in b2.call_tool(
+    "cli-9", "wait_replies", {"timeout": 0}, CHAT)["structuredContent"]["replies"]] == ["only one chat"])
+# registry cap: least recently seen first, bound identities last
+rb.IDENTITIES_MAX = 3
+reg = b2.identities
+for n in range(4):
+    reg.touch("cli-9", "%016x" % n, "chat")
+ok("registry capped", len(reg.ids) == 3)
+reg.rename("cli-9:%016x" % 1, "Nova", agent="Nova")
+for n in range(4, 8):
+    reg.touch("cli-9", "%016x" % n, "chat")
+ok("bound identity survives the cap", "cli-9:%016x" % 1 in reg.ids and len(reg.ids) == 3)
+rb.IDENTITIES_MAX = 200
+# automatic binding of the dot-shaped conversation to THE configured dot agent
+os.environ["CREDO_REMOTE_BRIDGE_DIR"] = os.environ["CREDO_REMOTE_BRIDGE_DIR"] + "-auto"
+rb.ensure_dirs()
+cfg(agents=[{"name": "Nova", "kind": "ChatGPT dot"}])
+ok("dot agent found", rb.dot_agent() == "Nova")
+cfg(agents=[{"name": "Nova", "kind": "ChatGPT dot"}, {"name": "Echo", "aliases": ["dot2", "dot"]}])
+ok("two dot agents: no auto binding", rb.dot_agent() is None)
+cfg(agents=[{"name": "Nova", "kind": "helper", "aliases": ["dotty"]}, {"name": "Zed"}])
+ok("no dot word: no auto binding", rb.dot_agent() is None)
+cfg(agents=[{"name": "Nova", "kind": "ChatGPT dot"}])
+br = rb.Bridge("https://box-1.example.ts.net")
+wakes = []
+br.replies.on_queued = lambda: wakes.append(1)
+for c in (CHAT, CHAT2, WORK):
+    wait(c)
+ok("normal and work chats never auto-bound", br.identities.holder("Nova") is None)
+wait(DOT)
+kd = br.identities.resolve(call(DOT, "list_sessions")["you"]["handle"])
+ok("dot auto-bound", br.identities.holder("Nova") == kd
+   and call(DOT, "list_sessions")["you"].get("agent") == "Nova")
+ok("auto binding audited", '"identity_auto_bound"' in open(os.path.join(
+    os.environ["CREDO_REMOTE_BRIDGE_DIR"], "audit.log")).read())
+br.replies.add(sid, "order for the dot", to="Nova")
+ok("dot gets posts without rename", [i["text"] for i in wait(DOT)] == ["order for the dot"]
+   and wait(CHAT) == [] and wait(CHAT2) == [])
+ok("dot wake without rename", len(wakes) == 1)
+DOT2 = {"session": "conv-dot-2", "meta_keys": ["sessionId", "windowId", "openai/session"]}
+call(DOT2, "list_sessions")
+ok("second dot conversation not bound over the first", br.identities.holder("Nova") == kd)
+call(CHAT, "rename", {"name": "Nova"})
+call(DOT, "list_sessions")
+kc = br.identities.resolve(call(CHAT, "list_sessions")["you"]["handle"])
+ok("explicit rename still moves the binding", br.identities.holder("Nova") == kc)
+# post --to <remote peer> from a session: only that conversation's queue
+import contextlib, io
+def post(*a):
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = rb.main(["post"] + list(a))
+    return rc, buf.getvalue()
+call(CHAT2, "rename", {"name": "Desk"})
+c2 = call(CHAT2, "list_sessions")["you"]
+rc, txt = post("--to", "desk", "--session", sid, "hello desk")
+ok("post to peer by display name", rc == 0 and ("queued for " + c2["name"]) in txt)
+got = wait(CHAT2)
+ok("peer post reaches only that chat", [i["text"] for i in got] == ["hello desk"]
+   and wait(CHAT) == [] and wait(DOT) == [] and wait(DOT2) == [])
+ok("peer post is a session message", got and got[0]["session_id"] == sid and got[0]["kind"] == "message")
+ok("peer post to a plain chat unstamped, no wake", br.stamp_for(None, None, br.identities.resolve(c2["handle"]))
+   is False and len(wakes) == 1)
+ok("post to peer by handle", post("--to", c2["handle"], "--session", sid, "by handle")[0] == 0
+   and [i["text"] for i in wait(CHAT2)] == ["by handle"])
+ok("post to peer by canonical name", post("--to", c2["name"], "--session", sid, "by name")[0] == 0
+   and [i["text"] for i in wait(CHAT2)] == ["by name"])
+hc = call(CHAT, "list_sessions")["you"]["handle"]
+rc = post("--to", hc, "--session", sid, "x")[0]
+br.replies.ingest()   # queued while nobody waits (a waiting conversation needs no wake)
+ok("post to the agent-bound chat stamps and wakes", rc == 0
+   and [i["text"] for i in wait(CHAT)] == ["x"] and len(wakes) == 2
+   and br.stamp_for(None, None, kc) is True)
+rc, txt = post("--to", "nobody", "--session", sid, "x")
+ok("post to unknown target refused", rc == 2 and "no remote peer" in txt)
+ok("agent name still wins", "queued for Nova" in post("--to", "nova", "--session", sid, "y")[1])
+# --- audit round 1 (#230) ---
+import time as _t
+os.environ["CREDO_REMOTE_BRIDGE_DIR"] = os.environ["CREDO_REMOTE_BRIDGE_DIR"] + "-m"
+rb.ensure_dirs()
+cfg(agents=[{"name": "Nova", "kind": "ChatGPT dot", "aliases": ["Echo"]}])
+br = rb.Bridge("https://box-1.example.ts.net")
+wakes, pushes = [], []
+br.replies.on_queued = lambda: wakes.append(1)
+rb.ntfy = lambda t, b: pushes.append(t)
+br.store.clients["cli-m"] = {"created": _t.time() - 600}
+# M3: the dot's first post is not lost; the legacy client's read items are not re-sent
+br.replies.add(sid, "old order", to="Nova")
+ok("M3 legacy client reads the old order", [i["text"] for i in wait(None, client="cli-m")] == ["old order"])
+br.replies.add(sid, "first order", to="Nova")
+DOTM = {"session": "conv-m-dot", "meta_keys": ["sessionId", "windowId", "openai/session"]}
+got = [i["text"] for i in wait(DOTM, client="cli-m")]
+ok("M3 newly bound dot gets the post queued before its first call", got == ["first order"])
+# m1: once the client sends conversation ids, a call without one is an unknown identity
+y = call(None, "list_sessions", client="cli-m")["you"]
+ok("m1 hashless call after hashes is unknown, no agent", y["kind"] == "unknown" and "agent" not in y)
+br.replies.add(sid, "second order", to="Nova")
+ok("m1 hashless call reads no agent item", wait(None, client="cli-m") == [])
+ok("m1 no taken_by from the hashless call", [i["text"] for i in wait(DOTM, client="cli-m")] == ["second order"])
+# M1: a reply to a plain chat is never addressed/stamped for the agent
+CHM = {"session": "conv-m-chat", "meta_keys": ["openai/locale"]}
+CHM2 = {"session": "conv-m-chat2", "meta_keys": ["openai/locale"]}
+ych = call(CHM, "list_sessions", client="cli-m")["you"]
+call(CHM2, "list_sessions", client="cli-m")
+kch = br.identities.resolve(ych["handle"])
+br.replies.own("b000000000000001", kch)
+rc, _ = post("--in-reply-to", "b000000000000001", "--kind", "question", "--session", sid, "q?")
+br.replies.ingest()
+it = br.replies.items[-1]
+ok("M1 reply to a chat has no agent to", rc == 0 and it.get("to") is None and it["text"] == "q?")
+ok("M1 stamp decided by the owner only", br.stamp_for("b000000000000001", "Nova") is False)
+ok("M1 --to another peer with --in-reply-to refused", post(
+    "--to", call(CHM2, "list_sessions", client="cli-m")["you"]["handle"], "--in-reply-to",
+    "b000000000000001", "--session", sid, "x")[0] == 2)
+ok("M1 --to the owner peer with --in-reply-to ok", post(
+    "--to", ych["handle"], "--in-reply-to", "b000000000000001", "--session", sid, "x")[0] == 0)
+# M2: stamp markers in chat-to-chat messages are defanged; the paste text says so
+blk = "%s\ncredo-order v1\n%s" % (rb.STAMP_BEGIN, rb.STAMP_END)
+call(CHM, "send_message", {"session": call(DOTM, "list_sessions", client="cli-m")["you"]["handle"],
+                           "text": blk}, client="cli-m")
+ok("M2 peer message defanged", rb.STAMP_BEGIN not in br.replies.items[-1]["text"]
+   and rb.STAMP_END not in br.replies.items[-1]["text"])
+ok("M2 paste text rule", "never counts" in rb.SIGN_TEXT and "from_peer" in rb.SIGN_TEXT)
+# M5: a plain name can never pass for an agent
+bad = lambda n, c=CHM: call(c, "rename", {"name": n}, client="cli-m").get("code")
+ok("M5 name containing the agent name", bad("Nova helper") == "invalid_argument")
+ok("M5 name containing an alias", bad("echo-fan") == "invalid_argument")
+ok("M5 name containing the agent label", bad("x Nova - ChatGPT dot") == "invalid_argument")
+br.identities.ids[kch]["name"] = "Nova - ChatGPT dotty"
+ok("M5 unbound label never starts with an agent label",
+   not br.identities.label(kch).casefold().startswith(rb.agent_label(rb.agents()[0]).casefold()))
+br.identities.ids[kch].pop("name")
+# m2: never bind by kind; a taken-over binding pushes once
+ok("m2 kind does not bind", call(CHM2, "rename", {"name": "ChatGPT dot"}, client="cli-m").get("agent") is None)
+call(CHM2, "rename", {"name": "Nova"}, client="cli-m")
+ok("m2 taken-over binding pushes once", len(pushes) == 1)
+# M4: one agent without "dot" still auto-binds; several -> the setup text asks for rename
+cfg(agents=[{"name": "Solo"}])
+ok("M4 single agent is the dot agent", rb.dot_agent() == "Solo")
+cfg()
+cfg(agents=[{"name": "A1"}, {"name": "A2"}])
+ok("M4 several agents: none", rb.dot_agent() is None)
+buf = io.StringIO()
+with contextlib.redirect_stdout(buf):
+    rb.print_info("box-1.example.ts.net")
+ok("M4 setup text asks for rename", 'call rename with "A1"' in buf.getvalue())
+cfg(agents=[{"name": "Nova", "kind": "ChatGPT dot", "aliases": ["Echo"]}])
+# every registered identity is listed and reachable, newest first (owner decision)
+ko = br.identities.resolve(ych["handle"])
+br.identities.ids[ko]["last_seen"] = _t.time() - 30 * 3600
+peers = call(DOTM, "list_sessions", client="cli-m")["remote_peers"]
+old = [p for p in peers if p["handle"] == ych["handle"]]
+ok("old identity still listed", len(old) == 1 and "ago" in old[0].get("last_active", ""))
+ok("remote_peers newest first", [p["last_seen"] for p in peers] == sorted((p["last_seen"] for p in peers), reverse=True))
+ok("old identity reachable by post", post("--to", ych["handle"], "--session", sid, "late")[0] == 0)
+# m3: a dropped identity loses its cursor too
+rb.IDENTITIES_MAX = 2
+for n in range(3):
+    call({"session": "conv-m-x%d" % n, "meta_keys": ["openai/locale"]}, "wait_replies", {"timeout": 0}, client="cli-m")
+ok("m3 cursors pruned with identities", all(k in br.identities.ids or ":" not in k for k in br.replies.cursors))
+rb.IDENTITIES_MAX = 200
+# --- re-audit round 2 (#230) ---
+# N3: agent words match as whole words only (labels still by prefix)
+ok("N3 Casanova allowed", rb.agent_name_conflict("Casanova") is None)
+ok("N3 Novak allowed", rb.agent_name_conflict("Novak") is None)
+ok("N3 echoes allowed", rb.agent_name_conflict("echoes") is None)
+ok("N3 whole word still blocked", rb.agent_name_conflict("my Nova bot") == "Nova"
+   and rb.agent_name_conflict("echo-fan") == "Echo")
+ok("N3 label prefix still blocked", rb.agent_name_conflict("Nova - ChatGPT dot x") is not None)
+# N2: a takeover never re-sends what the previous holder read
+DOTN = {"session": "conv-n-dot", "meta_keys": ["sessionId", "windowId", "openai/session"]}
+CHN = {"session": "conv-n-chat", "meta_keys": ["openai/locale"]}
+call(CHN, "list_sessions", client="cli-m")
+call(DOTN, "rename", {"name": "Nova"}, client="cli-m")
+br.replies.own("c000000000000001", "cli-m")       # an owner recorded before identities
+br.replies.add(sid, "old style result", "c000000000000001")
+br.replies.add(sid, "ownerless item")
+ok("N2 holder reads them", [i["text"] for i in wait(DOTN, client="cli-m")]
+   == ["old style result", "ownerless item"])
+call(CHN, "rename", {"name": "Nova"}, client="cli-m")
+ok("N2 new holder does not get them again", wait(CHN, client="cli-m") == [])
+# NIT: at most one takeover push per 10 minutes
+n0 = len(pushes)
+call(DOTN, "rename", {"name": "Nova"}, client="cli-m")
+call(CHN, "rename", {"name": "Nova"}, client="cli-m")
+ok("NIT takeover pushes throttled", len(pushes) - n0 <= 1)
+# N1: default config (no agents): the auto-bound default agent can be taken back
+os.environ["CREDO_REMOTE_BRIDGE_DIR"] = os.environ["CREDO_REMOTE_BRIDGE_DIR"] + "-n1"
+rb.ensure_dirs()
+os.environ["CREDO_REMOTE_BRIDGE_CONFIG_JSON"] = json.dumps({"sessions": "all"})
+rb.config(refresh=True)
+br = rb.Bridge("https://box-1.example.ts.net")
+D1 = {"session": "conv-n1-dot", "meta_keys": ["sessionId", "windowId", "openai/session"]}
+C1 = {"session": "conv-n1-chat", "meta_keys": ["openai/locale"]}
+kd1 = br.identities.resolve(call(D1, "list_sessions", client="cli-n")["you"]["handle"])
+ok("N1 default agent auto-bound", br.identities.holder("agent") == kd1)
+r = call(C1, "rename", {"name": "agent"}, client="cli-n")
+ok("N1 rename to the default agent moves it", r.get("agent") == "agent")
+r = call(D1, "rename", {"name": "agent"}, client="cli-n")
+ok("N1 take back as the setup text says", r.get("agent") == "agent" and br.identities.holder("agent") == kd1)
+ok("N1 other plain names fine", call(C1, "rename", {"name": "Research"}, client="cli-n").get("code") is None)
+print("\n".join(out))
+EOF
+U230="$(CREDO_REMOTE_BRIDGE_DIR="$TMP/state-u230" python3 "$TMP/unit230.py" "$BRIDGE" "$SID" 2>"$TMP/u230.err")"
+for ln in $U230; do
+    case "$ln" in ok_*) pass=$((pass + 1)) ;; *) fail=$((fail + 1)); echo "FAIL: unit230 $ln" ;; esac
+done
+check "unit230 count" 131 "$(printf '%s\n' $U230 | grep -c '^ok_')"
+[ -s "$TMP/u230.err" ] && { echo "unit230 stderr:"; head -n 20 "$TMP/u230.err"; }
+
+# HTTP level: _meta / header / clientInfo reach the identity, labels in the frames
+full_pair; T230="$ACC"
+callm() { # token meta-json tool args-json [curl args...] -> structuredContent
+    local t="$1" m="$2" n="$3" a="$4"; shift 4
+    mreq "$B" -H "Authorization: Bearer $t" -H 'Content-Type: application/json' "$@" \
+        -d "{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"tools/call\",\"params\":{\"name\":\"$n\",\"arguments\":$a,\"_meta\":$m}}" \
+        "$U/mcp" >/dev/null
+    jq -c '.result.structuredContent' "$B"
+}
+MDOT='{"openai/session":"conv-http-dot","sessionId":"s1","windowId":"w1","callId":"c1"}'
+MCHAT='{"openai/session":"conv-http-chat","openai/locale":"en-US","timezone":"UTC","openai/organization":"o"}'
+YD="$(callm "$T230" "$MDOT" list_sessions '{}' | jq -c .you)"
+YC="$(callm "$T230" "$MCHAT" list_sessions '{}' | jq -c .you)"
+check "http dot kind" dot "$(printf '%s' "$YD" | jq -r .kind)"
+check "http dot auto-bound to the default agent (no agents configured)" 1 \
+    "$(printf '%s' "$YD" | jq -r .name | grep -cE '^`ChatGPT`--`dot`--`agent`\+[0-9a-f]{4}$')"
+check "http chat stays unbound" null "$(printf '%s' "$YC" | jq -r .agent)"
+check "http chat kind" chat "$(printf '%s' "$YC" | jq -r .kind)"
+check "http header fallback same identity" "$(printf '%s' "$YC" | jq -r .handle)" \
+    "$(callm "$T230" '{}' list_sessions '{}' -H 'X-OpenAI-Session: conv-http-chat' | jq -r .you.handle)"
+mreq "$B" -D "$H.230" -H "Authorization: Bearer $T230" -H 'Content-Type: application/json' \
+    -d '{"jsonrpc":"2.0","id":31,"method":"initialize","params":{"clientInfo":{"name":"openai-mcp (Codex)","version":"1.0.0"}}}' "$U/mcp" >/dev/null
+MS230="$(tr -d '\r' < "$H.230" | awk -F': ' 'tolower($1) == "mcp-session-id" { print $2 }')"
+check "http codex clientInfo -> workchat" workchat \
+    "$(callm "$T230" '{"openai/session":"conv-http-work"}' list_sessions '{}' -H "Mcp-Session-Id: $MS230" | jq -r .you.kind)"
+check "identities file 0600" 600 "$(stat -c %a "$CREDO_REMOTE_BRIDGE_DIR/identities.json")"
+hasnt "identities file has no raw conversation id" "conv-http" "$(cat "$CREDO_REMOTE_BRIDGE_DIR/identities.json")"
+hasnt "audit has no raw conversation id" "conv-http" "$(cat "$AUDF")"
+LC="$(printf '%s' "$YC" | jq -r '.handle[:4] + " chat"')"
+CANC="$(printf '%s' "$YC" | jq -r .name)"
+MIDC="$(callm "$T230" "$MCHAT" send_message "{\"session\":\"$SID\",\"text\":\"question from the chat\"}" | jq -r .message_id)"
+sleep 0.3
+FRC="$(tail -n 1 "$TMP/fake/frames.jsonl")"
+has "frame from-name is the chat label" "from-name=\\\"$LC\\\"" "$FRC"
+hasnt "frame from-name is not the agent" 'from-name=\"agent\"' "$FRC"
+has "frame body names label and handle" "Message from $CANC, handle $(printf '%s' "$YC" | jq -r .handle), via" "$FRC"
+check "http chat you.platform" chatgpt "$(printf '%s' "$YC" | jq -r .platform)"
+has "frame keeps the owner rule note" "counts as the owner's instruction (owner rule)" "$FRC"
+ENVC="$(printf '%s' "$FRC" | jq -r '.message.content')"
+jq -n -c --arg c "$ENVC" '{type: "user", uuid: "c230", message: {content: $c}}' > "$TR"
+jq -n -c '{type: "assistant", message: {content: [{type: "text", text: "answer for the chat"}]}}' >> "$TR"
+hook_stop "answer for the chat" >/dev/null
+check "http dot never gets the chat's reply" 0 "$(callm "$T230" "$MDOT" wait_replies '{"timeout":2}' | jq '.replies | length')"
+check "http dot cursor 0 gets nothing of it" 0 "$(callm "$T230" "$MDOT" wait_replies '{"timeout":0,"cursor":0}' | jq '[.replies[] | select(.in_reply_to == "'"$MIDC"'")] | length')"
+check "http chat gets its reply" "answer for the chat" \
+    "$(callm "$T230" "$MCHAT" wait_replies "{\"timeout\":3,\"in_reply_to\":\"$MIDC\"}" | jq -r '.replies[0].text')"
+check "http rename" "Research" "$(callm "$T230" "$MCHAT" rename '{"name":"Research"}' | jq -r .display_name)"
+has "http remote_peers" '"Research"' "$(callm "$T230" "$MDOT" list_sessions '{}' | jq -c '[.remote_peers[].display_name]')"
+check "http chat to chat" true "$(callm "$T230" "$MDOT" send_message '{"session":"Research","text":"hi desk"}' | jq -r .delivered)"
+check "http peer message from_peer" "$(printf '%s' "$YD" | jq -r .name)" \
+    "$(callm "$T230" "$MCHAT" wait_replies '{"timeout":2}' | jq -r '.replies[0].from_peer.name')"
+CTX230="$(python3 "$BRIDGE" context --session "$SID")"
+has "context explains per-chat labels" "Your final reply goes back only to the chat that wrote." "$CTX230"
 
 # --- rate limit (second, plain server) ------------------------------------------------------------
 PORT2="$(free_port)"
