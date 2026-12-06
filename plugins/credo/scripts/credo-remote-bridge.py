@@ -558,6 +558,26 @@ def dot_agent():
     return hits[0] if len(hits) == 1 else None
 
 
+WORKCHAT_WORD_RE = re.compile(r"(?<![A-Za-z0-9])work[ _-]?chat(?![A-Za-z0-9])", re.I)
+CHAT_WORD_RE = re.compile(r"(?<![A-Za-z0-9])chat(?![A-Za-z0-9])", re.I)
+
+
+def agent_kind_token(a):
+    """The kind token (KINDS_REMOTE) a configured agent's kind text names: "workchat"
+    ("work chat", "workchat"), "dot", "chat" as a whole word ("ChatGPT" alone is no kind);
+    else "dot" for THE dot agent (dot_agent), else None (the config says nothing)."""
+    text = str((a or {}).get("kind") or "")
+    if WORKCHAT_WORD_RE.search(text):
+        return "workchat"
+    if DOT_WORD_RE.search(text):
+        return "dot"
+    if CHAT_WORD_RE.search(text):
+        return "chat"
+    if a and a.get("name") and a["name"] == dot_agent():
+        return "dot"
+    return None
+
+
 def agents_configured():
     """True when remote.bridge.agents / remote.bridge.agent name real agents (not only the
     built-in default agent)."""
@@ -1528,8 +1548,10 @@ def remote_kind(meta_keys, client_name=""):
     which kind of remote conversation made a tool call, from the KEYS of params._meta and
     the clientInfo name of the MCP session it presented.
       workchat: clientInfo "openai-mcp (Codex)", or sessionId/windowId plus
+                openai/organization when the clientInfo is unknown
+      dot:      sessionId/windowId with another clientInfo (the ChatGPT agent presents
+                "openai-mcp" and may carry openai/organization too) or without
                 openai/organization
-      dot:      sessionId/windowId without openai/organization (the ChatGPT agent)
       chat:     no sessionId, but openai/locale, openai/userAgent or timezone
       unknown:  anything else
     The kind only shapes the names; it never grants anything."""
@@ -1537,7 +1559,7 @@ def remote_kind(meta_keys, client_name=""):
     if "codex" in str(client_name or "").lower():
         return "workchat"
     if "sessionId" in keys or "windowId" in keys:
-        return "workchat" if "openai/organization" in keys else "dot"
+        return "workchat" if "openai/organization" in keys and not client_name else "dot"
     if keys & {"openai/locale", "openai/userAgent", "timezone"}:
         return "chat"
     return "unknown"
@@ -1655,6 +1677,7 @@ class Identities(object):
             if e.get("agent") and self.bindings.get(e["agent"]) != k:
                 e.pop("agent", None)
         write_json(sp("identities.json"), {"ids": self.ids, "bindings": self.bindings})
+        save_known_names(self)
 
     def touch(self, client, session_hash, kind, platform="mcp", app=""):
         """The caller's identity key; records it (created, last_seen, kind, platform and,
@@ -1757,8 +1780,20 @@ class Identities(object):
         return remote_harness(e.get("platform"), e.get("app"))
 
     def kind(self, key):
-        k = (self.ids.get(key) or {}).get("kind")
+        """The kind token: for an identity bound to a configured agent the kind its config
+        names (agent_kind_token), never the call-shape heuristic; else (and when the
+        agent's kind text names none) the stored heuristic kind."""
+        with self.lock:
+            agent = self._agent(key)
+            k = agent_kind_token(agent_by_name(agent)) if agent else None
+            k = k or (self.ids.get(key) or {}).get("kind")
         return k if k in KINDS_REMOTE else "unknown"
+
+    def known_display(self):
+        """Display names of the identities that have a name of their own (set by rename,
+        which checked it with secret_name_error, or a bound agent's configured name)."""
+        with self.lock:
+            return [self.display_name(k) for k in self.live() if self.renamed(k)]
 
     def display_name(self, key):
         """The name part: the bound agent's name, the name set by `rename`, else the
@@ -2251,6 +2286,9 @@ class Bridge(object):
                "platform": who["platform"], "kind": who["kind"], "handle": who["handle"]}
         if who.get("agent"):
             out["agent"] = who["agent"]
+            ak = agent_by_name(who["agent"])["kind"]
+            if ak:
+                out["agent_kind"] = ak
         return out
 
     def remote_peers(self, who):
@@ -2269,6 +2307,9 @@ class Bridge(object):
                  "last_active": ago(time.time() - seen)}
             if w.get("agent") and not w["legacy"]:
                 p["agent"] = w["agent"]
+                ak = agent_by_name(w["agent"])["kind"]
+                if ak:
+                    p["agent_kind"] = ak
             out.append(p)
         return out
 
@@ -2281,6 +2322,7 @@ class Bridge(object):
 
     def tool_list(self, who, args):
         rows = exposed_sessions()
+        save_known_names(self.identities, [r["name"] for r in rows])
         return text_result({"sessions": [
             {"name": r["name"], "session_id": r["session"], "status": r["status"],
              "machine": "this" if r["kind"] == "local" else "lan",
@@ -4038,9 +4080,10 @@ def run_post(args):
     raw = SIGNED_BLOCK_RE.sub(keep, text)
     text = mask_pair_codes(raw)
     known = known_peer_names()
+    display = known_display_names()
     for blk in blocks:
         body = blk.split("\norder:\n", 1)[-1].split("-----END CREDO ORDER-----", 1)[0]
-        masked = redact_text(mask_pair_codes(body), known)
+        masked = redact_text(mask_pair_codes(body), known, display=display)
         if masked is None:
             print("post: masking failed, nothing queued")
             return 2
@@ -4048,7 +4091,7 @@ def run_post(args):
             print("post: the signed order contains secret-like text; remove it and sign again")
             return 2
     ev["event"]["text"] = text
-    out = redact_json(ev, known)
+    out = redact_json(ev, known, display=display)
     if out is None:
         print("post: masking failed, nothing queued")
         return 2
@@ -4108,14 +4151,51 @@ def known_peer_names():
     return [n for n in dict.fromkeys(names) if isinstance(n, str) and n][:KNOWN_NAMES_MAX]
 
 
-def redact_json(obj, known=None, skip_runs=False):
+def known_display_names():
+    """The display names of registered remote conversations that have a name of their own,
+    for the redact filter's known_display list (exempt from its long-run rule only)."""
+    try:
+        return Identities().known_display()[:KNOWN_NAMES_MAX]
+    except Exception:   # a broken registry only costs the exemption
+        return []
+
+
+def save_known_names(reg, sessions=None):
+    """Write known-names.json (0600) next to identities.json: the canonical and display
+    names of the registered remote conversations and the full names of the exposed
+    sessions (sessions None: keep the ones stored). The Stop hook capture reads it with one
+    jq call and passes the lists to the redact filter, so an automatic reply keeps the same
+    names readable as `post` does. Never raises (the cache is only a convenience)."""
+    try:
+        path = sp("known-names.json")
+        if sessions is None:
+            old = read_json(path, {}) or {}
+            sessions = old.get("sessions") if isinstance(old, dict) else []
+        sessions = [n for n in (sessions or []) if isinstance(n, str) and n]
+        with reg.lock:
+            keys = reg.live()
+            canonical = [reg.canonical(k) for k in keys]
+            display = reg.known_display()
+        data = {"canonical": canonical[:KNOWN_NAMES_MAX],
+                "display": display[:KNOWN_NAMES_MAX],
+                "sessions": list(dict.fromkeys(sessions))[:KNOWN_NAMES_MAX]}
+        if read_json(path, None) != data:
+            write_json(path, data)
+    except Exception:
+        pass
+
+
+def redact_json(obj, known=None, skip_runs=False, display=None):
     """obj masked by the shared redact filter (JSON string), or None when jq fails.
     known: exact peer names the filter keeps as they are (see known_peer_names);
-    skip_runs: leave out the long-run rule 9 (secret_name_error)."""
+    display: exact display names it keeps from its long-run rule only
+    (known_display_names); skip_runs: leave out the long-run rule 9 (secret_name_error)."""
     redact = os.path.join(HERE, "..", "hooks", "credo-remote-mirror-redact.jq")
     argv = ["jq", "-c"]
     if known:
         argv += ["--argjson", "known", json.dumps(list(known))]
+    if display:
+        argv += ["--argjson", "known_display", json.dumps(list(display))]
     if skip_runs:
         argv += ["--argjson", "skip_runs", "true"]
     try:
@@ -4127,9 +4207,10 @@ def redact_json(obj, known=None, skip_runs=False):
     return out if r.returncode == 0 and out else None
 
 
-def redact_text(text, known=None, skip_runs=False):
+def redact_text(text, known=None, skip_runs=False, display=None):
     """text masked by the redact filter (as an event text field), or None on failure."""
-    out = redact_json({"event": {"type": "bridge_post", "text": text}}, known, skip_runs)
+    out = redact_json({"event": {"type": "bridge_post", "text": text}}, known, skip_runs,
+                      display)
     if out is None:
         return None
     try:

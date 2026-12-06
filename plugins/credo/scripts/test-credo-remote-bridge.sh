@@ -1545,6 +1545,14 @@ ok("kind work by codex client", rb.remote_kind(["openai/session"], "openai-mcp (
 ok("kind chat", rb.remote_kind(["openai/locale", "openai/userAgent", "timezone",
                                 "openai/organization"]) == "chat")
 ok("kind unknown", rb.remote_kind([]) == "unknown" and rb.remote_kind(None, None) == "unknown")
+# #233: sessionId + openai/organization is a work chat only with a Codex or unknown clientInfo
+ok("233 kind dot with organization and plain openai-mcp client",
+   rb.remote_kind(["sessionId", "windowId", "openai/organization"], "openai-mcp") == "dot")
+ok("233 kind work by codex with sessionId and organization",
+   rb.remote_kind(["sessionId", "windowId", "openai/organization"], "openai-mcp (Codex)") == "workchat")
+ok("233 agent kind tokens", [rb.agent_kind_token({"name": "X", "kind": k}) for k in
+   ("ChatGPT dot", "ChatGPT work chat", "workchat", "ChatGPT chat", "ChatGPT", "")]
+   == ["dot", "workchat", "workchat", "chat", None, None])
 br = rb.Bridge("https://box-1.example.ts.net")
 wakes = []
 br.replies.on_queued = lambda: wakes.append(1)
@@ -1906,13 +1914,70 @@ ok("N1 rename to the default agent moves it", r.get("agent") == "agent")
 r = call(D1, "rename", {"name": "agent"}, client="cli-n")
 ok("N1 take back as the setup text says", r.get("agent") == "agent" and br.identities.holder("agent") == kd1)
 ok("N1 other plain names fine", call(C1, "rename", {"name": "Research"}, client="cli-n").get("code") is None)
+# --- #233: a bound identity shows its agent's configured kind; known-names cache ---
+os.environ["CREDO_REMOTE_BRIDGE_DIR"] = os.environ["CREDO_REMOTE_BRIDGE_DIR"] + "-233"
+rb.ensure_dirs()
+cfg(agents=[{"name": "Nova", "kind": "ChatGPT dot"}, {"name": "Zed", "kind": "helper"}])
+br = rb.Bridge("https://box-1.example.ts.net")
+DOTO = {"session": "conv-233-dot", "meta_keys": ["sessionId", "windowId", "openai/organization"],
+        "client_name": "openai-mcp"}
+WK = {"session": "conv-233-work", "meta_keys": ["sessionId", "windowId", "openai/organization"],
+      "client_name": "openai-mcp (Codex)"}
+CH3 = {"session": "conv-233-chat", "meta_keys": ["openai/locale"]}
+y = call(DOTO, "list_sessions", client="cli-3")["you"]
+ok("233 dot with organization is dot and auto-bound", y["kind"] == "dot" and y.get("agent") == "Nova"
+   and y.get("agent_kind") == "ChatGPT dot" and y["name"].startswith("`ChatGPT`--`dot`--`Nova`+"))
+ok("233 unbound codex chat is workchat", call(WK, "list_sessions", client="cli-3")["you"]["kind"] == "workchat")
+w = call(WK, "rename", {"name": "Nova"}, client="cli-3")
+kw = br.identities.resolve(w["handle"])
+ok("233 bound work chat lists the configured kind", w["kind"] == "dot" and w.get("agent_kind") == "ChatGPT dot"
+   and w["name"].startswith("`ChatGPT`--`dot`--`Nova`+") and br.identities.label(kw) == "Nova - ChatGPT dot")
+ok("233 heuristic kind stays stored", br.identities.get(kw)["kind"] == "workchat")
+pn = [p for p in call(CH3, "list_sessions", client="cli-3")["remote_peers"] if p.get("agent") == "Nova"]
+ok("233 remote_peers show the bound agent's kind", len(pn) == 1 and pn[0]["kind"] == "dot"
+   and pn[0]["agent_kind"] == "ChatGPT dot")
+call(DOTO, "rename", {"name": "Nova"}, client="cli-3")
+ok("233 released work chat falls back to its heuristic kind",
+   call(WK, "list_sessions", client="cli-3")["you"]["kind"] == "workchat")
+z = call(WK, "rename", {"name": "Zed"}, client="cli-3")
+ok("233 agent kind without a kind word keeps the heuristic", z.get("agent") == "Zed" and z["kind"] == "workchat"
+   and z.get("agent_kind") == "helper")
+LONGN = "acme-conversation-with-long-name-alpha1"
+r = call(CH3, "rename", {"name": LONGN}, client="cli-3")
+knp = os.path.join(os.environ["CREDO_REMOTE_BRIDGE_DIR"], "known-names.json")
+kn = json.load(open(knp))
+ok("233 known-names cache 0600", stat.S_IMODE(os.stat(knp).st_mode) == 0o600)
+ok("233 cache holds canonical and display names", r["name"] in kn["canonical"] and LONGN in kn["display"]
+   and "Nova" in kn["display"] and "Zed" in kn["display"])
+ok("233 cache holds no automatic names", not any(d.startswith("ChatGPT ") for d in kn["display"]))
+ok("233 cache holds no raw conversation id", "conv-233" not in open(knp).read())
+SESS = "`Claude`--`box-1`--`acme-task`+abcd"
+real_exposed = rb.exposed_sessions
+rb.exposed_sessions = lambda: [{"name": SESS, "session": sid, "status": "idle", "kind": "local", "caption": ""}]
+call(CH3, "list_sessions", client="cli-3")
+ok("233 list_sessions stores the session names", json.load(open(knp))["sessions"] == [SESS])
+call(DOTO, "rename", {"name": "Nova"}, client="cli-3")
+call(CH3, "rename", {"name": LONGN + "x"}, client="cli-3")
+kn = json.load(open(knp))
+ok("233 a registry save keeps the session names", kn["sessions"] == [SESS] and LONGN + "x" in kn["display"]
+   and LONGN not in kn["display"])
+call(CH3, "rename", {"name": LONGN}, client="cli-3")
+ok("233 known_display_names", LONGN in rb.known_display_names())
+ok("233 redact_text keeps a display name only when passed",
+   rb.redact_text("Hi " + LONGN, display=[LONGN]) == "Hi " + LONGN and rb.redact_text("Hi " + LONGN) == "Hi ***")
+inbox = os.path.join(os.environ["CREDO_REMOTE_BRIDGE_DIR"], "inbox")
+rc, txt = post("--to", "Nova", "--session", sid, "Hello %s, TOKEN=abc123" % LONGN)
+newest = sorted(os.listdir(inbox))[-1]
+ptext = json.load(open(os.path.join(inbox, newest)))["text"]
+ok("233 post keeps a registered display name", rc == 0 and ptext == "Hello %s, TOKEN=***" % LONGN)
+rb.exposed_sessions = real_exposed
 print("\n".join(out))
 EOF
 U230="$(CREDO_REMOTE_BRIDGE_DIR="$TMP/state-u230" python3 "$TMP/unit230.py" "$BRIDGE" "$SID" 2>"$TMP/u230.err")"
 for ln in $U230; do
     case "$ln" in ok_*) pass=$((pass + 1)) ;; *) fail=$((fail + 1)); echo "FAIL: unit230 $ln" ;; esac
 done
-check "unit230 count" 131 "$(printf '%s\n' $U230 | grep -c '^ok_')"
+check "unit230 count" 150 "$(printf '%s\n' $U230 | grep -c '^ok_')"
 [ -s "$TMP/u230.err" ] && { echo "unit230 stderr:"; head -n 20 "$TMP/u230.err"; }
 
 # --- identity polish (#231): long from-names, real post target, session names, version ----------
@@ -1942,7 +2007,7 @@ lab = br.identities.label
 # 1. from-names: "<name> <kind> <4 hex>", up to the envelope limit of 80
 ok("envelope limit is 80", rb.from_name_max() == 80 == rb.peerlan().FROM_NAME_MAX)
 ok("auto label ends with the handle", lab(kw) == "ChatGPT workchat " + hw)
-n1 = "acme-very-long-conversation-name-alpha1"
+n1 = "acme-conversation-with-long-name-alpha1"
 n2 = "acme-very-long-conversation-name-alpha2"
 call(A, "rename", {"name": n1})
 call(B, "rename", {"name": n2})
@@ -2135,6 +2200,33 @@ has "http remote_peers" '"Research"' "$(callm "$T230" "$MDOT" list_sessions '{}'
 check "http chat to chat" true "$(callm "$T230" "$MDOT" send_message '{"session":"Research","text":"hi desk"}' | jq -r .delivered)"
 check "http peer message from_peer" "$(printf '%s' "$YD" | jq -r .name)" \
     "$(callm "$T230" "$MCHAT" wait_replies '{"timeout":2}' | jq -r '.replies[0].from_peer.name')"
+# #233: the Stop-hook capture keeps registered names readable (known-names.json cache)
+LONGN="acme-conversation-with-long-name-alpha1"
+RN="$(callm "$T230" "$MCHAT" rename "{\"name\":\"$LONGN\"}")"
+CANL="$(printf '%s' "$RN" | jq -r .name | tr -d '`')"
+check "http known-names cache written" 600 "$(stat -c %a "$CREDO_REMOTE_BRIDGE_DIR/known-names.json")"
+MIDL="$(callm "$T230" "$MCHAT" send_message "{\"session\":\"$SID\",\"text\":\"what is my name\"}" | jq -r .message_id)"
+sleep 0.3
+ENVL="$(tail -n 1 "$TMP/fake/frames.jsonl" | jq -r '.message.content')"
+jq -n -c --arg c "$ENVL" '{type: "user", uuid: "c233", message: {content: $c}}' > "$TR"
+jq -n -c '{type: "assistant", message: {content: [{type: "text", text: "x"}]}}' >> "$TR"
+hook_stop "Hello $LONGN, arrived as $CANL $SECRET" >/dev/null
+check "http captured reply keeps the display and canonical name, masks the secret" \
+    "Hello $LONGN, arrived as $CANL password=***" \
+    "$(callm "$T230" "$MCHAT" wait_replies "{\"timeout\":3,\"in_reply_to\":\"$MIDL\"}" | jq -r '.replies[0].text')"
+cp "$CREDO_REMOTE_BRIDGE_DIR/known-names.json" "$TMP/known-names.keep"
+printf '{broken' > "$CREDO_REMOTE_BRIDGE_DIR/known-names.json"
+MIDB="$(callm "$T230" "$MCHAT" send_message "{\"session\":\"$SID\",\"text\":\"again\"}" | jq -r .message_id)"
+sleep 0.3
+ENVB="$(tail -n 1 "$TMP/fake/frames.jsonl" | jq -r '.message.content')"
+jq -n -c --arg c "$ENVB" '{type: "user", uuid: "c233b", message: {content: $c}}' > "$TR"
+jq -n -c '{type: "assistant", message: {content: [{type: "text", text: "x"}]}}' >> "$TR"
+hook_stop "Hello $LONGN $SECRET" >/dev/null
+check "http broken cache: still captured, plain masking" "Hello *** password=***" \
+    "$(callm "$T230" "$MCHAT" wait_replies "{\"timeout\":3,\"in_reply_to\":\"$MIDB\"}" | jq -r '.replies[0].text')"
+cp "$TMP/known-names.keep" "$CREDO_REMOTE_BRIDGE_DIR/known-names.json"
+check "http bound dot keeps its configured kind with a work-chat shape" dot \
+    "$(callm "$T230" '{"openai/session":"conv-http-dot","sessionId":"s1","openai/organization":"o"}' list_sessions '{}' | jq -r .you.kind)"
 CTX230="$(python3 "$BRIDGE" context --session "$SID")"
 has "context explains per-chat labels" "Your final reply goes back only to the chat that wrote." "$CTX230"
 
