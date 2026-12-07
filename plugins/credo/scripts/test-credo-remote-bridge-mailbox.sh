@@ -1389,16 +1389,69 @@ if role == "pc":
     br.sync_links_from_mailbox([{"pc": b.identity_handle(k2), "mbx": "abcdef77",
                                  "name": "Jumper", "rev": 10 ** 8, "t": T}])
     print("m2_rev=%s" % br.identities.link_of(k2)["rev"])
-    # audit m2: a mailbox row cannot claim a name time before the pc's last contact with it
-    C3 = {"session": "conv-t3", "meta_keys": ["openai/locale"]}
-    br.call_tool("cli-1", "rename", {"name": "Early"}, C3)
-    k3 = [k for k in br.identities.live() if br.identities.display_name(k) == "Early"][0]
+    # re-audit m2-b: a refused, jumped claim from the mailbox raises the pc's version once,
+    # not on every sync
     with br.identities.lock:
-        br.identities.ids[k3].update(off=True, named_at=1900.0, seen_until=2000.0)
-    rows = [b.fed_clean_peer({"handle": "abcdef55", "display_name": "Early", "named": True,
-                              "named_at": 5.0})]
-    br.resolve_conflicts(rows)
-    print("m2_t=%s" % (br.identities.display_name(k3) == "Early"))
+        br.identities.put_link({"pc": b.identity_handle(k2), "mbx": "abcdef77", "name": "Jumper",
+                                "rev": 103, "t": T})
+        br.identities._save()
+    claim = {"pc": b.identity_handle(k2), "mbx": "abcdef77", "name": "agent", "rev": 10 ** 8,
+             "t": T}
+    br.sync_links_from_mailbox([claim])
+    r1 = br.identities.link_of(k2)["rev"]
+    br.sync_links_from_mailbox([claim])
+    br.sync_links_from_mailbox([claim])
+    print("m2b_pc=%s,%s,%s" % (r1, br.identities.link_of(k2)["rev"], br.identities.display_name(k2)))
+    # re-audit M1: the pc never routes mailbox-first to a partner that is the dot or bound
+    row_dot = b.fed_clean_peer({"handle": "abcdef77", "display_name": "Jumper", "kind": "dot"})
+    row_ok = b.fed_clean_peer({"handle": "abcdef77", "display_name": "Jumper", "kind": "chat"})
+    br.fed.reachable = lambda: True
+    br.fed.peer_rows = lambda: [b.fed_peer_out(row_ok, "mailbox")]
+    br.fed.name_rows = lambda: [row_dot]
+    to_dot = br.linked_fed_row(k2)
+    br.fed.name_rows = lambda: [row_ok]
+    print("m1_route=%s,%s" % (to_dot is None, br.linked_fed_row(k2) is not None))
+    br.fed.check_links([dict(row_ok, agent=True)])
+    print("m1_partner_bound_drops=%s" % (br.identities.link_of(k2) is None))
+# re-audit M1: binding to an agent (rename or auto_bind) ends a link at once
+C4 = {"session": "conv-t4", "meta_keys": ["openai/locale"]}
+br.call_tool("cli-1", "rename", {"name": "Linked4"}, C4)
+k4 = [k for k in br.identities.live() if br.identities.display_name(k) == "Linked4"][0]
+h4 = b.identity_handle(k4)
+with br.identities.lock:
+    br.identities.put_link({"pc": h4 if role == "pc" else "abcdef44",
+                            "mbx": "abcdef44" if role == "pc" else h4,
+                            "name": "Linked4", "rev": 1, "t": T})
+    br.identities._save()
+if role == "mailbox":
+    # a pc record cannot hand a linked chat a configured agent's name
+    rec4 = br.identities.link_of(k4)
+    br.sync_links_from_pc([dict(rec4, name="agent", rev=2, t=T + 1)])
+    print("m1_take_agent_name=%s" % (br.identities.display_name(k4) == "Linked4"
+                                     and br.identities.agent_of(k4) is None))
+r = br.call_tool("cli-1", "rename", {"name": "agent"}, C4)["structuredContent"]
+print("m1_bind_drops_link=%s,%s" % (br.identities.agent_of(k4) == "agent",
+                                    br.identities.link_of(k4) is None))
+note = r.get("notice", "")
+print("m1_bind_notice=%s" % ("link to the other connector was removed" in note))
+# old state: a stored link of an agent-bound identity is cleaned on the next save
+with br.identities.lock:
+    br.identities.links.append({"pc": h4 if role == "pc" else "abcdef45",
+                                "mbx": "abcdef45" if role == "pc" else h4,
+                                "name": "agent", "rev": 1, "t": T})
+    br.identities._save()
+print("m1_old_state_cleaned=%s" % (br.identities.link_of(k4) is None))
+if role == "mailbox":
+    # re-audit m2-b: an own version far ahead of the pc's is not plausible: the pc's wins
+    C5 = {"session": "conv-t5", "meta_keys": ["openai/locale"]}
+    br.call_tool("cli-1", "rename", {"name": "Far"}, C5)
+    k5 = [k for k in br.identities.live() if br.identities.display_name(k) == "Far"][0]
+    h5 = b.identity_handle(k5)
+    with br.identities.lock:
+        br.identities.put_link({"pc": "abcdef66", "mbx": h5, "name": "Far", "rev": 10 ** 8, "t": T})
+        br.identities._save()
+    br.sync_links_from_pc([{"pc": "abcdef66", "mbx": h5, "name": "Near", "rev": 5, "t": T}])
+    print("m2b_mb=%s,%s" % (br.identities.link_of(k5)["rev"], br.identities.display_name(k5)))
 # NIT: receipts and link messages have a cap of their own (they never eat the relay cap)
 os.environ["CREDO_REMOTE_BRIDGE_CONFIG_JSON"] = json.dumps(dict(
     b.config(), queue_max=3, **({"role": "mailbox"} if role == "mailbox" else {})))
@@ -1432,8 +1485,16 @@ for role in pc mailbox; do
         has "238 m1 a link answer cannot give an agent name" "m1_0=False,Second" "$U238"
         has "238 m1 a link answer cannot give another pc chat's name" "m1_1=False,Second" "$U238"
         has "238 m2 a revision jump is clamped" "m2_rev=103" "$U238"
-        has "238 m2 a name time before the first sighting is clamped" "m2_t=True" "$U238"
+        has "238 re-audit m2-b: a refused jumped claim raises the version once" "m2b_pc=204,204,Jumper" "$U238"
+        has "238 re-audit M1: never mailbox-first to a dot partner" "m1_route=True,True" "$U238"
+        has "238 re-audit M1: a link to a bound mailbox identity is dropped" "m1_partner_bound_drops=True" "$U238"
+    else
+        has "238 re-audit M1: a link never hands out an agent name" "m1_take_agent_name=True" "$U238"
+        has "238 re-audit m2-b: an implausible own version yields to the pc" "m2b_mb=5,Near" "$U238"
     fi
+    has "238 re-audit M1: binding to an agent drops the link ($role)" "m1_bind_drops_link=True,True" "$U238"
+    has "238 re-audit M1: the chat is told ($role)" "m1_bind_notice=True" "$U238"
+    has "238 re-audit M1: old link state of a bound identity is cleaned ($role)" "m1_old_state_cleaned=True" "$U238"
 done
 for want in code_ok=True code_once=True code_voided=True code_expired=True \
         "link_bad=[None, None, None, None, None]" "row_named=True row_t=True row_off=False row_polled=0.0 row_link=False" \

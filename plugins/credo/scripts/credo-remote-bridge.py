@@ -1929,7 +1929,9 @@ class Identities(object):
         for k, e in self.ids.items():
             if e.get("agent") and self.bindings.get(e["agent"]) != k:
                 e.pop("agent", None)
-        mine = set(identity_handle(k) for k in self.ids)
+        # a link of an identity bound to an agent goes too (the dot never links; this also
+        # cleans state written before that rule)
+        mine = set(identity_handle(k) for k in self.ids if not self.agent_of(k))
         self.links = [r for r in self.links if r[link_side()] in mine][-IDENTITIES_MAX:]
         write_json(sp("identities.json"), {"ids": self.ids, "bindings": self.bindings,
                                            "links": self.links})
@@ -2095,15 +2097,16 @@ class Identities(object):
                 e["name"] = name
             e["named_at"] = time.time()
             if offline:
-                # last contact with the other side: a name it set before that was visible
-                # here, so a conflict claim older than it is not plausible (#238 audit m2)
                 e["off"] = True
-                e["seen_until"] = time_field(offline) if not isinstance(offline, bool) else 0.0
             else:
                 e.pop("off", None)
-                e.pop("seen_until", None)
             e.pop("notice", None)
             h = identity_handle(key)
+            if agent and self.drop_link(h):
+                # the dot never links (owner Q465): binding to an agent ends a link
+                e["notice"] = ("you are now the agent %s; the link to the other connector was "
+                               "removed (the agent never links)" % agent)
+                audit("link_dropped", identity=h, reason="bound to an agent")
             for r in self.links:
                 if r[link_side()] == h:
                     r["name"], r["rev"], r["t"] = e["name"], r["rev"] + 1, e["named_at"]
@@ -2113,11 +2116,12 @@ class Identities(object):
     def _agent(self, key):
         """The agent an identity stands for: its binding, or for a pre-#230 client without
         conversation ids the agent it was paired for."""
-        e = self.ids.get(key) or {}
-        agent = self.agent_of(key)
-        if not agent and not e.get("hash") and self.legacy_agent:
-            agent = self.legacy_agent(key)
-        return agent
+        with self.lock:
+            e = self.ids.get(key) or {}
+            agent = self.agent_of(key)
+            if not agent and not e.get("hash") and self.legacy_agent:
+                agent = self.legacy_agent(key)
+            return agent
 
     def harness(self, key):
         e = self.ids.get(key) or {}
@@ -2628,6 +2632,7 @@ class Bridge(object):
         self.link_fails = []                          # times of wrong codes (window)
         self.link_pending = {}                        # request fid -> {key, t}
         self.link_done = collections.OrderedDict()    # request fid -> {ok, reason}
+        self.link_refused = {}                        # pc: (pc, mbx) -> last refused claim
         self.rcpt_lock = threading.Lock()   # receipts.json (silent session receipts)
         # the mandatory name (#238). Always on; only in-process unit tests of older routing
         # rules switch it off (nothing outside this process can reach the attribute)
@@ -2903,10 +2908,8 @@ class Bridge(object):
                                                                   self.other_connector()),
                     names_taken=self.taken_names(who["key"]))
         offline = self.fed.active() and not self.fed.reachable()
-        # offline carries the time of the last contact with the other side (or True)
         moved, err = self.identities.rename(who["key"], name, agent, self.identities.live(),
-                                            offline=(self.fed.last_contact() or True)
-                                            if offline else False)
+                                            offline=offline)
         if err:
             if "already used" in err:
                 return tool_error(ERR_NAME_TAKEN, err, names_taken=self.taken_names(who["key"]))
@@ -3009,8 +3012,12 @@ class Bridge(object):
         partner = self.identities.partner(key)
         if not partner:
             return None
-        rows = self.fed.peer_rows()
-        return next((p for p in rows if p["handle"] == partner), None)
+        rows = self.fed.name_rows()
+        row = next((p for p in rows if p["handle"] == partner), None)
+        if row is None or row.get("agent") or row.get("kind") == "dot":
+            return None   # the dot stays pc first (owner Q465)
+        out = next((p for p in self.fed.peer_rows() if p["handle"] == partner), None)
+        return out
 
     def deliver(self, row, msg_id, sender, handle, label, text, note):
         """Deliver one message into a Claude session (a local one or a LAN mirror) in the
@@ -3551,7 +3558,10 @@ class Bridge(object):
                 if k is None or any(n["mbx"] == r["mbx"] or n["pc"] == r["pc"] for n in new):
                     continue
                 m = mine.get(r["mbx"])
-                if m and m["pc"] == r["pc"] and (m["rev"], m["t"]) >= (r["rev"], r["t"]):
+                # an own version far ahead of the pc's is not plausible (the pc takes at most
+                # LINK_REV_STEP_MAX per sync): the pc's record wins then, no endless race
+                if m and m["pc"] == r["pc"] and (m["rev"], m["t"]) >= (r["rev"], r["t"]) \
+                        and m["rev"] <= r["rev"] + LINK_REV_STEP_MAX:
                     new.append(m)
                     continue
                 new.append(r)
@@ -3575,6 +3585,9 @@ class Bridge(object):
             return False
         if reg._agent(key):
             return False   # the dot keeps its agent binding and name; it never links
+        if rec["name"] and (rename_agent(rec["name"]) or agent_name_conflict(rec["name"])):
+            audit("link_name_refused", identity=identity_handle(key), reason="agent name")
+            return False   # a configured agent's name never comes through a link
         cur = reg.display_name(key) if reg.renamed(key) else ""
         if rec["name"] == cur:
             return False
@@ -3607,10 +3620,16 @@ class Bridge(object):
                 k = reg.key_of(p["pc"])
                 if k is None or reg._agent(k):
                     continue
+                claim = (r["name"], r["rev"], r["t"])
                 # a forged jump of the version from the mailbox counts as one plausible step
                 r = dict(r, rev=min(r["rev"], p["rev"] + LINK_REV_STEP_MAX))
                 err = self.adopt_error(k, r["name"])
                 if err:
+                    if self.link_refused.get((p["pc"], p["mbx"])) == claim:
+                        continue   # the same claim again: refused already, no new version
+                    self.link_refused[(p["pc"], p["mbx"])] = claim
+                    while len(self.link_refused) > IDENTITIES_MAX:
+                        self.link_refused.pop(next(iter(self.link_refused)))
                     p["rev"], p["t"] = max(p["rev"], r["rev"]) + 1, time.time()
                     audit("link_name_refused", identity=p["pc"], reason=err)
                 else:
@@ -3626,10 +3645,9 @@ class Bridge(object):
     def resolve_conflicts(self, rows):
         """A name held here and by another chat on the other bridge (both named while the
         sides could not see each other): the earlier name wins, but the pc keeps a name it
-        set while the mailbox was reachable, and a mailbox name time before the pc's last
-        contact with the mailbox counts as that contact time (a mailbox cannot claim an
-        older time to take it); a tie goes to the mailbox. The losing chat here loses the
-        name and is told on its next call."""
+        set while the mailbox was reachable; a tie goes to the mailbox. The losing chat here
+        loses the name and is told on its next call. Residual risk: the times of an offline
+        conflict come from the mailbox and cannot be checked."""
         reg = self.identities
         changed = False
         with reg.lock:
@@ -3646,11 +3664,9 @@ class Bridge(object):
                 if r is None or r["handle"] == reg.partner(k):
                     continue
                 pc, mb = (r, e) if is_mailbox() else (e, r)
-                # a mailbox name time before the pc's last contact with it is not plausible
-                # (the pc would have seen that name): it counts as that contact time. Both
-                # sides compute this from the same values, so they agree on the winner.
-                mb_t = max(mb.get("named_at") or 0, pc.get("seen_until") or 0)
-                pc_wins = not pc.get("off") or (pc.get("named_at") or 0) < mb_t
+                # both sides compute this from the same values, so they agree on the winner
+                pc_wins = not pc.get("off") or \
+                    (pc.get("named_at") or 0) < (mb.get("named_at") or 0)
                 if pc_wins != is_mailbox():
                     continue
                 name = reg.display_name(k)
@@ -4856,8 +4872,7 @@ def fed_clean_peer(raw):
            "named": raw["named"] if isinstance(raw.get("named"), bool)
            else not AUTO_LABEL_RE.match(disp),
            "named_at": time_field(raw.get("named_at")), "off": raw.get("off") is True,
-           "seen_until": time_field(raw.get("seen_until")),
-           "polled": time_field(raw.get("polled"))}
+           "polled": time_field(raw.get("polled")), "agent": raw.get("agent") is True}
     if isinstance(raw.get("link"), str) and HANDLE_RE.match(raw["link"]):
         out["link"] = raw["link"]
     return out
@@ -4905,7 +4920,7 @@ def fed_local_peers(bridge):
                "handle": w["handle"], "seen": e.get("last_seen", 0),
                "named": bridge.is_named(w),
                "named_at": e.get("named_at") or 0, "off": bool(e.get("off")),
-               "seen_until": e.get("seen_until") or 0, "polled": e.get("polled") or 0}
+               "polled": e.get("polled") or 0, "agent": bool(w.get("agent"))}
         partner = reg.partner(k)
         if partner:
             row["link"] = partner
@@ -5063,10 +5078,6 @@ class MailboxFed(object):
     def active(self):
         """A pc has synced with this mailbox at some time."""
         return self.last_sync > 0
-
-    def last_contact(self):
-        with self.cond:
-            return self.last_sync
 
     def can(self, cap):
         return cap in self.pc_caps
@@ -5381,9 +5392,6 @@ class PcFed(object):
             "url": self.url, "posts": self.posts, "mailbox_posts": self.mb_posts,
             "mailbox_caps": self.mb_caps})
 
-    def last_contact(self):
-        with self.lock:
-            return self.last_ok
 
     # #238 ---------------------------------------------------------------------------
     def reachable(self):
@@ -5670,6 +5678,12 @@ class PcFed(object):
         gone = []
         with reg.lock:
             for r in list(reg.links):
+                row = next((x for x in rows if x["handle"] == r["mbx"]), None)
+                if row is not None and (row.get("agent") or row.get("kind") == "dot"):
+                    reg.links.remove(r)
+                    self.link_miss.pop(r["mbx"], None)
+                    gone.append(r["pc"])
+                    continue
                 if r["mbx"] in handles:
                     self.link_miss.pop(r["mbx"], None)
                     continue

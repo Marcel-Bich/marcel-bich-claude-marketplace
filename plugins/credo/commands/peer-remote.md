@@ -666,16 +666,16 @@ it by id. Instead:
 - Two different chats that took the same name while the bridges could not see each other:
   the earlier name wins, the later chat loses its name and is told on its next call
   (`notice` plus the `name_required` refusal with the taken names). The pc keeps a name it
-  set while the mailbox was reachable (a mailbox cannot claim an older time to take it).
+  set while the mailbox was reachable.
 - Mailbox first (owner decision): normal chats use the always-on mailbox connector first,
   the pc connector is the fallback. `post --to <linked chat>` and `send_message` from a pc
   chat to a linked chat go through the mailbox while the pc reaches it (and the mailbox
   takes posts), else to the chat's pc identity (`post` says "pc fallback"). An answer
   (`--in-reply-to`) goes back the way the message came. The dot stays pc first (stamped
   owner orders); the mailbox is only its fallback while the pc is off and nothing through
-  it is a stamped order. The tool list names each connector's role, and pc results for a linked
-  normal chat carry a `hint` to use the credo-mailbox connector first (the dot gets the
-  opposite hint on the mailbox). When the pc is off its connector cannot answer at all; the
+  it is a stamped order. The tool list names each connector's role, and pc results for a
+  linked normal chat carry a `hint` to use the credo-mailbox connector first (the dot gets
+  the opposite hint on the mailbox). When the pc is off its connector cannot answer at all; the
   tool descriptions tell the model to use the credo-mailbox connector then.
 - Read receipts (mandatory): when a chat fetches an item with `wait_replies`, its sender
   gets one short receipt "msg <id> from <sent date time>, fetched <date time>". Another
@@ -697,13 +697,19 @@ it by id. Instead:
   take the room of messages.
 - Linking is for normal chats. The dot (a conversation bound to a configured agent) has
   its name through the binding: it gets no link code, cannot link, and a link record never
-  unbinds it; posts and messages to it never take the mailbox-first route.
-- Residual risk (names): the pc trusts the mailbox's version counter only up to 100 steps
-  per sync, and a mailbox name time before the pc's last contact with the mailbox counts as
-  that contact time. Beyond that a compromised mailbox (it holds the federation secret) can
-  still claim a slightly later time and so take the name of an unlinked pc chat that was
-  renamed while the mailbox was unreachable; that chat is then told to rename. Linked
-  chats, the dot and names set while the bridges were in contact are not affected.
+  unbinds it; posts and messages to it never take the mailbox-first route. A linked chat
+  that binds itself to an agent (rename to the agent's name, or the automatic dot binding)
+  loses its link at once and is told so; a link never hands out a configured agent's name,
+  and the pc drops a link whose mailbox identity is (now) bound to an agent.
+- Residual risk (names): the times of an offline name conflict come from the mailbox and
+  cannot be checked. A compromised mailbox (it holds the federation secret) wins EVERY
+  offline name conflict of an unlinked pc chat, that is a name the pc chat set while the
+  mailbox was unreachable; that chat is then told to rename. There is no protection against
+  this. Not affected: linked chats (a link name needs the pc's own check), the dot and names
+  set while the bridges were in contact. The pc takes at most 100 version steps per sync
+  from the mailbox, raises its own version only once per refused claim, and an honest
+  mailbox drops an own version that is far ahead of the pc's, so a jumped version never
+  turns into an endless race.
 
 Residual risks (do not skip):
 
