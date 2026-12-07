@@ -74,7 +74,8 @@ which you use credo, first call wait_replies without a filter."
 Chats only see a message when they poll (`wait_replies`). `send_message` to another chat
 and `post` therefore say when the target last polled (`target_last_polled`,
 `target_note`: "last polled 14h ago; it reads this on its next wait_replies", or that it
-has not fetched messages yet).
+has not fetched messages yet); `post` prints "the chat last polled 14h ago (<local date
+time with zone>); ..." or "the chat has not fetched messages yet; ...".
 
 ## Remote identities (one per conversation)
 
@@ -469,7 +470,7 @@ steps and the paste text the script prints in English.
   into the user's language; the key lines and the verify command stay verbatim.
 - `wake setup|off|status|test`: the optional wake channel (below).
 - `receipts [--session <id> | --all] [--limit N]`: the silent read receipts for sessions
-  (who fetched which item and when; see "One name per chat").
+  (who fetched which item and when, in local time with the zone; see "One name per chat").
 - `import-state <file>`: one-time import of an earlier bridge state
   (`{"clients": {...}, "tokens": {sha256: {exp, kind, client_id}}}`), so a connected
   agent keeps working without pairing again.
@@ -591,8 +592,15 @@ Federation (when the pc bridge is linked and both run):
   `delivery`); a message to one is queued (`queued: true`), the pc delivers it within
   seconds and the sender gets the `ack`, the session's answers and errors as usual, with
   `via: pc`.
+- `list_sessions` on the mailbox says how fresh the pc is: `pc_online`, `pc_last_seen`
+  ("12 s ago", "7 min ago", or `never`) and `pc_last_seen_at` (local time with zone). The
+  pc counts as online for 45 s after its last sync (a healthy pc syncs back to back, every
+  long poll of at most 25 s refreshes it; the 45 s also absorb one failed exchange and the
+  first backoff steps), so `pc_online` turns false within a minute after the pc stops.
 - While the pc is off the mailbox keeps the last session list (`online: false`, `delivery:
-  queued until the pc is back`) and queues messages for those sessions (owner decision: a
+  queued until the pc is back`, `status: pc offline` with the snapshot's status in
+  `last_known_status`, never a live busy or idle; `pc_note` says the rows are the last known
+  state) and queues messages for those sessions (owner decision: a
   message is never useless). It delivers them when the pc is back; after the queue lifetime
   (`queue_ttl_hours`, 24) the sender gets an `error` item instead. At most `queue_max`
   (200) messages wait; beyond that `send_message` returns the code `queue_full`. The pc's
@@ -634,8 +642,7 @@ Federation (when the pc bridge is linked and both run):
   repeated send; `pending` while a concurrent call still applies it), so a post is never
   reported delivered on a guess. A mailbox running an older credo answers without that
   report; the pc then keeps posts queued instead of losing them and `post` says to update
-  the mailbox (`mailbox-setup <folder> --force` on the pc, copy the folder to the device
-  again, `docker compose up -d --build`). An answer to a message that came through the
+  the mailbox (the update steps are at the end of the setup steps below). An answer to a message that came through the
   mailbox (`--in-reply-to M`, with or without `--to <that chat>`) goes back to its sender
   the same way, and `post` names that chat as the target.
 
@@ -689,9 +696,19 @@ it by id. Instead:
   it is a stamped order. The tool list names each connector's role, and pc results for a
   linked normal chat carry a `hint` to use the credo-mailbox connector first (the dot gets
   the opposite hint on the mailbox). When the pc is off its connector cannot answer at all; the
-  tool descriptions tell the model to use the credo-mailbox connector then.
+  tool descriptions tell the model to use the credo-mailbox connector then. These hints
+  only help when a call succeeds. A failing pc connector is not shown to the ChatGPT model
+  (measured), so it does not switch to the mailbox by itself. For chats that must work
+  always-on, enable only the mailbox connector in them; that is the reliable setup.
+- The dot is listed once. It never links, but it is bound to the same agent on both
+  bridges, so the other bridge's row of that agent joins the row here (`origin` names this
+  bridge, `fallback` holds `via`, `handle`, `last_seen` and `last_active` of the other one,
+  `bridges` reads e.g. "pc, mailbox fallback"); the dot itself never sees its own row of
+  the other bridge. Other bridges' rows carry `agent_bound` set to true for the agent.
 - Read receipts (mandatory): when a chat fetches an item with `wait_replies`, its sender
-  gets one short receipt "msg <id> from <sent date time>, fetched <date time>". Another
+  gets one short receipt "msg <id> from <sent date time>, fetched <date time>" (in the
+  local time of the bridge that writes it, with the zone, e.g. `2026-01-02 15:04:05 CET`;
+  the structured `receipts` fields `sent` and `fetched` stay UTC). Another
   chat gets it as an item of kind `receipt` (`receipts` lists the lines, `from_peer` the
   reader), across the federation too. For a session it is SILENT (owner decision): every
   item the session sent counts (a `post`, which prints `msg <id>`, an automatic reply
@@ -791,7 +808,10 @@ and needs his approval):
    `federation:` line (last sync, mailbox peers, errors). `mailbox-link --off` unlinks.
 5. ChatGPT: a second connector `https://<node>.<tailnet>.ts.net/mcp`, paired with the
    mailbox's own code (`docker compose exec bridge python3
-   /opt/credo/scripts/credo-remote-bridge.py pair`, run by the user himself).
+   /opt/credo/scripts/credo-remote-bridge.py pair`, run by the user himself). Tell the
+   user that chats which must work always-on should have only the mailbox connector
+   enabled. A failing pc connector (pc off) is not shown to the ChatGPT model, so a chat
+   with both connectors does not switch to the mailbox by itself.
 6. Wake channel on the mailbox (default, opt-out): offer it as a regular step of the setup,
    not as an afterthought - ask via AskUserQuestion with "set it up" as the recommended
    answer, and skip it only when the user declines. Say what is lost without it: the
@@ -799,6 +819,21 @@ and needs his approval):
    pc is off. When the pc has no wake channel yet, run `wake setup` on the pc first (so
    `mailbox-setup` copies `wake.json`; `mailbox-setup --force` refreshes an existing
    folder). Details below.
+
+To update the mailbox to a new credo version, run `mailbox-setup <folder> --force` on the
+pc, copy the whole `credo/` folder to the device again (with its hidden `.claude-plugin`
+folder), then on the device `docker compose up -d --build` AND `docker compose restart
+bridge`. The scripts are a read-only mount, not part of the image. When only the scripts
+changed, `up -d --build` sees nothing to rebuild and the running bridge keeps the old code
+until the restart. A changed `compose.yaml` needs `docker compose up -d`, which re-creates
+the container; a restart alone keeps the old environment. `mailbox-setup` puts the pc's
+zone into the bridge container's environment as a POSIX `TZ` string (the footer line of
+the pc's `/etc/localtime`, else a POSIX `$TZ`; none means UTC), because the alpine image
+has no tzdata; times on the mailbox (receipts, `pc_last_seen_at`) are then in the pc's
+local time, and `--force` refreshes that line. `mailbox-setup` also writes `credo/scripts/credo_version.py` (the version
+next to the scripts, read before `plugin.json`), so the mailbox reports its own
+`bridge_version` in `list_sessions` even after a copy without the hidden folder; check it
+there after the update.
 
 Inside the container the bridge gets its certificate and host name from the sidecar's
 LocalAPI socket (`ts_socket`; the sidecar allows uid 10001 with `TS_PERMIT_CERT_UID`), so no

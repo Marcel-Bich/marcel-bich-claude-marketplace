@@ -261,6 +261,22 @@ has "firewall: DNS note (LAN resolver dropped)" "public resolvers" "$(cat "$FW")
 hasnt "firewall: no claim that the docker DNS path is unaffected" "docker DNS answer path" "$(cat "$FW")"
 has "setup: DNS check step" "socket.getaddrinfo('api.github.com', 443)" "$OUT"
 has "setup: subnet collision note" "collides with an existing Docker network" "$OUT"
+has "239 setup: an update needs a bridge restart" "docker compose restart bridge" "$OUT"
+# audit M1: the pc's zone reaches the bridge container as a POSIX TZ string
+MDZ="$TMP/mailbox-tz"
+printf 'TZif2xxxx\nCET-1CEST,M3.5.0,M10.5.0/3\n' > "$TMP/fake-localtime"
+CREDO_REMOTE_BRIDGE_LOCALTIME="$TMP/fake-localtime" pcb mailbox-setup "$MDZ" --name mbx-1 >/dev/null 2>&1
+check "239 M1 setup with a zone (rc)" 0 "$?"
+check "239 M1 TZ in the bridge container's environment" '      TZ: "CET-1CEST,M3.5.0,M10.5.0/3"' \
+    "$(awk '/^  bridge:/{b=1} b && /^      TZ: /' "$MDZ/compose.yaml")"
+check "239 M1 no TZ for the sidecar" 1 "$(grep -c '^      TZ: ' "$MDZ/compose.yaml")"
+printf 'TZif2xxxx\nEST5EDT,M3.2.0,M11.1.0\n' > "$TMP/fake-localtime"
+CREDO_REMOTE_BRIDGE_LOCALTIME="$TMP/fake-localtime" pcb mailbox-setup "$MDZ" --name mbx-1 --force >/dev/null 2>&1
+check "239 M1 --force updates the zone" '      TZ: "EST5EDT,M3.2.0,M11.1.0"' "$(grep '^      TZ: ' "$MDZ/compose.yaml")"
+has "239 M1 setup text: compose changes need up -d" "docker compose up -d, which re-creates the" "$OUT"
+has "239 setup: copy the whole credo folder (hidden dirs too)" "the whole credo/ folder" "$OUT"
+has "239 setup: always-on chats with only the mailbox connector" "only the mailbox connector" "$OUT"
+check "239 setup: the version file next to the scripts" 1 "$(grep -c '^VERSION = "' "$MD/credo/scripts/credo_version.py")"
 has "firewall blocks the host (INPUT)" 'iptables -I INPUT 1 -s "$SUBNET" -j DROP' "$(cat "$FW")"
 has "firewall hooks DOCKER-USER" 'iptables -I DOCKER-USER 1 -s "$SUBNET"' "$(cat "$FW")"
 check "compose: bridge never gets the auth key file" 1 "$(grep -c 'env_file: ts.env' "$MD/compose.yaml")"
@@ -378,6 +394,7 @@ check "mailbox session machine pc" pc "$(printf '%s' "$L" | jq -r '.sessions[0].
 check "mailbox session delivery direct" direct "$(printf '%s' "$L" | jq -r '.sessions[0].delivery')"
 check "mailbox role in list" mailbox "$(printf '%s' "$L" | jq -r .bridge_role)"
 check "mailbox sees the pc online" true "$(printf '%s' "$L" | jq -r .pc_online)"
+check "239 the mailbox reports its own version" 1 "$(printf '%s' "$L" | jq -r .bridge_version | grep -cE '^[0-9]+\.[0-9]+\.[0-9]+$')"
 pc_sees_alpha() { call pc "$TP" conv-p list_sessions '{}' | jq -e '.remote_peers[] | select(.display_name == "Alpha" and .via == "mailbox")' >/dev/null; }
 wait_for 8 pc_sees_alpha; check "pc lists the mailbox chat Alpha (via mailbox)" 0 "$?"
 mb_sees_papa() { call mb "$TM" conv-a list_sessions '{}' | jq -e '.remote_peers[] | select(.display_name == "Papa" and .via == "pc")' >/dev/null; }
@@ -602,7 +619,7 @@ call pc "$TP" conv-y rename '{"name":"Yankee"}' >/dev/null
 OUT="$(pcb post --session "$SID" --to Lima5 "to lima via the mailbox" 2>&1)"; RC=$?
 check "238 post to a linked chat (rc)" 0 "$RC"
 has "238 post to a linked chat goes through the mailbox" "through the mailbox" "$OUT"
-has "238 post says when the chat reads it (it has not polled yet)" "it has not fetched messages yet; it reads this on its first wait_replies" "$OUT"
+has "238 post says when the chat reads it (it has not polled yet)" "the chat has not fetched messages yet; it reads this on its first wait_replies" "$OUT"
 PID238="$(printf '%s' "$OUT" | sed -n 's/^post: msg \([0-9a-f]\{16\}\).*/\1/p')"
 check "238 post prints the message id" 1 "$(printf '%s' "$PID238" | grep -c .)"
 lima_post() { call mb "$TM" conv-l wait_replies '{"timeout":1}' | jq -e '.replies[] | select(.text == "to lima via the mailbox")' >/dev/null; }
@@ -691,6 +708,9 @@ check "pc off: session offline" false "$(printf '%s' "$L" | jq -r '.sessions[0].
 check "pc off: delivery queued" "queued until the pc is back" "$(printf '%s' "$L" | jq -r '.sessions[0].delivery')"
 check "pc off: pc_online false" false "$(printf '%s' "$L" | jq -r .pc_online)"
 check "pc off: pc chats not listed" 0 "$(printf '%s' "$L" | jq '[.remote_peers[] | select(.via == "pc")] | length')"
+check "239 pc off: session status is not shown as live" "pc offline" "$(printf '%s' "$L" | jq -r '.sessions[0].status')"
+check "239 pc off: last known status kept" idle "$(printf '%s' "$L" | jq -r '.sessions[0].last_known_status')"
+has "239 pc off: pc last seen" " ago" "$(printf '%s' "$L" | jq -r .pc_last_seen)"
 R="$(call mb "$TM" conv-a send_message '{"session":"acme-task","text":"queued while off 1"}')"
 check "pc off: send queues" true "$(printf '%s' "$R" | jq -r .queued)"
 has "pc off: note says it waits" "the pc is off" "$(printf '%s' "$R" | jq -r .note)"
@@ -1198,7 +1218,8 @@ for mp in (None, False):
         b.report_fed_post(peer, "d0000000000000f2")
     o = buf.getvalue()
     print("older_hint_%s=%s" % (mp, "older credo" in o and "docker compose up -d --build" in o
-                                and "copy the folder" in o))
+                                and "docker compose restart bridge" in o
+                                and "copy the whole credo/ folder" in o))
 # audit M6: two mailbox chats with the same name are ambiguous
 br.fed.peers = {"t": time.time(), "rows": [
     dict(frm, handle="aaaa0001", name="`ChatGPT`--`chat`--`Twin`+aaaa", display_name="Twin"),
@@ -1572,6 +1593,157 @@ for want in code_ok=True code_once=True code_voided=True code_expired=True \
         "link_bad=[None, None, None, None, None]" "row_named=True row_t=True row_off=False row_polled=0.0 row_link=False" \
         row_auto=False "receipts_clean=[{'message_id': '0123456789abcdef', 'sent': '', 'fetched': '2000-01-01T00:00:00Z'}]"; do
     has "238 unit $want" "$want" "$U238"
+done
+
+# --- 13. #239 polish from the live tests: dot once, honest pc state, version, local times --
+cat > "$TMP/unit239.py" <<'EOF'
+import importlib.util, json, os, sys, time
+spec = importlib.util.spec_from_file_location("bridge_mod", sys.argv[1])
+b = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(b)
+role = sys.argv[2]
+br = b.Bridge("https://box-1.example.ts.net")
+CH = {"session": "conv-u1", "meta_keys": ["openai/locale"]}
+br.call_tool("cli-1", "rename", {"name": "Uno"}, CH)
+DOT = {"session": "conv-dot", "meta_keys": ["sessionId", "windowId", "openai/session"]}
+me = br.call_tool("cli-1", "list_sessions", {}, DOT)["structuredContent"]["you"]
+dname = me["display_name"]
+via = "mailbox" if role == "pc" else "pc"
+now = time.time()
+twin = b.fed_clean_peer({"handle": "abcdef77", "name": "x " + dname, "display_name": dname,
+                         "agent": True, "seen": now - 30})
+plain = b.fed_clean_peer({"handle": "abcdef78", "display_name": "Zed", "seen": now})
+br.fed.peer_rows = lambda: [b.fed_peer_out(twin, via), b.fed_peer_out(plain, via)]
+rows = br.call_tool("cli-1", "list_sessions", {}, CH)["structuredContent"]["remote_peers"]
+same = [p for p in rows if p["display_name"] == dname]
+print("dot_once=%d" % len(same))
+fb = same[0].get("fallback") or {}
+print("dot_merged=%s,%s,%s,%s" % (same[0].get("origin"), fb.get("via"), fb.get("handle"),
+                                  same[0].get("bridges")))
+print("plain_kept=%s" % any(p["display_name"] == "Zed" for p in rows))
+mine = br.call_tool("cli-1", "list_sessions", {}, DOT)["structuredContent"]["remote_peers"]
+print("dot_not_self=%d" % len([p for p in mine if p["display_name"] == dname]))
+# a row from an older bridge (no agent flag) is not merged by name alone
+old = b.fed_clean_peer({"handle": "abcdef79", "display_name": "Old", "seen": now})
+print("old_agent_flag=%s" % old["agent"])
+del br.fed.peer_rows
+# local times with zone (machine fields stay UTC)
+os.environ["TZ"] = "Etc/GMT-3"
+time.tzset()
+print("show_time=%s" % b.show_time("2000-01-02T03:04:05Z"))
+print("local_time=%s" % b.local_time(946782245))
+print("receipt_line=%s" % b.receipt_line({"message_id": "0123456789abcdef",
+                                          "sent": "2000-01-02T03:04:05Z",
+                                          "fetched": "2000-01-02T03:05:05Z"}))
+pi = b.polled_info(946782245)
+print("polled_machine=%s" % pi["target_last_polled"])
+print("post_note_never=%s" % b.post_polled_note(0))
+print("post_note_polled=%s" % b.post_polled_note(time.time() - 125))
+os.environ["TZ"] = "UTC"
+time.tzset()
+# the mailbox's own version: a version file next to the scripts wins over plugin.json
+d = os.path.join(os.environ["CREDO_REMOTE_BRIDGE_DIR"], "rt")
+b.copy_mailbox_runtime(d)
+print("version_file=%s" % os.path.exists(os.path.join(d, "scripts", "credo_version.py")))
+print("version_read=%s" % (b.read_version(os.path.join(d, "scripts")) == b.VERSION))
+os.remove(os.path.join(d, ".claude-plugin", "plugin.json"))
+print("version_no_plugin_json=%s" % (b.read_version(os.path.join(d, "scripts")) == b.VERSION))
+print("version_nothing=%s" % b.read_version(os.path.join(d, "nowhere")))
+# audit m1: a run without a known version never leaves an old version file behind
+os.environ["CREDO_REMOTE_BRIDGE_VERSION"] = "unknown"
+b.copy_mailbox_runtime(d)
+print("version_stale_removed=%s" % (not os.path.exists(os.path.join(d, "scripts", "credo_version.py"))))
+os.environ.pop("CREDO_REMOTE_BRIDGE_VERSION")
+# audit M1: the pc's zone as a POSIX TZ string (works on musl without tzdata)
+tzf = os.path.join(d, "localtime")
+with open(tzf, "wb") as fh:
+    fh.write(b"TZif2" + b"\0" * 40 + b"\nCET-1CEST,M3.5.0,M10.5.0/3\n")
+os.environ["CREDO_REMOTE_BRIDGE_LOCALTIME"] = tzf
+os.environ.pop("TZ", None)
+print("posix_tz=%s" % b.posix_tz())
+with open(tzf, "wb") as fh:
+    fh.write(b"TZif1" + b"\0" * 40)
+print("posix_tz_v1=%s" % b.posix_tz())
+os.environ["TZ"] = "EST5EDT,M3.2.0,M11.1.0"
+print("posix_tz_env=%s" % b.posix_tz())
+os.environ["TZ"] = "Bad Zone;rm"
+print("posix_tz_bad=%s" % b.posix_tz())
+os.environ["TZ"] = "UTC"
+os.environ["CREDO_REMOTE_BRIDGE_LOCALTIME"] = os.path.join(d, "nowhere")
+comp = "    environment:\n      CREDO_REMOTE_BRIDGE_ROLE: mailbox\n      HOME: /data\n"
+c1 = b.compose_with_tz(comp, "CET-1CEST,M3.5.0,M10.5.0/3")
+c2 = b.compose_with_tz(c1, "EST5EDT,M3.2.0,M11.1.0")
+print("compose_tz=%s" % json.dumps([c1.count("TZ:"), '      TZ: "CET-1CEST,M3.5.0,M10.5.0/3"\n' in c1,
+                                    c2.count("TZ:"), "EST5EDT" in c2 and "CET-1" not in c2,
+                                    b.compose_with_tz(c1, None).count("TZ:")]))
+if role == "mailbox":
+    sid = "aaaaaaaa-1111-2222-3333-dddddddddddd"
+    br.fed.sessions = {"t": now - 100, "rows": [b.fed_clean_session(
+        {"name": "acme-task", "session": sid, "status": "busy", "caption": "acme-task"})]}
+    br.fed.last_sync = now - 100
+    L = br.call_tool("cli-1", "list_sessions", {}, CH)["structuredContent"]
+    s = L["sessions"][0]
+    print("off_row=%s,%s,%s" % (s["status"], s.get("last_known_status"), s["online"]))
+    print("off_seen=%s|%s" % (L.get("pc_last_seen"), L.get("pc_note")))
+    br.fed.last_sync = time.time() - 1
+    L = br.call_tool("cli-1", "list_sessions", {}, CH)["structuredContent"]
+    s = L["sessions"][0]
+    print("on_row=%s,%s,%s,%s" % (s["status"], "last_known_status" in s, s["online"],
+                                  L.get("pc_online")))
+    print("on_seen=%s" % L.get("pc_last_seen"))
+    br.fed.last_sync = 0
+    print("never_seen=%s" % br.call_tool("cli-1", "list_sessions", {}, CH)[
+        "structuredContent"].get("pc_last_seen"))
+    os.environ.pop("CREDO_REMOTE_BRIDGE_FED_STALE", None)
+    os.environ.pop("CREDO_REMOTE_BRIDGE_PC_STALE", None)
+    # audit m2: the pc's chats are listed exactly while pc_online (one time base)
+    br.fed.peers = {"t": time.time(), "rows": [plain]}
+    br.fed.last_sync = time.time() - 100
+    print("peers_off=%d,%s" % (len(br.fed.peer_rows()), br.fed.pc_online()))
+    br.fed.peers = {"t": time.time() - 100, "rows": [plain]}
+    br.fed.last_sync = time.time()
+    print("peers_on=%d,%s" % (len(br.fed.peer_rows()), br.fed.pc_online()))
+    print("pc_stale=%s fed_stale=%s" % (b.pc_stale(), b.fed_stale()))
+EOF
+for role in pc mailbox; do
+    U239="$(CREDO_REMOTE_BRIDGE_DIR="$TMP/u239-$role" CREDO_REMOTE_BRIDGE_ROLE="$role" \
+        CREDO_REMOTE_BRIDGE_CONFIG_JSON='{"sessions": "all"}' python3 "$TMP/unit239.py" "$BRIDGE" "$role" 2>"$TMP/u239.err")"
+    via=pc; [ "$role" = pc ] && via=mailbox
+    grep -q Traceback "$TMP/u239.err" && { fail=$((fail + 1)); echo "FAIL: unit239 $role crashed"; head -n 20 "$TMP/u239.err"; }
+    has "239 the dot is listed once when bound on both bridges ($role)" "dot_once=1" "$U239"
+    has "239 the merged row names its origin and fallback ($role)" "dot_merged=$role,$via,abcdef77,$role, $via fallback" "$U239"
+    has "239 other chats of the other bridge stay listed ($role)" "plain_kept=True" "$U239"
+    has "239 the dot never sees itself on the other bridge ($role)" "dot_not_self=0" "$U239"
+    has "239 an older bridge's row is no agent ($role)" "old_agent_flag=False" "$U239"
+    has "239 receipt times in local time with zone ($role)" "show_time=2000-01-02 06:04:05 +03" "$U239"
+    has "239 local_time helper ($role)" "local_time=2000-01-02 06:04:05 +03" "$U239"
+    has "239 receipt line in local time ($role)" "receipt_line=msg 0123456789abcdef from 2000-01-02 06:04:05 +03, fetched 2000-01-02 06:05:05 +03" "$U239"
+    has "239 machine field stays UTC ($role)" "polled_machine=2000-01-02T03:04:05Z" "$U239"
+    has "239 post note grammar (never polled) ($role)" "post_note_never=the chat has not fetched messages yet; it reads this on its first wait_replies" "$U239"
+    hasnt "239 no broken post note grammar ($role)" "the chat it has" "$U239"
+    has "239 post note with local time ($role)" "post_note_polled=the chat last polled 2m ago (" "$U239"
+    has "239 post note names the zone ($role)" " +03); it reads this on its next wait_replies" "$U239"
+    has "239 setup writes a version file next to the scripts ($role)" "version_file=True" "$U239"
+    has "239 the version file is read ($role)" "version_read=True" "$U239"
+    has "239 the version without plugin.json ($role)" "version_no_plugin_json=True" "$U239"
+    has "239 no version source stays unknown ($role)" "version_nothing=unknown" "$U239"
+    has "239 audit m1: no stale version file stays behind ($role)" "version_stale_removed=True" "$U239"
+    has "239 audit M1: POSIX TZ from the TZif footer ($role)" "posix_tz=CET-1CEST,M3.5.0,M10.5.0/3" "$U239"
+    has "239 audit M1: a TZif without footer gives nothing ($role)" "posix_tz_v1=None" "$U239"
+    has "239 audit M1: TZ env as the fallback ($role)" "posix_tz_env=EST5EDT,M3.2.0,M11.1.0" "$U239"
+    has "239 audit M1: an unsafe TZ value is refused ($role)" "posix_tz_bad=None" "$U239"
+    has "239 audit M1: one TZ line, replaced on --force, removed without a zone ($role)" "compose_tz=[1, true, 1, true, 0]" "$U239"
+    if [ "$role" = mailbox ]; then
+        has "239 pc off: session rows are the last known state" "off_row=pc offline,busy,False" "$U239"
+        has "239 pc off: pc last seen in seconds" "off_seen=100 s ago|" "$U239"
+        has "239 pc off: note says last known state" "last known state" "$U239"
+        has "239 pc on: live status, no last known field" "on_row=busy,False,True,True" "$U239"
+        has "239 pc on: pc last seen" "on_seen=1 s ago" "$U239"
+        has "239 pc never synced" "never_seen=never" "$U239"
+        has "239 pc stale window shorter than the federation window" "pc_stale=45.0 fed_stale=90.0" "$U239"
+        has "239 audit m2: pc chats not listed once the pc is offline" "peers_off=0,False" "$U239"
+        has "239 audit m2: pc chats listed while the pc is online" "peers_on=1,True" "$U239"
+    fi
 done
 
 echo "test-credo-remote-bridge-mailbox: $pass passed, $fail failed"

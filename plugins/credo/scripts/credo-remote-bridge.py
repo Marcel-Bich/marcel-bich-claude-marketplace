@@ -211,6 +211,14 @@ FED_SEEN_KEEP = 2000         # applied ids remembered for dedupe
 FED_WAIT = 15                # seconds the pc long-polls the mailbox
 FED_WAIT_MAX = 25
 FED_STALE = 90               # seconds: the other side counts as up within this
+# Mailbox side, #239. The pc counts as online within this. A healthy pc syncs back to back
+# and every long poll refreshes it at its start and its end, so the normal gap is at most
+# one poll (FED_WAIT, at most FED_WAIT_MAX = 25 s). A hanging exchange can take 30-40 s
+# (the pc's request timeout is the wait plus 15 s) before the pc retries; 45 s covers one
+# such exchange or a short failure with the first backoff steps (2 + 5 s), and goes false
+# within a minute after the syncs stop (FED_STALE = 90 kept the pc "online" for about 1.5
+# minutes). A longer outage shows as offline, which is then the honest state.
+PC_STALE = 45
 FED_RATE = 240               # exchanges per minute (all callers)
 FED_AUTH_FAIL_RATE = 10      # failed authentications per minute before 429
 FED_QUEUE_MAX = 200          # mailbox: queued messages for the pc (config queue_max)
@@ -265,12 +273,28 @@ def envnum(name, default):
         return default
 
 
-def read_version():
+VERSION_FILE = "credo_version.py"   # mailbox-setup writes it next to the copied scripts
+VERSION_FILE_RE = re.compile(r'^VERSION = "([0-9A-Za-z.+-]{1,40})"', re.M)
+
+
+def read_version(here=None):
+    """The credo version: $CREDO_REMOTE_BRIDGE_VERSION, else the version file next to the
+    scripts (a mailbox deployment, #239; written in the same copy as the scripts, so a
+    scripts-only update or a copy that skips the hidden plugin folder still reports the
+    right version), else the plugin's plugin.json, else "unknown"."""
     override = os.environ.get("CREDO_REMOTE_BRIDGE_VERSION")
     if override:
         return override
+    here = here or HERE
     try:
-        with open(os.path.join(HERE, "..", ".claude-plugin", "plugin.json")) as fh:
+        with open(os.path.join(here, VERSION_FILE)) as fh:
+            m = VERSION_FILE_RE.search(fh.read(4096))
+        if m:
+            return m.group(1)
+    except OSError:
+        pass
+    try:
+        with open(os.path.join(here, "..", ".claude-plugin", "plugin.json")) as fh:
             v = json.load(fh).get("version")
         return v if isinstance(v, str) and v else "unknown"
     except Exception:
@@ -1335,12 +1359,26 @@ def iso_now():
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
+def local_time(t):
+    """Epoch seconds -> "2026-01-02 04:04:05 CET": this machine's local time with its zone
+    (for people; machine fields stay UTC or epoch)."""
+    lt = time.localtime(float(t or 0))
+    zone = time.strftime("%Z", lt) or time.strftime("%z", lt)
+    return time.strftime("%Y-%m-%d %H:%M:%S", lt) + (" " + zone if zone else "")
+
+
 def show_time(at):
-    """2026-01-02T03:04:05Z -> 2026-01-02 03:04:05 UTC (anything else as it is, if sane)."""
+    """2026-01-02T03:04:05Z -> local time with zone (local_time); anything else as it is,
+    if sane."""
     if not isinstance(at, str) or not AT_RE.match(at):
         return "unknown time"
-    m = re.match(r"(\d{4}-\d{2}-\d{2})T(\d{2}:\d{2}:\d{2})(?:\.\d+)?Z\Z", at)
-    return "%s %s UTC" % m.groups() if m else at
+    m = re.match(r"(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.\d+)?Z\Z", at)
+    if not m:
+        return at
+    try:
+        return local_time(calendar.timegm(time.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S")))
+    except (ValueError, OverflowError):
+        return at
 
 
 def receipt_line(x):
@@ -1769,6 +1807,31 @@ def ago(seconds):
         if s >= size:
             return "%d%s ago" % (s // size, unit)
     return "just now"
+
+
+def ago_exact(seconds):
+    """"12 s ago", "7 min ago", else like ago() ("3h ago"). For states that matter by the
+    second (the pc last seen by the mailbox)."""
+    s = max(0, int(seconds))
+    if s < 120:
+        return "%d s ago" % s
+    if s < 7200:
+        return "%d min ago" % (s // 60)
+    return ago(s)
+
+
+def pc_seen_info(age, at, online):
+    """list_sessions on the mailbox (#239) says when the pc last synced, and while it is
+    off that its sessions are the last known state."""
+    if age is None:
+        return {"pc_last_seen": "never",
+                "pc_note": "the pc has not synced with this mailbox yet"}
+    out = {"pc_last_seen": ago_exact(age), "pc_last_seen_at": local_time(at)}
+    if not online:
+        out["pc_note"] = ("pc offline, last seen %s (%s); its sessions below are the last "
+                          "known state, a message to them waits until the pc is back"
+                          % (out["pc_last_seen"], out["pc_last_seen_at"]))
+    return out
 
 
 def polled_info(polled):
@@ -2930,9 +2993,36 @@ class Bridge(object):
         own = self.identities.partner(who["key"])   # this chat itself on the other bridge
         # a linked chat is listed once (its identity here); its other identity is skipped
         twins = set(p.get("linked_handle") for p in out if p.get("linked_handle"))
-        out += [p for p in self.fed.peer_rows() if p["handle"] not in mine
-                and p["handle"] != own and p["handle"] not in twins]
+        for p in self.fed.peer_rows():
+            if p["handle"] in mine or p["handle"] == own or p["handle"] in twins:
+                continue
+            if self.merge_agent_twin(who, out, p):
+                continue
+            out.append(p)
         return out
+
+    def merge_agent_twin(self, who, out, p):
+        """#239. The agent (the dot) bound on both bridges is one peer, never two with the
+        same name (it never links). A row of the other bridge for the same agent joins the
+        row here as its fallback (origin is this bridge); for the agent itself it is skipped.
+        True when `p` was taken care of."""
+        if not p.get("agent_bound"):
+            return False
+        name = p["display_name"].casefold()
+        if who.get("agent") and name in (who["agent"].casefold(),
+                                         who["display_name"].casefold()):
+            return True
+        here = "mailbox" if is_mailbox() else "pc"
+        for row in out:
+            if row.get("via") or not row.get("agent") or name not in (
+                    row["agent"].casefold(), row["display_name"].casefold()):
+                continue
+            row["origin"] = here
+            row["fallback"] = {"via": p["via"], "handle": p["handle"],
+                               "last_seen": p["last_seen"], "last_active": p["last_active"]}
+            row["bridges"] = "%s, %s fallback" % (here, p["via"])
+            return True
+        return False
 
     def fed_peer(self, target):
         """The federated remote peer (the other bridge's chat) `target` names: its handle,
@@ -2967,6 +3057,10 @@ class Bridge(object):
                 # mailbox: the pc's session; while the pc is off a message waits in the queue
                 s["online"] = bool(r.get("online"))
                 s["delivery"] = "direct" if s["online"] else "queued until the pc is back"
+                if not s["online"]:
+                    # #239, the last snapshot, never shown as a live busy/idle
+                    s["status"] = "pc offline"
+                    s["last_known_status"] = r["status"]
             out.append(s)
         res = {"sessions": out, "you": self.me(who), "remote_peers": self.remote_peers(who),
                "bridge_version": VERSION, "tools": [t["name"] for t in TOOLS],
@@ -2974,6 +3068,7 @@ class Bridge(object):
         if is_mailbox():
             res["bridge_role"] = "mailbox"
             res["pc_online"] = self.fed.pc_online()
+            res.update(pc_seen_info(*self.fed.pc_seen(), online=res["pc_online"]))
         return text_result(res)
 
     def tool_rename(self, who, args):
@@ -4940,6 +5035,12 @@ def fed_stale():
     return envnum("CREDO_REMOTE_BRIDGE_FED_STALE", float(FED_STALE))
 
 
+def pc_stale():
+    """Mailbox side, the seconds after the last sync the pc still counts as online (never longer
+    than the federation window, which tests shorten)."""
+    return envnum("CREDO_REMOTE_BRIDGE_PC_STALE", min(float(PC_STALE), fed_stale()))
+
+
 def fed_wait():
     return max(0, min(FED_WAIT_MAX, envnum("CREDO_REMOTE_BRIDGE_FED_WAIT", FED_WAIT)))
 
@@ -5055,6 +5156,8 @@ def fed_peer_out(p, via):
            "polled": p.get("polled") or 0}
     if p.get("link"):
         out["linked_handle"] = p["link"]
+    if p.get("agent"):
+        out["agent_bound"] = True   # the agent (the dot) on that bridge (#239, listed once)
     return out
 
 
@@ -5248,7 +5351,12 @@ class MailboxFed(object):
         return None
 
     def pc_online(self):
-        return time.time() - self.last_sync < fed_stale()
+        return time.time() - self.last_sync < pc_stale()
+
+    def pc_seen(self):
+        """(seconds since the pc last synced or None if it never did, epoch of that sync)."""
+        last = self.last_sync
+        return (max(0.0, time.time() - last) if last > 0 else None), last
 
     # #238 ---------------------------------------------------------------------------
     def reachable(self):
@@ -5285,7 +5393,9 @@ class MailboxFed(object):
         """The pc's remote conversations, only while the pc is up (else not listed)."""
         with self.cond:
             snap = dict(self.peers)
-        if not snap or time.time() - float(snap.get("t") or 0) > fed_stale():
+        # the same time base as pc_online (last_sync), so the pc's chats are listed exactly
+        # while the pc counts as online (#239 audit m2)
+        if not snap or not self.pc_online():
             return []
         return [fed_peer_out(p, "pc") for p in snap.get("rows") or []]
 
@@ -5518,7 +5628,7 @@ def post_expiry_reason(mb_posts, fails):
     ttl = fed_queue_ttl_hours()
     if mb_posts is False:
         return ("the mailbox runs an older credo that cannot take session posts (update it: "
-                "mailbox-setup <folder> --force, copy the folder, docker compose up -d --build)")
+                "%s)" % MAILBOX_UPDATE)
     if fails:
         return "the mailbox was not reachable within %d h" % ttl
     if mb_posts is None:
@@ -6773,7 +6883,7 @@ def run_receipts(args):
         print("receipts: none%s" % ("" if sid is None else " for this session"))
         return 0
     for e in items[-max(1, args.limit):]:
-        print("%s %s%s%s" % (time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(e.get("t") or 0)),
+        print("%s %s%s%s" % (local_time(e.get("t") or 0),
                              "" if sid else "[%s] " % e["session"][:8], e["line"],
                              "" if e.get("shown") else " (not shown yet)"))
     return 0
@@ -6964,9 +7074,12 @@ def run_post(args):
 
 
 def post_polled_note(polled):
-    """The last-polled line of `post` (#238 B)."""
+    """The last-polled line of `post` (#238 B), with the local time (#239)."""
     i = polled_info(polled)
-    return "the chat %s" % i["target_note"]
+    if i["target_last_polled"] is None:
+        return "the chat has not fetched messages yet; it reads this on its first wait_replies"
+    return "the chat %s" % i["target_note"].replace(
+        "; it reads", " (%s); it reads" % show_time(i["target_last_polled"]), 1)
 
 
 def mailbox_ready():
@@ -7117,9 +7230,8 @@ def report_fed_post(fpeer, post_id):
     elif status == "queued" and d.get("mailbox_posts") is False:
         # only after a mailbox answer without the capability, never right after a link
         print("post: queued on the pc for %s: the mailbox runs an older credo that cannot "
-              "take session posts; update it: mailbox-setup <folder> --force on the pc, copy "
-              "the folder to the device again and rebuild there (docker compose up -d "
-              "--build). The post waits up to %d h" % (name, ttl))
+              "take session posts; update it: %s. The post waits up to %d h"
+              % (name, MAILBOX_UPDATE, ttl))
     else:
         print("post: queued for %s; the bridge has not confirmed the delivery yet (it sends "
               "it on the next sync, waits up to %d h)" % (name, ttl))
@@ -7534,6 +7646,9 @@ Steps (nothing here touched any device yet):
 6. ChatGPT: add a second connector https://%(name)s.<tailnet>.ts.net/mcp (same settings as
    the pc connector) and pair it with the mailbox's own pairing code:
      docker compose exec bridge python3 /opt/credo/scripts/credo-remote-bridge.py pair
+   For chats that must work always-on, enable only the mailbox connector there. When the
+   pc connector fails (pc off), the ChatGPT model does not see that failure and does not
+   switch to the mailbox by itself.
 7. Wake channel on the mailbox (recommended; skip it only if you do not want it): a
    fine-grained GitHub token for the wake repo alone (pull requests: read and write) into
    data/wake-token (0600, owner 10001); data/wake.json is copied when the pc has one (else
@@ -7542,7 +7657,24 @@ Steps (nothing here touched any device yet):
    Without it the mailbox still queues and relays, but it cannot wake the agent (e.g. the
    dot): while the pc is off, replies and messages for the agent wait until it next looks
    by itself.
+
+Updating the mailbox later (a new credo version):
+   run mailbox-setup <folder> --force on the pc, copy the whole credo/ folder to the device
+   again (with its hidden .claude-plugin folder), then there
+     docker compose up -d --build
+     docker compose restart bridge
+   The scripts are a read-only mount, so up -d --build alone keeps the old code running when
+   only the scripts changed. A changed compose.yaml (e.g. its TZ line, the pc's zone that
+   mailbox-setup sets for the bridge) needs docker compose up -d, which re-creates the
+   container; a restart alone keeps the old environment. list_sessions on the mailbox
+   shows its bridge_version.
 """
+
+MAILBOX_UPDATE = ("run mailbox-setup <folder> --force on the pc, copy the whole credo/ "
+                  "folder to the device again (with its hidden .claude-plugin folder), then "
+                  "there docker compose up -d --build and docker compose restart bridge (the "
+                  "scripts are a read-only mount, so up -d --build alone keeps the old code "
+                  "running when only the scripts changed)")
 
 
 def copy_mailbox_runtime(dst):
@@ -7562,6 +7694,50 @@ def copy_mailbox_runtime(dst):
                     os.path.join(dst, "hooks", "credo-remote-mirror-redact.jq"))
     shutil.copyfile(os.path.join(root, ".claude-plugin", "plugin.json"),
                     os.path.join(dst, ".claude-plugin", "plugin.json"))
+    # #239, the version also as a plain .py next to the scripts (the mailbox reported
+    # "unknown" after an update that did not bring the hidden .claude-plugin folder along)
+    v = read_version(HERE)
+    vf = os.path.join(dst, "scripts", VERSION_FILE)
+    if v != "unknown":
+        with open(vf, "w") as fh:
+            fh.write("# The credo version of these scripts, written by "
+                     "credo-remote-bridge.py mailbox-setup.\nVERSION = \"%s\"\n" % v)
+    elif os.path.exists(vf):
+        os.remove(vf)   # never leave an older version behind (it would be read first)
+
+
+POSIX_TZ_RE = re.compile(r"[A-Za-z<][A-Za-z0-9<>+-]{2,15}[0-9][A-Za-z0-9<>+,./:-]{0,60}\Z")
+
+
+def posix_tz():
+    """The pc's local zone as a POSIX TZ string, for the mailbox container (python alpine
+    has no tzdata; musl reads a POSIX TZ directly). That is the footer line of the TZif file
+    /etc/localtime (version 2 and later end with it), else $TZ when it is a POSIX string,
+    else None (the container stays on UTC)."""
+    path = os.environ.get("CREDO_REMOTE_BRIDGE_LOCALTIME") or "/etc/localtime"
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read(1 << 20)
+        if data[:4] == b"TZif" and data[4:5] not in (b"\0", b"1"):
+            foot = data.rstrip(b"\n").rsplit(b"\n", 1)[-1].decode("ascii")
+            if POSIX_TZ_RE.match(foot):
+                return foot
+    except (OSError, UnicodeDecodeError):
+        pass
+    env = os.environ.get("TZ", "").lstrip(":")
+    return env if POSIX_TZ_RE.match(env) else None
+
+
+def compose_with_tz(text, tz):
+    """compose.yaml with exactly one TZ line in the bridge container's environment (after
+    its CREDO_REMOTE_BRIDGE_ROLE line); none when tz is None. Nothing else changes."""
+    lines = [ln for ln in text.splitlines(True) if not ln.startswith("      TZ: ")]
+    if tz:
+        for i, ln in enumerate(lines):
+            if ln.strip() == "CREDO_REMOTE_BRIDGE_ROLE: mailbox":
+                lines.insert(i + 1, '      TZ: "%s"\n' % tz)
+                break
+    return "".join(lines)
 
 
 def run_mailbox_setup(args):
@@ -7588,6 +7764,12 @@ def run_mailbox_setup(args):
     for fn in MAILBOX_TEMPLATE_FILES:
         out = os.path.join(dst, "ts-config", fn) if fn == "serve.json" else os.path.join(dst, fn)
         shutil.copyfile(os.path.join(MAILBOX_TEMPLATES, fn), out)
+    # #239 audit M1, the bridge shows local times in the pc's zone
+    cpath = os.path.join(dst, "compose.yaml")
+    with open(cpath) as fh:
+        ctext = fh.read()
+    with open(cpath, "w") as fh:
+        fh.write(compose_with_tz(ctext, posix_tz()))
     # one secret for both sides: reuse the pc's (or the folder's) if there is one
     secret = fed_secret()
     mine = read_text(os.path.join(dst, "data", "fed-secret")).strip()
