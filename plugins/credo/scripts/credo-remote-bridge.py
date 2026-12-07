@@ -3418,6 +3418,9 @@ class Bridge(object):
         if partner:
             row = next((r for r in self.remote_rows() if r["handle"] == partner), None)
             other = int(row.get("unread") or 0) if row else 0
+        # only real messages call for fetching; acks and receipts are a side note
+        minor = sum(1 for i in items if i.get("kind") in ("ack", "receipt"))
+        items = [i for i in items if i.get("kind") not in ("ack", "receipt")]
         if not items and not other:
             return None
         senders = []
@@ -3426,8 +3429,11 @@ class Bridge(object):
             lab = reader_label(fp) if fp else "session %s" % str(i.get("session") or "")[:8]
             if lab not in senders:
                 senders.append(lab)
-        out = {"count": len(items), "senders": senders[:5],
-               "note": UNREAD_NOTE}
+        out = {"count": len(items), "senders": senders[:5]}
+        if items:
+            out["note"] = UNREAD_NOTE
+        if minor:
+            out["also"] = "plus %d receipts/acks" % minor
         if len(senders) > 5:
             out["more_senders"] = len(senders) - 5
         ats = [i.get("at") for i in items if isinstance(i.get("at"), str)]
@@ -5037,7 +5043,8 @@ def fed_local_peers(bridge):
         if partner:
             row["link"] = partner
             try:
-                row["unread"] = len(bridge.unread_items(w))
+                row["unread"] = sum(1 for i in bridge.unread_items(w)
+                                    if i.get("kind") not in ("ack", "receipt"))
             except Exception:
                 pass
         out.append(row)

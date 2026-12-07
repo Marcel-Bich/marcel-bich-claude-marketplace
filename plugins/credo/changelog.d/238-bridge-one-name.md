@@ -26,7 +26,8 @@ bump: minor
   id
 - `post` and `send_message` say when the target chat last polled (`target_note`)
 - Fetch first: every tool result except `wait_replies` carries an `unread` block (count,
-  senders, oldest time, no content) with the instruction to call `wait_replies` without a
+  senders, oldest time, no content; real messages only, acks and receipts only as a side
+  note) with the instruction to call `wait_replies` without a
   filter first; linked chats also hear of what waits on the other connector. The MCP
   `initialize` answer now carries `instructions` with that rule
 - Agents on the mailbox: `mailbox-setup` copies the pc's agent definitions (names, kinds,

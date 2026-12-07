@@ -2276,13 +2276,22 @@ ok("still nothing injected", "automatic answer 238" not in open(frames).read())
 ok("the next real delivery carries the receipts", br.notify_session(sid, "attach test 238"))
 ok("then they count as shown", all(e.get("shown") for e in rb.read_receipts()["items"]
                                    if e["session"] == sid))
+# D: only real messages call for fetching; receipts and acks are a side note or nothing
+call(A, "wait_replies", {"timeout": 0})
+call(A, "send_message", {"session": "Baker", "text": "d minor 1"})
+call(B, "wait_replies", {"timeout": 0})
+ok("D only a receipt waits: no block", "unread" not in call(A, "list_sessions"))
+call(B, "send_message", {"session": "Able", "text": "d minor 2"})
+u = call(A, "list_sessions").get("unread") or {}
+ok("D a real message plus a receipt", u.get("count") == 1 and u.get("also") == "plus 1 receipts/acks"
+   and u.get("note", "").startswith("Call wait_replies"))
 print("\n".join(out))
 EOF
 U238="$(CREDO_REMOTE_BRIDGE_DIR="$TMP/state-u238" python3 "$TMP/unit238.py" "$BRIDGE" "$SID" "$TMP/fake/frames.jsonl" 2>"$TMP/u238.err")"
 for ln in $U238; do
     case "$ln" in ok_*) pass=$((pass + 1)) ;; *) fail=$((fail + 1)); echo "FAIL: unit238 $ln" ;; esac
 done
-check "unit238 count" 48 "$(printf '%s\n' $U238 | grep -c '^ok_')"
+check "unit238 count" 50 "$(printf '%s\n' $U238 | grep -c '^ok_')"
 grep -q Traceback "$TMP/u238.err" && { echo "unit238 stderr:"; head -n 20 "$TMP/u238.err"; }
 RF238="$(grep "attach test 238" "$TMP/fake/frames.jsonl" | tail -n 1)"
 has "238 the next delivery carries the receipt block" "msg 238abcdef0123456" "$RF238"

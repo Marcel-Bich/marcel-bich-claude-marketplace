@@ -62,8 +62,11 @@ Fetch first: every tool result except `wait_replies` (also the `name_required` r
 carries a compact `unread` block while items wait for the chat: `count`, `senders`
 (handle and a short cleaned name, or the session), `oldest` and the instruction "Call
 wait_replies (without a filter) first and read these messages before you continue." -
-metadata only, never content. For a linked chat it also counts what waits on the other
-connector (`other_connector`, `other_note`). `wait_replies` without a filter returns
+metadata only, never content. Only real messages (message, result, question, progress,
+error) count and call for fetching; acks and receipts only add `also` ("plus N
+receipts/acks"), and when only they wait there is no block. For a linked chat it also
+counts the real messages that wait on the other connector (`other_connector`,
+`other_note`). `wait_replies` without a filter returns
 everything addressed to the chat (the sender never has to be known), and the tool
 descriptions and the MCP `initialize` `instructions` say: "At the start of every turn in
 which you use credo, first call wait_replies without a filter."
