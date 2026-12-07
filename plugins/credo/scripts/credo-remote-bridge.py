@@ -1671,6 +1671,24 @@ class Replies(object):
             return holder == who["key"] if holder else single
         return bool(who.get("legacy")) or who.get("agent") is not None or single
 
+    def peek(self, who, allowed=None, holders=None, single=True, since=None):
+        """The items take(who) without a filter would return now, without fetching them
+        (#238 D unread block): nothing is marked, no cursor is written."""
+        with self.cond:
+            c = self.cursors.get(who["key"]) or {}
+            base = c["_base"] if "_base" in c else self._start(since)
+            seen = set(c.get("seen", []))
+            out = []
+            for i in self.items:
+                if i["seq"] <= base or i["seq"] in seen:
+                    continue
+                if allowed is not None and not i.get("from_peer") and i["session"] \
+                        and i["session"] not in allowed:
+                    continue
+                if self.visible(i, who, holders, single):
+                    out.append(i)
+            return out
+
     def take(self, who, sid=None, cursor=None, allowed=None, in_reply_to=None, agent=None,
              skip_ack=False, holders=None, single=True):
         """Items for this identity not delivered yet (or, with an explicit cursor, every
@@ -2528,7 +2546,11 @@ TOOLS = [
                     "to one message (other items stay waiting; its ack is skipped unless "
                     "skip_ack is false). The server remembers what "
                     "you already received; cursor is optional (an item fetched again "
-                    "through an older cursor carries redelivered: true)." % WAIT_MAX,
+                    "through an older cursor carries redelivered: true). Without a filter it "
+                    "returns everything addressed to you; you never need to know the sender. "
+                    "At the start of every turn in which you use credo, first call "
+                    "wait_replies without a filter; other tools carry an unread block when "
+                    "something waits." % WAIT_MAX,
      "inputSchema": {"type": "object", "properties": {
          "session": {"type": "string"},
          "in_reply_to": {"type": "string"},
@@ -2579,6 +2601,15 @@ TOOLS = [
      "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False,
                      "title": "Link with the other connector"}},
 ]
+# #238 D: chats fetch what waits for them first, without the user naming a sender
+TURN_RULE = ("At the start of every turn in which you use credo, first call wait_replies "
+             "without a filter.")
+UNREAD_NOTE = ("Call wait_replies (without a filter) first and read these messages before you "
+               "continue.")
+MCP_INSTRUCTIONS = ("credo connects this chat with Claude Code sessions and other chats. "
+                    + TURN_RULE + " wait_replies without a filter returns everything "
+                    "addressed to you; you never need to know the sender. A chat needs a name "
+                    "first (rename, or link with the other credo connector).")
 # what a chat model does by itself so one chat has one name on both connectors (#238)
 LINK_STEP = ("If this chat also has %s, link it now without asking the user: call link_code "
              "here, then call link with that code on %s. That connector then takes over this "
@@ -3265,6 +3296,11 @@ class Bridge(object):
         if hint:
             obj["hint"] = hint
             changed = True
+        if name != "wait_replies":
+            unread = self.unread(who)
+            if unread:
+                obj["unread"] = unread
+                changed = True
         if changed:
             res["content"] = [{"type": "text", "text": json.dumps(obj, ensure_ascii=False)}]
         return res
@@ -3353,7 +3389,55 @@ class Bridge(object):
         note = self.identities.take_notice(who["key"])
         if note:
             extra["notice"] = note
+        unread = self.unread(who)
+        if unread:
+            extra["unread"] = unread
         return tool_error(ERR_NAME_REQUIRED, msg, **extra)
+
+    def unread_items(self, who):
+        """The items waiting for `who` (what wait_replies without a filter would return
+        now), without fetching them."""
+        try:
+            allowed = allowed_sids()
+        except Exception:
+            allowed = None
+        return self.replies.peek(who, allowed, holders=self.holders(), single=self.single(),
+                                 since=self.base_since(who))
+
+    def unread(self, who):
+        """The compact unread block for every tool result except wait_replies (#238 D):
+        count, senders (handle and a short cleaned name, or the session), oldest time and the
+        instruction to fetch first. Metadata only, never content. For a linked chat it also
+        counts what waits for its identity on the other connector. None when nothing waits."""
+        try:
+            items = self.unread_items(who)
+        except Exception:
+            items = []
+        other = 0
+        partner = self.identities.partner(who["key"]) if who.get("key") else None
+        if partner:
+            row = next((r for r in self.remote_rows() if r["handle"] == partner), None)
+            other = int(row.get("unread") or 0) if row else 0
+        if not items and not other:
+            return None
+        senders = []
+        for i in items:
+            fp = i.get("from_peer")
+            lab = reader_label(fp) if fp else "session %s" % str(i.get("session") or "")[:8]
+            if lab not in senders:
+                senders.append(lab)
+        out = {"count": len(items), "senders": senders[:5],
+               "note": UNREAD_NOTE}
+        if len(senders) > 5:
+            out["more_senders"] = len(senders) - 5
+        ats = [i.get("at") for i in items if isinstance(i.get("at"), str)]
+        if ats:
+            out["oldest"] = min(ats)
+        if other:
+            out["other_connector"] = other
+            out["other_note"] = ("%d unread item(s) wait for this chat on %s; call wait_replies "
+                                 "there too" % (other, self.other_connector()))
+        return out
 
     def names_changed(self):
         """A name or link changed here: let the other bridge hear of it soon."""
@@ -3847,7 +3931,8 @@ class Bridge(object):
             pv = params.get("protocolVersion")
             res = {"protocolVersion": pv if pv in PROTOCOLS else PROTOCOLS[0],
                    "capabilities": {"tools": {"listChanged": False}},
-                   "serverInfo": {"name": "credo-remote-bridge", "version": VERSION}}
+                   "serverInfo": {"name": "credo-remote-bridge", "version": VERSION},
+                   "instructions": MCP_INSTRUCTIONS}
         elif method == "tools/list":
             res = {"tools": tools_for_role()}
         elif method == "tools/call":
@@ -4898,7 +4983,8 @@ def fed_clean_peer(raw):
            "named": raw["named"] if isinstance(raw.get("named"), bool)
            else not AUTO_LABEL_RE.match(disp),
            "named_at": time_field(raw.get("named_at")), "off": raw.get("off") is True,
-           "polled": time_field(raw.get("polled")), "agent": raw.get("agent") is True}
+           "polled": time_field(raw.get("polled")), "agent": raw.get("agent") is True,
+           "unread": int_field(raw.get("unread"), 0, 100000) or 0}
     if isinstance(raw.get("link"), str) and HANDLE_RE.match(raw["link"]):
         out["link"] = raw["link"]
     return out
@@ -4950,6 +5036,10 @@ def fed_local_peers(bridge):
         partner = reg.partner(k)
         if partner:
             row["link"] = partner
+            try:
+                row["unread"] = len(bridge.unread_items(w))
+            except Exception:
+                pass
         out.append(row)
     return out
 

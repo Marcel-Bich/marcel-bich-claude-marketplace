@@ -1491,6 +1491,21 @@ if role == "mailbox":
         br.identities._save()
     br.sync_links_from_pc([{"pc": "abcdef66", "mbx": h5, "name": "Near", "rev": 5, "t": T}])
     print("m2b_mb=%s,%s" % (br.identities.link_of(k5)["rev"], br.identities.display_name(k5)))
+# D: a linked chat hears of what waits for it on the other connector (count only)
+C6 = {"session": "conv-t6", "meta_keys": ["openai/locale"]}
+br.call_tool("cli-1", "rename", {"name": "Six"}, C6)
+k6 = [k for k in br.identities.live() if br.identities.display_name(k) == "Six"][0]
+h6 = b.identity_handle(k6)
+with br.identities.lock:
+    br.identities.put_link({"pc": h6 if role == "pc" else "abcdef88",
+                            "mbx": "abcdef88" if role == "pc" else h6,
+                            "name": "Six", "rev": 1, "t": T})
+    br.identities._save()
+br.remote_rows = lambda: [b.fed_clean_peer({"handle": "abcdef88", "display_name": "Six",
+                                            "unread": 3})]
+u6 = br.call_tool("cli-1", "list_sessions", {}, C6)["structuredContent"].get("unread") or {}
+print("d_other_%s=%s,%s" % (role, u6.get("other_connector"), "wait_replies there" in u6.get("other_note", "")))
+del br.remote_rows
 if role == "pc":
     # A2: the pc sends its agent definitions (names, kinds, aliases only) in the exchange
     os.environ["CREDO_REMOTE_BRIDGE_CONFIG_JSON"] = json.dumps(dict(b.config(), agents=[
@@ -1539,6 +1554,7 @@ for role in pc mailbox; do
         has "238 re-audit m2-b: an implausible own version yields to the pc" "m2b_mb=5,Near" "$U238"
     fi
     has "238 re-audit M1: binding to an agent drops the link ($role)" "m1_bind_drops_link=True,True" "$U238"
+    has "238 D a linked chat hears of unread items on the other connector ($role)" "d_other_$role=3,True" "$U238"
     has "238 re-audit M1: the chat is told ($role)" "m1_bind_notice=True" "$U238"
     has "238 re-audit M1: old link state of a bound identity is cleaned ($role)" "m1_old_state_cleaned=True" "$U238"
 done

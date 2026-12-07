@@ -58,6 +58,16 @@ configured agent (the dot, also when bound automatically) counts as named throug
 agent's name; a client without conversation ids keeps its agent's name as before. A call
 without a conversation id from a client that sends them cannot have a name and is refused.
 
+Fetch first: every tool result except `wait_replies` (also the `name_required` refusal)
+carries a compact `unread` block while items wait for the chat: `count`, `senders`
+(handle and a short cleaned name, or the session), `oldest` and the instruction "Call
+wait_replies (without a filter) first and read these messages before you continue." -
+metadata only, never content. For a linked chat it also counts what waits on the other
+connector (`other_connector`, `other_note`). `wait_replies` without a filter returns
+everything addressed to the chat (the sender never has to be known), and the tool
+descriptions and the MCP `initialize` `instructions` say: "At the start of every turn in
+which you use credo, first call wait_replies without a filter."
+
 Chats only see a message when they poll (`wait_replies`). `send_message` to another chat
 and `post` therefore say when the target last polled (`target_last_polled`,
 `target_note`: "last polled 14h ago; it reads this on its next wait_replies", or that it

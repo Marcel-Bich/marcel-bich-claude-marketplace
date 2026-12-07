@@ -323,6 +323,7 @@ call() { # token tool args-json -> the tool result object
 }
 check "initialize" 200 "$(mcp "$ACC1" '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}')"
 check "initialize version" "2025-06-18" "$(jq -r .result.protocolVersion "$B")"
+has "238 D initialize carries the instructions" "first call wait_replies without a filter" "$(jq -r .result.instructions "$B")"
 check "notification 202" 202 "$(mcp "$ACC1" '{"jsonrpc":"2.0","method":"notifications/initialized"}')"
 mcp "$ACC1" '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' >/dev/null
 check "exactly six tools" "list_sessions,send_message,wait_replies,rename,link_code,link" "$(jq -r '[.result.tools[].name] | join(",")' "$B")"
@@ -2209,8 +2210,27 @@ ok("the dot never links (it has its name through the binding)", r.get("code") ==
 # 2. B: send_message says when the target last polled
 r = call(A, "send_message", {"session": "Baker", "text": "first to baker"})
 ok("never polled target", r.get("target_last_polled") is None and "first wait_replies" in r.get("target_note", ""))
+# D: every other tool shows what waits (metadata only) until wait_replies fetched it
+u = call(B, "list_sessions").get("unread") or {}
+ok("D unread block appears", u.get("count") == 1 and u.get("senders")
+   and "Able" in u["senders"][0] and "handle " in u["senders"][0] and u.get("oldest"))
+ok("D unread block tells the model to fetch first", u.get("note", "").startswith(
+   "Call wait_replies (without a filter) first"))
+ok("D unread block carries no content", "first to baker" not in json.dumps(u))
+ok("D unread block also on send_message and rename", (call(B, "rename", {"name": "Baker"})
+   .get("unread") or {}).get("count") == 1)
+ok("D the unread check fetches nothing", (call(B, "list_sessions").get("unread") or {}).get("count") == 1)
+ok("D no unread block on wait_replies itself", "unread" not in call(B, "wait_replies", {"timeout": 0, "session": sid}))
+NEW = {"session": "conv-238-new", "meta_keys": ["openai/locale"]}
+ok("D nothing waits: no block", "unread" not in call(A, "list_sessions"))
+ok("D tool description: everything addressed to you", "you never need to know the sender"
+   in [t for t in rb.TOOLS if t["name"] == "wait_replies"][0]["description"])
+ok("D MCP instructions name the turn rule", rb.TURN_RULE in rb.MCP_INSTRUCTIONS and
+   br.mcp("cli-238", {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
+   ["result"]["instructions"] == rb.MCP_INSTRUCTIONS)
 got = call(B, "wait_replies", {"timeout": 0})["replies"]
 ok("baker gets it", [i["text"] for i in got] == ["first to baker"])
+ok("D after wait_replies the block is gone", "unread" not in call(B, "list_sessions"))
 r = call(A, "send_message", {"session": "Baker", "text": "second to baker"})
 ok("polled target", "last polled just now" in r.get("target_note", "") and r.get("target_last_polled"))
 # 3. C2: read receipts chat to chat, once, never for receipts, never stamped, no wake
@@ -2262,7 +2282,7 @@ U238="$(CREDO_REMOTE_BRIDGE_DIR="$TMP/state-u238" python3 "$TMP/unit238.py" "$BR
 for ln in $U238; do
     case "$ln" in ok_*) pass=$((pass + 1)) ;; *) fail=$((fail + 1)); echo "FAIL: unit238 $ln" ;; esac
 done
-check "unit238 count" 38 "$(printf '%s\n' $U238 | grep -c '^ok_')"
+check "unit238 count" 48 "$(printf '%s\n' $U238 | grep -c '^ok_')"
 grep -q Traceback "$TMP/u238.err" && { echo "unit238 stderr:"; head -n 20 "$TMP/u238.err"; }
 RF238="$(grep "attach test 238" "$TMP/fake/frames.jsonl" | tail -n 1)"
 has "238 the next delivery carries the receipt block" "msg 238abcdef0123456" "$RF238"
