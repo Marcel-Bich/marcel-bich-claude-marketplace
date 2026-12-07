@@ -1096,5 +1096,87 @@ tr_text a-o1 "All fine."
 run "present: remote reply still mirrored" stop "$(stop_payload "All fine." "$TR")"
 check "present: the reply to the app is mirrored while the owner is at the PC" remote_reply "$(jqf '.type')"
 
+# --- sent echo (item #240): what this session sent to a remote peer, as a systemMessage ---------
+export CREDO_REMOTE_BRIDGE_DIR="$TMP/bridge"
+SENTD="$CREDO_REMOTE_BRIDGE_DIR/sent"
+mkdir -p "$SENTD"
+R30="$(jq -n -r '"\u2500" * 30')"
+R38="$(jq -n -r '"\u2500" * 38')"
+H38="$(jq -n -r '"\u2500\u2500 sent "')$R30"
+ID1=0123456789abcdef
+ID2=fedcba9876543210
+trace() { # id, to, kind, text
+    jq -n -c --arg id "$1" --arg to "$2" --arg k "$3" --arg t "$4" \
+        '{session: "s", id: $id, to: $to, kind: $k, text: $t}' > "$SENTD/$1.json"
+}
+post_payload() { # stdout of the Bash call, tool name (default Bash)
+    jq -n -c --arg s "$SID" --arg o "$1" --arg tn "${2:-Bash}" '{session_id: $s, hook_event_name: "PostToolUse",
+        tool_name: $tn, tool_input: {command: "credo-remote-bridge.py post x"},
+        tool_response: {stdout: $o, stderr: "", interrupted: false}}'
+}
+sent_run() { printf '%s' "$1" | bash "$HOOK" sent 2>/dev/null; }
+smsg() { printf '%s' "$1" | jq -r '.systemMessage // empty' 2>/dev/null; }
+# the block without its Time line (local time), which is checked on its own
+notime() { printf '%s\n' "$1" | grep -v '^Time:  '; }
+
+trace "$ID1" "Nova" message "$(printf 'hello there\n  indented line\npassword=***')"
+OUT="$(sent_run "$(post_payload "$(printf 'post: queued for Nova (msg %s)\npost: the chat polled 1 min ago' "$ID1")")")"
+WANT="$(printf '%s\nTo:    Nova (message)\nID:    %s\n%s\nhello there\n  indented line\npassword=***\n%s' "$H38" "$ID1" "$R38" "$R38")"
+check "sent: one JSON object" 1 "$(printf '%s' "$OUT" | jq -s 'length')"
+check "sent: block format, body lines without prefix" "$WANT" "$(notime "$(smsg "$OUT")")"
+check "sent: time line is local time with a zone" 1 \
+    "$(smsg "$OUT" | grep -cE '^Time:  [A-Z][a-z]{2} [0-9]{2} [0-9]{2}:[0-9]{2} [A-Za-z0-9+-]+$')"
+check "sent: the header is the first line" "$H38" "$(smsg "$OUT" | head -n 1)"
+check "sent: trace consumed" "" "$(ls "$SENTD")"
+check "sent: shown once (same output again)" "" "$(sent_run "$(post_payload "post: queued for Nova (msg $ID1)")")"
+
+trace "$ID1" "Nova" message "kept"
+check "sent: other Bash output shows nothing" "" "$(sent_run "$(post_payload "hello msg $ID1")")"
+check "sent: trace kept when no post line names it" 1 "$(ls "$SENTD" | wc -l | tr -d ' ')"
+check "sent: a failed post shows nothing" "" "$(sent_run "$(post_payload "post: not delivered: the mailbox does not know Nova any more")")"
+check "sent: another tool shows nothing" "" "$(sent_run "$(post_payload "post: queued for Nova (msg $ID1)" Read)")"
+check "sent: no trace, nothing shown" "" "$(sent_run "$(post_payload "post: queued for Nova (msg $ID2)")")"
+rm -f "$SENTD/$ID1.json"
+
+trace "$ID1" "desk" result "one"
+trace "$ID2" "Nova" message "two"
+OUT="$(sent_run "$(post_payload "$(printf 'post: delivered to desk through the mailbox (it gets it with wait_replies)\npost: msg %s; the chat polled now\npost: queued for Nova (msg %s)' "$ID1" "$ID2")")")"
+check "sent: two posts in one call, one JSON" 1 "$(printf '%s' "$OUT" | jq -s 'length')"
+check "sent: two blocks, mailbox post and pc post" "To:    desk (result)|one|To:    Nova (message)|two" \
+    "$(smsg "$OUT" | grep -E '^(To:|one|two)' | paste -sd '|' -)"
+
+trace "$ID1" "Nova" message "$(seq 1 45)"
+OUT="$(smsg "$(sent_run "$(post_payload "post: queued for Nova (msg $ID1)")")")"
+check "sent: long text cut after 40 lines" "40|(5 more lines)|$R38" "$(printf '%s\n' "$OUT" | tail -n 3 | paste -sd '|' -)"
+check "sent: line 41 not shown" 0 "$(printf '%s\n' "$OUT" | grep -cx 41)"
+
+printf '{"session":"s","id":"%s","to":"x","kind":"message","text":"evil"}\n' "$ID1" > "$TMP/evil.json"
+ln -s "$TMP/evil.json" "$SENTD/$ID1.json"
+check "sent: a symlinked trace is ignored" "" "$(sent_run "$(post_payload "post: queued for x (msg $ID1)")")"
+rm -f "$SENTD/$ID1.json"
+trace "$ID1" "x" message "mismatch"
+jq -c --arg id "$ID2" '.id = $id' "$SENTD/$ID1.json" > "$TMP/mm.json" && mv "$TMP/mm.json" "$SENTD/$ID1.json"
+check "sent: a trace whose id differs is ignored" "" "$(sent_run "$(post_payload "post: queued for x (msg $ID1)")")"
+
+check "sent: hooks.json runs mode sent on PostToolUse Bash" 1 \
+    "$(jq '[.hooks.PostToolUse[] | select(.matcher == "Bash") | .hooks[].command
+           | select(test("credo-remote-mirror.sh\\\\?\" sent$"))] | length' "$HOOKS_JSON")"
+
+# Stop-hook reply capture: the captured reply is shown, masked, once
+BTR="$TMP/bridge-transcript.jsonl"
+mkdir -p "$CREDO_REMOTE_BRIDGE_DIR/pending"
+printf '%s\t%s\n' "$ID2" "$(date +%s)" > "$CREDO_REMOTE_BRIDGE_DIR/pending/$SID"
+ENVL="$(printf '<cross-session-message from-name="remote chat">External peer text. framing\n[credo-bridge %s] Message from Nova, handle nova-1, via the credo remote bridge. Answer in your normal reply.\n\nping</cross-session-message>' "$ID2")"
+jq -n -c --arg c "$ENVL" '{type: "user", uuid: "u1", timestamp: "2020-01-01T00:00:00Z", message: {content: $c}}' > "$BTR"
+jq -n -c '{type: "assistant", message: {content: [{type: "text", text: "pong"}]}}' >> "$BTR"
+bstop() { jq -n -c --arg s "$SID" --arg t "$BTR" --arg m "$1" \
+    '{session_id: $s, transcript_path: $t, last_assistant_message: $m}' | bash "$HOOK" stop 2>/dev/null; }
+OUT="$(bstop "$(printf 'pong\npassword=hunter2xyz')")"
+WANT="$(printf '%s\nTo:    Nova (reply)\nID:    %s\n%s\npong\npassword=***\n%s' "$H38" "$ID2" "$R38" "$R38")"
+check "stop: captured reply shown as the sent block, masked" "$WANT" "$(notime "$(smsg "$OUT")")"
+check "stop: one JSON object" 1 "$(printf '%s' "$OUT" | jq -s 'length')"
+check "stop: shown once" "" "$(bstop "pong again")"
+unset CREDO_REMOTE_BRIDGE_DIR
+
 echo "passed: $pass failed: $fail"
 [ "$fail" -eq 0 ]

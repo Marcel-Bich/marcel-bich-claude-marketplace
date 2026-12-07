@@ -228,6 +228,15 @@ HTTP 401 with `code: access_expired_or_unauthorized` (refresh the token or recon
 Sessions on other machines of the LAN relay can be messaged, but their replies are not
 relayed back automatically.
 
+Sent echo: whatever a session really sends to a remote peer is shown in its terminal as a
+hook message, deterministically (not left to the model): a `result` the Stop hook captured
+and every successful `post` (a PostToolUse hook on Bash reads the post's "queued for ...
+(msg <id>)" or "msg <id>;" line). The block names the peer, the kind, the local time and
+the msg id, followed by the exact text that left (after masking, without any line prefix,
+so it copies as is); after 40 lines it ends with "(N more lines)". `post` leaves the masked
+text in `sent/<msg id>.json` in the bridge directory (0600); the hook shows it once and
+removes it, leftovers are pruned after a day. Nothing is shown for a failed post.
+
 ## The agent's name and aliases
 
 Sessions address the agent by its name, kind or an alias, case-insensitively and also with

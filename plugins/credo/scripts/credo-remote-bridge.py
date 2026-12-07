@@ -6929,6 +6929,8 @@ def run_post(args):
         % ("sending" if fpeer or post_id else "signing")
     if post_id:
         rc = report_fed_post(fpeer, post_id)
+        if rc == 0:
+            record_sent(session, post_id, fpeer["name"], kind, e["text"])
         print("post: msg %s; %s" % (post_id, post_polled_note(fpeer.get("polled"))))
         if masked_note:
             print(note)
@@ -6944,23 +6946,44 @@ def run_post(args):
         h = reg.holder(agent["name"])
         polled = reg.get(h).get("polled") if h else None
     if peer:
-        target = peer[1]
+        target = to_name = peer[1]
         if fallback:
             target += " on the pc connector (the mailbox is not reachable: pc fallback)"
     elif isinstance(owner, str) and owner.startswith(FED_OWNER):
         # a reply to a message that came through the mailbox: it goes back there
         fp = fpeer or fed_post_peer(owner[len(FED_OWNER):])
-        target = "%s through the mailbox (sent on the next sync)" % (
-            fp["name"] if fp else "the mailbox chat %s" % owner[len(FED_OWNER):])
+        to_name = fp["name"] if fp else "the mailbox chat %s" % owner[len(FED_OWNER):]
+        target = "%s through the mailbox (sent on the next sync)" % to_name
     elif args.in_reply_to and not args.to:
-        target = reply_target(owner) or agent["name"]
+        target = to_name = reply_target(owner) or agent["name"]
     else:
-        target = agent["name"]
+        target = to_name = agent["name"]
+    record_sent(session, item_id, to_name, kind, e["text"])
     print("post: queued for %s (msg %s)" % (target, item_id))
     print("post: %s" % post_polled_note(polled))
     if masked_note:
         print(note)
     return 0
+
+
+def record_sent(session, item_id, to, kind, text):
+    """Trace of one sent post for the PostToolUse hook (#240): sent/<msg id>.json holds the
+    masked text that left, so the terminal can show it exactly; older traces are pruned."""
+    try:
+        d = sp("sent")
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        for n in os.listdir(d):
+            f = os.path.join(d, n)
+            if time.time() - os.path.getmtime(f) > 86400:
+                os.unlink(f)
+        path = os.path.join(d, "%s.json" % item_id)
+        fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            json.dump({"session": session, "id": item_id, "to": to, "kind": kind,
+                       "text": text}, fh)
+        os.replace(path + ".tmp", path)
+    except OSError:
+        pass
 
 
 def post_polled_note(polled):

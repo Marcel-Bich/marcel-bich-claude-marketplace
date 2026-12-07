@@ -420,7 +420,12 @@ hook_stop() { # last_assistant_message
         | bash "$HOOK" stop
 }
 OUT="$(hook_stop "pong $SECRET")"
-check "hook silent" "" "$OUT"
+# the only output: the sent echo (#240) with the masked reply and the sender from the envelope
+SM="$(printf '%s' "$OUT" | jq -r '.systemMessage')"
+check "hook shows the sent reply with the sender of the envelope" 1 "$(printf '%s\n' "$SM" | grep -E '^To:    .+ \(reply\)$' | grep -vc 'the remote peer')"
+has "hook sent echo names the msg id" "ID:    $MID" "$SM"
+has "hook sent echo shows the masked text" "$(printf '\npong password=***\n')" "$SM"
+hasnt "hook sent echo never the secret" "hunter2xyz" "$OUT"
 INBOX="$(cat "$CREDO_REMOTE_BRIDGE_DIR"/inbox/*.json 2>/dev/null)"
 has "reply in inbox" "pong" "$INBOX"
 hasnt "reply masked" "hunter2xyz" "$INBOX"
@@ -583,9 +588,21 @@ check "no debug line without the flag" 3 "$(wc -l < "$DBG" | tr -d ' ')"
 full_pair
 ACC2="$ACC"
 check "client 2 starts empty" 0 "$(call "$ACC2" wait_replies '{"timeout":0}' | jq '.replies | length')"
-python3 "$BRIDGE" post --session "$SID" "unsolicited hello" >/dev/null
-check "client 1 gets post" "unsolicited hello" "$(call "$ACC1" wait_replies '{"timeout":5}' | jq -r '.replies[0].text')"
-check "client 2 gets post" "unsolicited hello" "$(call "$ACC2" wait_replies '{"timeout":5}' | jq -r '.replies[0].text')"
+POUT="$(python3 "$BRIDGE" post --session "$SID" "$(printf 'unsolicited hello\npassword=hunter2xyz')")"
+# #240: the post leaves a trace of the masked text; the PostToolUse hook shows it once
+PID_="$(printf '%s' "$POUT" | sed -n 's/^post: queued for .* (msg \([0-9a-f]\{16\}\))$/\1/p')"
+check "post trace written" "$PID_" "$(jq -r .id "$CREDO_REMOTE_BRIDGE_DIR/sent/$PID_.json" 2>/dev/null)"
+hasnt "post trace masked" "hunter2xyz" "$(cat "$CREDO_REMOTE_BRIDGE_DIR/sent/$PID_.json")"
+PH="$(jq -n -c --arg s "$SID" --arg o "$POUT" '{session_id: $s, tool_name: "Bash",
+    tool_response: {stdout: $o, stderr: ""}}')"
+SM="$(printf '%s' "$PH" | bash "$HOOK" sent | jq -r .systemMessage)"
+has "post sent echo header" "To:    agent (message)" "$SM"
+has "post sent echo masked text" "$(printf '\nunsolicited hello\npassword=***\n')" "$SM"
+check "post sent echo once" "" "$(printf '%s' "$PH" | bash "$HOOK" sent)"
+check "failed post leaves no trace" "" "$(python3 "$BRIDGE" post --session "$SID" "  " >/dev/null; \
+    ls "$CREDO_REMOTE_BRIDGE_DIR/sent")"
+check "client 1 gets post" "$(printf 'unsolicited hello\npassword=***')" "$(call "$ACC1" wait_replies '{"timeout":5}' | jq -r '.replies[0].text')"
+check "client 2 gets post" "$(printf 'unsolicited hello\npassword=***')" "$(call "$ACC2" wait_replies '{"timeout":5}' | jq -r '.replies[0].text')"
 check "client 1 not twice" 0 "$(call "$ACC1" wait_replies '{"timeout":0}' | jq '.replies | length')"
 
 # --- wake channel -----------------------------------------------------------------------------
