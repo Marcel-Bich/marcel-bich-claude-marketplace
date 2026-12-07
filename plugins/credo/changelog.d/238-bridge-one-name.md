@@ -1,0 +1,35 @@
+---
+bump: minor
+---
+
+### Added
+
+- Remote bridge: one name per chat across the pc bridge and the always-on mailbox. Names
+  are unique across both bridges (each side keeps the other's last known names while it is
+  off). New tools `link_code` and `link`. The chat links its identity on one connector with
+  its identity on the other by itself, with a one-time code (10 minutes) that only the
+  bridge holding the name issues and checks; the issuing identity keeps its name, the other
+  takes it over and releases its own. Renaming either renames both; only the last name of a
+  chain counts. The pc owns the link table and sends it in every exchange; versions
+  (counter plus time) decide renames made while the bridges were apart, a real tie goes to
+  the mailbox, and the side that changed is told once on its next call
+- The name is mandatory. A chat without a name gets only `rename` and `link`; every other
+  tool answers `name_required` with the taken names, the chat's handle and the instruction
+  to link first (rename as the fallback). The dot keeps working through its agent binding
+- Read receipts: a sender gets "msg <id> from <sent>, fetched <time>" when a chat fetches
+  its message - another chat as a `receipt` item (also across the federation), a posting
+  session as a bridge notice (at most one per minute, bundled). Never stamped, no wake, no
+  message marker, no receipt for a receipt or a redelivery. `post` prints the message id
+- `post` and `send_message` say when the target chat last polled (`target_note`)
+- Mailbox first: posts and chat messages to a chat linked on both bridges go through the
+  mailbox while the pc reaches it, else to the pc identity; the dot stays pc first. Tool
+  descriptions and a `hint` field name which connector a chat should use
+
+### Changed
+
+- A rename to a name that a chat on the other bridge holds is refused (`name_taken`, with
+  a `next_step` to link) instead of creating two chats with the same name; two chats that
+  took one name while the bridges were apart keep it for the earlier one, the later one is
+  told to rename
+- Upgrade note: chats already carrying the same name on both bridges without a link keep
+  it only on the pc side; the mailbox chat is told to rename or link

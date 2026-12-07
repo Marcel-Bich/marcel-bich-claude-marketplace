@@ -49,6 +49,7 @@ export CREDO_REMOTE_BRIDGE_NTFY_CMD='printf "%s\n" "$1" >> "$NTFY_LOG"'
 export NTFY_LOG="$TMP/ntfy.log"
 export CREDO_REMOTE_BRIDGE_TAILSCALE="$TMP/no-tailscale"
 export CREDO_REMOTE_BRIDGE_GH="$TMP/no-gh"
+export CREDO_REMOTE_BRIDGE_RECEIPT_EVERY=0   # #238: read receipt notices go out at once in tests
 export CREDO_GLOBAL="$TMP/global-config"
 export CREDO_SKIP_ENSURE=1
 unset CREDO_REMOTE_BRIDGE_RATE CREDO_REMOTE_BRIDGE_PORT
@@ -325,8 +326,9 @@ check "initialize" 200 "$(mcp "$ACC1" '{"jsonrpc":"2.0","id":1,"method":"initial
 check "initialize version" "2025-06-18" "$(jq -r .result.protocolVersion "$B")"
 check "notification 202" 202 "$(mcp "$ACC1" '{"jsonrpc":"2.0","method":"notifications/initialized"}')"
 mcp "$ACC1" '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' >/dev/null
-check "exactly four tools" "list_sessions,send_message,wait_replies,rename" "$(jq -r '[.result.tools[].name] | join(",")' "$B")"
-check "read-only hints" "true,false,true,false" "$(jq -r '[.result.tools[].annotations.readOnlyHint] | map(tostring) | join(",")' "$B")"
+check "exactly six tools" "list_sessions,send_message,wait_replies,rename,link_code,link" "$(jq -r '[.result.tools[].name] | join(",")' "$B")"
+check "read-only hints" "true,false,true,false,false,false" "$(jq -r '[.result.tools[].annotations.readOnlyHint] | map(tostring) | join(",")' "$B")"
+has "pc tool list names the connector role" "Connector role: pc bridge" "$(jq -r '.result.tools[0].description' "$B")"
 
 # --- MCP session id + per-request audit (measurement, item #230 phase 1) -------------------------
 sha8() { printf '%s' "$1" | sha256sum | cut -c1-8; }
@@ -424,7 +426,9 @@ has "reply in inbox" "pong" "$INBOX"
 hasnt "reply masked" "hunter2xyz" "$INBOX"
 hasnt "pending cleared" "$MID" "$(cat "$CREDO_REMOTE_BRIDGE_DIR/pending/$SID")"
 hook_stop "pong again" >/dev/null
-check "captured once" 1 "$(ls "$CREDO_REMOTE_BRIDGE_DIR"/inbox/*.json 2>/dev/null | wc -l | tr -d ' ')"
+# counted in the inbox and in the queue: the daemon's housekeeping may ingest the file meanwhile
+check "captured once" 1 "$( { cat "$CREDO_REMOTE_BRIDGE_DIR"/inbox/*.json 2>/dev/null; echo; \
+    jq -c '.items[]?' "$CREDO_REMOTE_BRIDGE_DIR/replies.json" 2>/dev/null; } | grep -c 'pong')"
 
 W="$(call "$ACC1" wait_replies '{"timeout": 5}')"
 check "wait_replies gets reply" "pong password=***" "$(printf '%s' "$W" | jq -r '[.replies[] | select(.kind == "result")][0].text')"
@@ -1554,6 +1558,7 @@ ok("233 agent kind tokens", [rb.agent_kind_token({"name": "X", "kind": k}) for k
    ("ChatGPT dot", "ChatGPT work chat", "workchat", "ChatGPT chat", "ChatGPT", "")]
    == ["dot", "workchat", "workchat", "chat", None, None])
 br = rb.Bridge("https://box-1.example.ts.net")
+br.name_gate = False   # unit230 covers routing; the name gate (#238) is tested in unit238
 wakes = []
 br.replies.on_queued = lambda: wakes.append(1)
 # platform: ChatGPT by clientInfo prefix or openai/ _meta keys, else generic MCP
@@ -1674,7 +1679,7 @@ ok("send to self refused", call(CHAT, "send_message", {"session": me["chat"]["ha
                                                         "text": "x"}).get("code") == "invalid_argument")
 ok("unknown peer", call(CHAT, "send_message", {"session": "nobody", "text": "x"}).get("code")
    == "session_unknown")
-ok("others never see a peer message", wait(WORK) == [] and wait(CHAT2) == [])
+ok("others never see a peer message", wait(WORK) == [] and [i for i in wait(CHAT2) if i["kind"] != "receipt"] == [])
 # the binding moves to another conversation (audited); the old holder gets an auto label
 r = call(WORK, "rename", {"name": "Nova"})
 ok("binding moved", r.get("agent") == "Nova" and "taken over" in r.get("note", ""))
@@ -1705,12 +1710,13 @@ ok("legacy rename to plain name refused", call(LEG, "rename", {"name": "Plain"},
 call(DOT, "rename", {"name": "Nova"})
 br.replies.own("a000000000000005", "cli-1")
 br.replies.add(sid, "old style reply", "a000000000000005")
-ok("pre-230 owner skips plain chats", wait(CHAT) == [])
+ok("pre-230 owner skips plain chats", [i for i in wait(CHAT) if i["kind"] != "receipt"] == [])
 ok("pre-230 owner reaches the bound conversation", [i["text"] for i in wait(DOT)] == ["old style reply"])
 # one live identity: nothing to keep apart, ownerless items reach it
 os.environ["CREDO_REMOTE_BRIDGE_DIR"] = os.environ["CREDO_REMOTE_BRIDGE_DIR"] + "-single"
 rb.ensure_dirs()
 b2 = rb.Bridge("https://box-1.example.ts.net")
+b2.name_gate = False   # unit230 covers routing; the name gate (#238) is tested in unit238
 b2.call_tool("cli-9", "list_sessions", {}, CHAT)
 b2.replies.add(sid, "only one chat", to="Nova")
 ok("single identity gets agent post", [i["text"] for i in b2.call_tool(
@@ -1737,6 +1743,7 @@ cfg(agents=[{"name": "Nova", "kind": "helper", "aliases": ["dotty"]}, {"name": "
 ok("no dot word: no auto binding", rb.dot_agent() is None)
 cfg(agents=[{"name": "Nova", "kind": "ChatGPT dot"}])
 br = rb.Bridge("https://box-1.example.ts.net")
+br.name_gate = False   # unit230 covers routing; the name gate (#238) is tested in unit238
 wakes = []
 br.replies.on_queued = lambda: wakes.append(1)
 for c in (CHAT, CHAT2, WORK):
@@ -1795,6 +1802,7 @@ os.environ["CREDO_REMOTE_BRIDGE_DIR"] = os.environ["CREDO_REMOTE_BRIDGE_DIR"] + 
 rb.ensure_dirs()
 cfg(agents=[{"name": "Nova", "kind": "ChatGPT dot", "aliases": ["Echo"]}])
 br = rb.Bridge("https://box-1.example.ts.net")
+br.name_gate = False   # unit230 covers routing; the name gate (#238) is tested in unit238
 wakes, pushes = [], []
 br.replies.on_queued = lambda: wakes.append(1)
 rb.ntfy = lambda t, b: pushes.append(t)
@@ -1905,6 +1913,7 @@ rb.ensure_dirs()
 os.environ["CREDO_REMOTE_BRIDGE_CONFIG_JSON"] = json.dumps({"sessions": "all"})
 rb.config(refresh=True)
 br = rb.Bridge("https://box-1.example.ts.net")
+br.name_gate = False   # unit230 covers routing; the name gate (#238) is tested in unit238
 D1 = {"session": "conv-n1-dot", "meta_keys": ["sessionId", "windowId", "openai/session"]}
 C1 = {"session": "conv-n1-chat", "meta_keys": ["openai/locale"]}
 kd1 = br.identities.resolve(call(D1, "list_sessions", client="cli-n")["you"]["handle"])
@@ -1919,6 +1928,7 @@ os.environ["CREDO_REMOTE_BRIDGE_DIR"] = os.environ["CREDO_REMOTE_BRIDGE_DIR"] + 
 rb.ensure_dirs()
 cfg(agents=[{"name": "Nova", "kind": "ChatGPT dot"}, {"name": "Zed", "kind": "helper"}])
 br = rb.Bridge("https://box-1.example.ts.net")
+br.name_gate = False   # unit230 covers routing; the name gate (#238) is tested in unit238
 DOTO = {"session": "conv-233-dot", "meta_keys": ["sessionId", "windowId", "openai/organization"],
         "client_name": "openai-mcp"}
 WK = {"session": "conv-233-work", "meta_keys": ["sessionId", "windowId", "openai/organization"],
@@ -2145,6 +2155,103 @@ done
 check "unit231 count" 43 "$(printf '%s\n' $U231 | grep -c '^ok_')"
 [ -s "$TMP/u231.err" ] && { echo "unit231 stderr:"; head -n 20 "$TMP/u231.err"; }
 
+# --- #238: mandatory name, read receipts, last polled (one pc bridge, no mailbox) ----------------
+cat > "$TMP/unit238.py" <<'EOF'
+import contextlib, importlib.util, io, json, os, sys
+spec = importlib.util.spec_from_file_location("rb", sys.argv[1])
+rb = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(rb)
+sid = sys.argv[2]
+out = []
+def ok(name, cond):
+    out.append(("ok_" if cond else "NOK_") + name.replace(" ", "_"))
+os.environ["CREDO_REMOTE_BRIDGE_CONFIG_JSON"] = json.dumps(
+    {"sessions": "all", "agents": [{"name": "Nova", "kind": "ChatGPT dot"}]})
+os.environ["CREDO_REMOTE_BRIDGE_RECEIPT_EVERY"] = "0"
+rb.config(refresh=True)
+br = rb.Bridge("https://box-1.example.ts.net")
+wakes = []
+br.replies.on_queued = lambda: wakes.append(1)
+A = {"session": "conv-238-a", "meta_keys": ["openai/locale"]}
+B = {"session": "conv-238-b", "meta_keys": ["openai/locale"]}
+DOT = {"session": "conv-238-dot", "meta_keys": ["sessionId", "windowId", "openai/session"]}
+NOID = {"session": None, "meta_keys": ["openai/locale"]}
+def call(ctx, tool, args=None, client="cli-238"):
+    return br.call_tool(client, tool, args or {}, ctx)["structuredContent"]
+# 1. the name is mandatory: every tool but rename and link refuses
+for tool, args in (("list_sessions", {}), ("send_message", {"session": sid, "text": "x"}),
+                   ("wait_replies", {"timeout": 0}), ("link_code", {})):
+    r = call(A, tool, args)
+    ok("unnamed %s refused" % tool, r.get("code") == "name_required")
+r = call(A, "list_sessions")
+ok("refusal says who it is", r.get("you", {}).get("kind") == "chat" and len(r["you"]["handle"]) == 8)
+ok("refusal lists taken names (none yet besides the dot)", isinstance(r.get("names_taken"), list))
+ok("refusal: link first, rename as fallback", r["error"].index("link_code") < r["error"].index("with rename"))
+ok("unnamed send never reached the queue", not any("x" == i.get("text") for i in br.replies.items))
+ok("the dot is named through its agent binding", "you" in call(DOT, "list_sessions")
+   and call(DOT, "list_sessions").get("code") is None)
+ok("a client without conversation ids keeps its agent name", call(None, "list_sessions", client="cli-legacy").get("code") is None)
+r = call(A, "rename", {"name": "Able"})
+ok("rename works unnamed", r.get("display_name") == "Able")
+ok("no link step without a mailbox", "next_step" not in r)
+ok("named chat may use the tools", call(A, "list_sessions").get("code") is None)
+ok("no mailbox hint without a mailbox", "hint" not in call(A, "list_sessions"))
+call(B, "rename", {"name": "Baker"})
+r = call(B, "rename", {"name": "able"})
+ok("taken name refused with the list", r.get("code") == "name_taken" and "Able" in r.get("names_taken", [])
+   and "Nova" in r.get("names_taken", []))
+ok("no conversation id cannot be named", call(NOID, "rename", {"name": "Zed"}).get("code") == "invalid_argument")
+r = call(A, "link_code")
+ok("link_code without a mailbox refused", r.get("code") == "link_refused" and "link later" in r["error"])
+ok("link without a mailbox refused", call(B, "link", {"code": "ABCD-EFGH"}).get("code") == "link_refused")
+ok("link code format checked", call(B, "link", {"code": "x"}).get("code") == "invalid_argument")
+# 2. B: send_message says when the target last polled
+r = call(A, "send_message", {"session": "Baker", "text": "first to baker"})
+ok("never polled target", r.get("target_last_polled") is None and "first wait_replies" in r.get("target_note", ""))
+got = call(B, "wait_replies", {"timeout": 0})["replies"]
+ok("baker gets it", [i["text"] for i in got] == ["first to baker"])
+r = call(A, "send_message", {"session": "Baker", "text": "second to baker"})
+ok("polled target", "last polled just now" in r.get("target_note", "") and r.get("target_last_polled"))
+# 3. C2: read receipts chat to chat, once, never for receipts, never stamped, no wake
+rc = [i for i in call(A, "wait_replies", {"timeout": 0})["replies"] if i["kind"] == "receipt"]
+ok("sender gets one receipt", len(rc) == 1 and len(rc[0]["receipts"]) == 1)
+line = rc[0]["receipts"][0]
+ok("receipt names the message and both times", rc[0]["text"].startswith("read receipt: ")
+   and ("msg %s from " % line["message_id"]) in rc[0]["text"] and ", fetched " in rc[0]["text"]
+   and " UTC" in rc[0]["text"])
+ok("receipt names the reader", rc[0]["from_peer"]["display_name"] == "Baker")
+ok("receipt not stamped", "CREDO ORDER" not in rc[0]["text"])
+ok("receipts never wake", wakes == [])
+call(B, "wait_replies", {"timeout": 0})
+call(B, "wait_replies", {"timeout": 0, "cursor": 0})   # a redelivery: no second receipt
+rc2 = [i for i in call(A, "wait_replies", {"timeout": 0})["replies"] if i["kind"] == "receipt"]
+ok("one receipt per fetched message, redelivery none", len(rc2) == 1
+   and rc2[0]["receipts"][0]["message_id"] != line["message_id"])
+call(A, "wait_replies", {"timeout": 0, "cursor": 0})
+ok("fetching a receipt sends none back", [i for i in call(B, "wait_replies", {"timeout": 0})["replies"]
+                                         if i["kind"] == "receipt"] == [])
+# 4. a session post gets a receipt notice into the session (no message marker)
+inbox = os.path.join(os.environ["CREDO_REMOTE_BRIDGE_DIR"], "inbox")
+os.makedirs(inbox, exist_ok=True)
+with open(os.path.join(inbox, "1-a.json"), "w") as fh:
+    json.dump({"type": "bridge_post", "session_id": sid, "text": "post for able", "kind": "message",
+               "item_id": "238abcdef0123456", "to_peer": rb.identity_handle(br.identities.resolve("Able"))}, fh)
+got = call(A, "wait_replies", {"timeout": 0})["replies"]
+ok("post keeps the printed id", [i["message_id"] for i in got if i["text"] == "post for able"] == ["238abcdef0123456"])
+print("\n".join(out))
+EOF
+U238="$(CREDO_REMOTE_BRIDGE_DIR="$TMP/state-u238" python3 "$TMP/unit238.py" "$BRIDGE" "$SID" 2>"$TMP/u238.err")"
+for ln in $U238; do
+    case "$ln" in ok_*) pass=$((pass + 1)) ;; *) fail=$((fail + 1)); echo "FAIL: unit238 $ln" ;; esac
+done
+check "unit238 count" 30 "$(printf '%s\n' $U238 | grep -c '^ok_')"
+grep -q Traceback "$TMP/u238.err" && { echo "unit238 stderr:"; head -n 20 "$TMP/u238.err"; }
+for _ in $(seq 1 20); do grep -q "read receipt.*msg 238abcdef0123456" "$TMP/fake/frames.jsonl" && break; sleep 0.2; done
+RF238="$(grep "msg 238abcdef0123456" "$TMP/fake/frames.jsonl" | tail -n 1)"
+has "238 session receipt notice" "read receipt (information only, no reply needed)" "$RF238"
+has "238 session receipt names the reader" "Able" "$RF238"
+hasnt "238 session receipt has no message marker" "[credo-bridge" "$RF238"
+
 # HTTP level: _meta / header / clientInfo reach the identity, labels in the frames
 full_pair; T230="$ACC"
 callm() { # token meta-json tool args-json [curl args...] -> structuredContent
@@ -2171,13 +2278,20 @@ MS230="$(tr -d '\r' < "$H.230" | awk -F': ' 'tolower($1) == "mcp-session-id" { p
 SV231="$(jq -r '.result.serverInfo.version' "$B")"
 check "http initialize serverInfo carries the version (#231)" 1 "$([ -n "$SV231" ] && [ "$SV231" != null ] && echo 1)"
 check "http list_sessions bridge_version matches serverInfo" "$SV231" \
-    "$(callm "$T230" "$MCHAT" list_sessions '{}' | jq -r .bridge_version)"
+    "$(callm "$T230" "$MDOT" list_sessions '{}' | jq -r .bridge_version)"
 check "http codex clientInfo -> workchat" workchat \
     "$(callm "$T230" '{"openai/session":"conv-http-work"}' list_sessions '{}' -H "Mcp-Session-Id: $MS230" | jq -r .you.kind)"
 check "identities file 0600" 600 "$(stat -c %a "$CREDO_REMOTE_BRIDGE_DIR/identities.json")"
 hasnt "identities file has no raw conversation id" "conv-http" "$(cat "$CREDO_REMOTE_BRIDGE_DIR/identities.json")"
 hasnt "audit has no raw conversation id" "conv-http" "$(cat "$AUDF")"
-LC="$(printf '%s' "$YC" | jq -r '"ChatGPT chat " + .handle[:4]')"
+# #238: an unnamed chat is refused until it renames itself (the refusal shows who it is)
+R238="$(callm "$T230" "$MCHAT" send_message "{\"session\":\"$SID\",\"text\":\"unnamed\"}")"
+check "http unnamed chat refused" name_required "$(printf '%s' "$R238" | jq -r .code)"
+check "http refusal says who it is" "$(printf '%s' "$YC" | jq -r .handle)" "$(printf '%s' "$R238" | jq -r .you.handle)"
+has "http refusal points to rename" "rename" "$(printf '%s' "$R238" | jq -r .error)"
+check "http unnamed send never reached the session" 0 "$(grep -c '"unnamed"\|unnamed$' "$TMP/fake/frames.jsonl")"
+YC="$(callm "$T230" "$MCHAT" rename '{"name":"Research"}')"
+LC="$(printf '%s' "$YC" | jq -r '"Research chat " + .handle[:4]')"
 CANC="$(printf '%s' "$YC" | jq -r .name)"
 MIDC="$(callm "$T230" "$MCHAT" send_message "{\"session\":\"$SID\",\"text\":\"question from the chat\"}" | jq -r .message_id)"
 sleep 0.3
@@ -2200,6 +2314,15 @@ has "http remote_peers" '"Research"' "$(callm "$T230" "$MDOT" list_sessions '{}'
 check "http chat to chat" true "$(callm "$T230" "$MDOT" send_message '{"session":"Research","text":"hi desk"}' | jq -r .delivered)"
 check "http peer message from_peer" "$(printf '%s' "$YD" | jq -r .name)" \
     "$(callm "$T230" "$MCHAT" wait_replies '{"timeout":2}' | jq -r '.replies[0].from_peer.name')"
+# #238: post prints the message id and when the chat last polled; the fetch sends a receipt
+OUT238="$(CREDO_REMOTE_BRIDGE_RECEIPT_EVERY=0 python3 "$BRIDGE" post --session "$SID" --to Research "post to research 238")"
+PID238="$(printf '%s' "$OUT238" | sed -n 's/^post: queued for .*(msg \([0-9a-f]\{16\}\))$/\1/p')"
+check "238 post prints the message id" 1 "$(printf '%s' "$PID238" | grep -cE '^[0-9a-f]{16}$')"
+has "238 post says when the chat last polled" "the chat last polled" "$OUT238"
+check "238 the chat gets the post under that id" "post to research 238" \
+    "$(callm "$T230" "$MCHAT" wait_replies '{"timeout":3}' | jq -r --arg m "$PID238" '.replies[] | select(.message_id == $m) | .text')"
+for _ in $(seq 1 40); do grep -q "msg $PID238" "$TMP/fake/frames.jsonl" && break; sleep 0.2; done
+has "238 the posting session gets the read receipt" "read receipt" "$(grep "msg $PID238" "$TMP/fake/frames.jsonl")"
 # #233: the Stop-hook capture keeps registered names readable (known-names.json cache)
 LONGN="acme-conversation-with-long-name-alpha1"
 RN="$(callm "$T230" "$MCHAT" rename "{\"name\":\"$LONGN\"}")"
