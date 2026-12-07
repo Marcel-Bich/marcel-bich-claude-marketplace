@@ -211,6 +211,21 @@ check "one secret for both sides" "$SECRET" "$(tr -d '\n' < "$MD/data/fed-secret
 has "ts.env holds the node name" "TS_HOSTNAME=mbx-1" "$(cat "$MD/ts.env")"
 hasnt "bridge.env holds no auth key" "TS_AUTHKEY" "$(cat "$MD/bridge.env")"
 pcb mailbox-setup "$MD" >/dev/null 2>&1; check "setup refuses an existing folder" 2 "$?"
+# #238 A2: setup copies the pc's agent definitions (names, kinds, aliases) into bridge.env
+MDA="$TMP/mailbox-agents"
+AGCFG='{"sessions": "all", "agents": [{"name": "Nova", "kind": "ChatGPT dot", "aliases": ["dotty"]}]}'
+CREDO_REMOTE_BRIDGE_DIR="$PCST" CREDO_REMOTE_BRIDGE_CONFIG_JSON="$AGCFG" python3 "$BRIDGE" mailbox-setup "$MDA" --name mbx-1 >/dev/null 2>&1
+check "A2 setup with agents (rc)" 0 "$?"
+BJ="$(sed -n 's/^CREDO_REMOTE_BRIDGE_CONFIG_JSON=//p' "$MDA/bridge.env")"
+check "A2 bridge.env carries the agents" '[{"name":"Nova","kind":"ChatGPT dot","aliases":["dotty"]}]' "$(printf '%s' "$BJ" | jq -c .agents)"
+check "A2 bridge.env keeps the mailbox role" mailbox "$(printf '%s' "$BJ" | jq -r .role)"
+hasnt "A2 bridge.env holds no shared secret" "$(tr -d '\n' < "$PCST/fed-secret")" "$(cat "$MDA/bridge.env")"
+hasnt "A2 bridge.env holds no stamp key" "PRIVATE KEY" "$(cat "$MDA/bridge.env")"
+check "A2 bridge.env stays 0600" 600 "$(stat -c %a "$MDA/bridge.env")"
+sed -i 's/^CREDO_REMOTE_BRIDGE_CONFIG_JSON=.*/CREDO_REMOTE_BRIDGE_CONFIG_JSON={"role": "mailbox", "queue_max": 7}/' "$MDA/bridge.env"
+CREDO_REMOTE_BRIDGE_DIR="$PCST" CREDO_REMOTE_BRIDGE_CONFIG_JSON="$AGCFG" python3 "$BRIDGE" mailbox-setup "$MDA" --name mbx-1 --force >/dev/null 2>&1
+BJ="$(sed -n 's/^CREDO_REMOTE_BRIDGE_CONFIG_JSON=//p' "$MDA/bridge.env")"
+check "A2 --force updates the agents and keeps the other keys" "7 Nova" "$(printf '%s' "$BJ" | jq -r '"\(.queue_max) \(.agents[0].name)"')"
 printf '{"repo": "alice/credo-wake", "pr": 1}\n' > "$PCST/wake.json"
 pcb mailbox-setup "$MD" --force >/dev/null 2>&1; check "setup --force" 0 "$?"
 check "setup copies the wake channel" "alice/credo-wake#1" "$(jq -r '"\(.repo)#\(.pr)"' "$MD/data/wake.json")"
@@ -904,6 +919,30 @@ sreq -H "$AUTH" -H 'Tailscale-User-Login: alice@example.com' -d "$SNAP" "$S2" >/
 R="$(call m2 "$T2" conv-c send_message '{"session":"acme-task","text":"room again"}')"
 check "queue cap: room again after expiry" true "$(printf '%s' "$R" | jq -r .queued)"
 
+# --- 10b. #238 A2: the pc's agent definitions reach the mailbox in the exchange ------------
+calldot() { # conversation -> structuredContent of list_sessions with a dot-shaped call
+    creq m2 "$B" -H "Authorization: Bearer $T2" -H 'Content-Type: application/json' \
+        -d "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"list_sessions\",\"arguments\":{},\"_meta\":{\"openai/session\":\"$1\",\"sessionId\":\"s1\",\"windowId\":\"w1\"}}}" \
+        "$M2U/mcp" >/dev/null
+    jq -c '.result.structuredContent' "$B"
+}
+check "A2 without the pc's agents the mailbox dot is the default agent" agent "$(js "$(calldot conv-dot-a2)" .you.agent)"
+AG='[{"name":"Nova","kind":"ChatGPT dot","aliases":["dotty"],"token":"x"},{"name":"bad<name>"}]'
+check "A2 sync with agent definitions" 200 "$(sreq -H "$AUTH" -H 'Tailscale-User-Login: alice@example.com' -d "{\"node\":\"pc\",\"agents\":$AG}" "$S2")"
+check "A2 the mailbox keeps the pc's definitions (validated, nothing else)" '[{"name":"Nova","kind":"ChatGPT dot","aliases":["dotty"]}]' \
+    "$(jq -c .pc_agents "$M2ST/fed-mailbox.json")"
+check "A2 a new dot binds as the pc's agent" Nova "$(js "$(calldot conv-dot-a2b)" .you.agent)"
+check "A2 the dot's name on the mailbox" Nova "$(js "$(calldot conv-dot-a2b)" .you.display_name)"
+check "A2 rename to an alias binds by the same rules" Nova \
+    "$(creq m2 "$B" -H "Authorization: Bearer $T2" -H 'Content-Type: application/json' \
+        -d '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"rename","arguments":{"name":"dotty"},"_meta":{"openai/session":"conv-a2-chat","openai/locale":"en"}}}' \
+        "$M2U/mcp" >/dev/null; jq -r '.result.structuredContent.agent' "$B")"
+sreq -H "$AUTH" -H 'Tailscale-User-Login: alice@example.com' -d '{"node":"pc"}' "$S2" >/dev/null
+check "A2 a sync without definitions (older pc) keeps the last ones" Nova "$(jq -r '.pc_agents[0].name' "$M2ST/fed-mailbox.json")"
+sreq -H "$AUTH" -H 'Tailscale-User-Login: alice@example.com' -d '{"node":"pc","agents":[{"name":"Vega","kind":"ChatGPT dot"}]}' "$S2" >/dev/null
+check "A2 a change on the pc arrives without a new setup" Vega "$(jq -r '.pc_agents[0].name' "$M2ST/fed-mailbox.json")"
+hasnt "A2 the mailbox never gets a stamp key" "credo_stamp.pub" "$(ls "$M2ST/stamp" 2>/dev/null)"
+
 # --- 11. unit level: pc side dedupe, no stamped items crossing, validation ------------------
 cat > "$TMP/unit.py" <<'EOF'
 import importlib.util, os, sys
@@ -1452,6 +1491,12 @@ if role == "mailbox":
         br.identities._save()
     br.sync_links_from_pc([{"pc": "abcdef66", "mbx": h5, "name": "Near", "rev": 5, "t": T}])
     print("m2b_mb=%s,%s" % (br.identities.link_of(k5)["rev"], br.identities.display_name(k5)))
+if role == "pc":
+    # A2: the pc sends its agent definitions (names, kinds, aliases only) in the exchange
+    os.environ["CREDO_REMOTE_BRIDGE_CONFIG_JSON"] = json.dumps(dict(b.config(), agents=[
+        {"name": "Nova", "kind": "ChatGPT dot", "aliases": ["dotty"], "secret": "x"}]))
+    b.config(refresh=True)
+    print("a2_build=%s" % json.dumps(br.fed.build()[0].get("agents"), separators=(",", ":")))
 # NIT: receipts and link messages have a cap of their own (they never eat the relay cap)
 os.environ["CREDO_REMOTE_BRIDGE_CONFIG_JSON"] = json.dumps(dict(
     b.config(), queue_max=3, **({"role": "mailbox"} if role == "mailbox" else {})))
@@ -1486,6 +1531,7 @@ for role in pc mailbox; do
         has "238 m1 a link answer cannot give another pc chat's name" "m1_1=False,Second" "$U238"
         has "238 m2 a revision jump is clamped" "m2_rev=103" "$U238"
         has "238 re-audit m2-b: a refused jumped claim raises the version once" "m2b_pc=204,204,Jumper" "$U238"
+        has "238 A2 the pc sends its agent definitions, nothing else" 'a2_build=[{"name":"Nova","kind":"ChatGPT dot","aliases":["dotty"]}]' "$U238"
         has "238 re-audit M1: never mailbox-first to a dot partner" "m1_route=True,True" "$U238"
         has "238 re-audit M1: a link to a bound mailbox identity is dropped" "m1_partner_bound_drops=True" "$U238"
     else

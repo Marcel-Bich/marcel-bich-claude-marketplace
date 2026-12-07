@@ -556,6 +556,10 @@ def agents():
     aliases}), else the single remote.bridge.agent mapping, else one default agent."""
     cfg = config()
     raw = cfg.get("agents")
+    if is_mailbox() and _PC_AGENTS.get("v"):
+        # the pc's agent definitions as it last sent them in the exchange (#238 A2): the
+        # dot is the same agent on both sides because the owner's config names it
+        raw = _PC_AGENTS["v"]
     out = []
     if isinstance(raw, list):
         out = [e for e in (_agent_entry(r) for r in raw) if e]
@@ -568,6 +572,27 @@ def agents():
     for a in out:
         taken = set(_norm_word(w) for b in out if b is not a for w in (b["name"], b["kind"]) if w)
         a["aliases"] = [x for x in a["aliases"] if _norm_word(x) not in taken]
+    return out
+
+
+_PC_AGENTS = {"v": None}     # mailbox: the pc's agent definitions (fed-mailbox.json)
+AGENTS_MAX = 20
+
+
+def agent_defs():
+    """The configured agents as plain definitions (name, kind, aliases; nothing else, no
+    secret), or [] when only the built-in default agent exists."""
+    if not agents_configured():
+        return []
+    return [{"name": a["name"], "kind": a["kind"], "aliases": list(a["aliases"])}
+            for a in agents()][:AGENTS_MAX]
+
+
+def clean_agent_defs(raw):
+    """Agent definitions from the other bridge or a file: valid entries only, else []."""
+    if not isinstance(raw, list):
+        return []
+    out = [e for e in (_agent_entry(x) for x in raw[:AGENTS_MAX]) if e]
     return out
 
 
@@ -648,8 +673,9 @@ def agents_configured():
     """True when remote.bridge.agents / remote.bridge.agent name real agents (not only the
     built-in default agent)."""
     cfg = config()
-    return bool(cfg.get("agents") or cfg.get("agent")) and \
-        agents() != [dict(DEFAULT_AGENT)]
+    mine = bool(cfg.get("agents") or cfg.get("agent")) or \
+        bool(is_mailbox() and _PC_AGENTS.get("v"))
+    return mine and agents() != [dict(DEFAULT_AGENT)]
 
 
 def rename_agent(name):
@@ -5050,6 +5076,8 @@ class MailboxFed(object):
         # ends a waiting long poll early so the pc hears of it within a second
         self.pc_caps = [c for c in d.get("pc_caps") or [] if c in FED_CAPS]
         self.dirty = False
+        self.pc_agents = clean_agent_defs(d.get("pc_agents"))
+        _PC_AGENTS["v"] = self.pc_agents or None
         # a fresh or broken state starts a new epoch: the pc then resets its cursor instead
         # of asking for messages after a sequence number this mailbox never reached
         ep = d.get("epoch")
@@ -5063,7 +5091,8 @@ class MailboxFed(object):
             "seen": self.seen[-FED_SEEN_KEEP:], "failed": self.failed[-FED_SEEN_KEEP:],
             "applying": sorted(self.applying)[:FED_BATCH * 4],
             "sessions": self.sessions,
-            "peers": self.peers, "last_sync": self.last_sync, "pc_caps": self.pc_caps})
+            "peers": self.peers, "last_sync": self.last_sync, "pc_caps": self.pc_caps,
+            "pc_agents": self.pc_agents})
 
     def on_added(self, item):
         return None
@@ -5161,6 +5190,10 @@ class MailboxFed(object):
                 self.peers = {"t": now, "rows": [r for r in rows if r]}
             self.pc_caps = [c for c in req.get("caps") or [] if c in FED_CAPS] \
                 if isinstance(req.get("caps"), list) else []
+            if isinstance(req.get("agents"), list):
+                # the pc's agent definitions (validated); kept while the pc is off
+                self.pc_agents = clean_agent_defs(req["agents"])
+                _PC_AGENTS["v"] = self.pc_agents or None
             dropped = []   # item ids that could not be applied (now or when first sent)
             pending = []   # repeated ids a concurrent call is still applying
             for it in items[:FED_BATCH]:
@@ -5569,7 +5602,7 @@ class PcFed(object):
         with self.bridge.identities.lock:
             links = [dict(r) for r in self.bridge.identities.links]
         req = {"node": "pc", "version": VERSION, "since": since, "epoch": epoch,
-               "caps": list(FED_CAPS), "links": links,
+               "caps": list(FED_CAPS), "links": links, "agents": agent_defs(),
                "sessions": fed_trim_rows(sessions),
                "peers": fed_trim_rows(fed_local_peers(self.bridge)), "items": [], "wait": 0}
         budget = FED_BODY_MAX - jlen(req) - FED_MARGIN
@@ -7303,7 +7336,7 @@ Mailbox folder ready: %(dir)s
   compose.yaml, Dockerfile   the two containers (Tailscale sidecar + bridge, role mailbox)
   ts-config/serve.json       Funnel 443 (raw TCP, PROXY v2) + tailnet-only sync 8443
   ts.env                     TS_AUTHKEY goes here (0600; only the sidecar reads it)
-  bridge.env                 the bridge config (role mailbox; add agents if you use them)
+  bridge.env                 the bridge config (role mailbox, the pc's agents copied)
   data/fed-secret            the shared federation secret (0600; the pc has the same one)
   credo/                     the credo scripts the bridge runs (read-only in the container)
   tailnet-policy.jsonc       the policy snippet for the Tailscale admin console
@@ -7410,8 +7443,7 @@ def run_mailbox_setup(args):
         write_json(os.path.join(dst, "data", "wake.json"), {"repo": w["repo"], "pr": w["pr"]})
     if not os.path.exists(os.path.join(dst, "ts.env")):
         write_private(os.path.join(dst, "ts.env"), TS_ENV % {"name": name})
-    if not os.path.exists(os.path.join(dst, "bridge.env")):
-        write_private(os.path.join(dst, "bridge.env"), BRIDGE_ENV)
+    write_bridge_env(os.path.join(dst, "bridge.env"), agent_defs())
     copy_mailbox_runtime(os.path.join(dst, "credo"))
     audit("mailbox_setup")
     print(MAILBOX_STEPS % {"dir": dst, "name": name})
@@ -7429,8 +7461,36 @@ TS_EXTRA_ARGS=--advertise-tags=tag:credo-mailbox
 BRIDGE_ENV = """# credo remote bridge in role mailbox (only the bridge container reads it).
 # remote.bridge.* keys as JSON, e.g. agents, queue_max, queue_ttl_hours, and
 # federation_peer_login (your Tailscale login: sync calls must come from it).
+# mailbox-setup copies the pc's agents (names, kinds, aliases) here; the pc also sends
+# them on every sync, and the mailbox then uses the pc's definitions.
 CREDO_REMOTE_BRIDGE_CONFIG_JSON={"role": "mailbox"}
 """
+
+
+def write_bridge_env(path, defs):
+    """bridge.env of the mailbox: the template, with the pc's agent definitions (names,
+    kinds, aliases only) in its config JSON; an existing file keeps its other keys and
+    lines. Never a secret: the shared secret and the stamp key stay out of it."""
+    lines = read_text(path).splitlines() if os.path.exists(path) else BRIDGE_ENV.splitlines()
+    key = "CREDO_REMOTE_BRIDGE_CONFIG_JSON="
+    out, done = [], False
+    for ln in lines:
+        if ln.startswith(key) and not done:
+            try:
+                cfg = json.loads(ln[len(key):])
+            except ValueError:
+                cfg = {}
+            cfg = cfg if isinstance(cfg, dict) else {}
+            cfg["role"] = "mailbox"
+            if defs:
+                cfg["agents"] = defs
+            ln = key + json.dumps(cfg)
+            done = True
+        out.append(ln)
+    if not done:
+        out.append(key + json.dumps(dict({"role": "mailbox"}, **({"agents": defs} if defs
+                                                                 else {}))))
+    write_private(path, "\n".join(out) + "\n")
 
 
 def read_text(path):

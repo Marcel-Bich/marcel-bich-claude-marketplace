@@ -695,6 +695,14 @@ it by id. Instead:
   gets neither links nor receipts.
   Receipts and link messages have a queue cap of their own (`queue_max`), so they never
   take the room of messages.
+- Agents on the mailbox: the dot is the same agent on both bridges because the owner's
+  config names it, not because a chat claims it. `mailbox-setup` copies the pc's agent
+  definitions (name, kind, aliases; no secret, no stamp key) into `bridge.env`, and the pc
+  sends them on every sync (validated, kept in `fed-mailbox.json`, also while the pc is
+  off; a sync without them, from an older pc, keeps the last ones). The mailbox then uses
+  the pc's definitions, so the dot binds there by the same rules as on the pc (automatic
+  binding of the dot-shaped conversation, rename to the agent's name or an alias). It is
+  never linked through the link table, and stamping stays on the pc.
 - Linking is for normal chats. The dot (a conversation bound to a configured agent) has
   its name through the binding: it gets no link code, cannot link, and a link record never
   unbinds it; posts and messages to it never take the mailbox-first route. A linked chat
