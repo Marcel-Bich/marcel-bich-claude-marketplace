@@ -1969,7 +1969,15 @@ class Identities(object):
                 dropped.append(k)
         if dropped and self.on_drop:
             self.on_drop(dropped)
-        self.bindings = {a: k for a, k in self.bindings.items() if k in self.ids}
+        names = set(a["name"] for a in agents())
+        # a binding to an agent that no longer exists goes, with the agent's name (the dot
+        # then binds anew, to the agent configured now)
+        for a, k in list(self.bindings.items()):
+            if a not in names and k in self.ids:
+                if self.ids[k].get("name") == a:
+                    self.ids[k].pop("name", None)
+                audit("binding_dropped", agent=a, identity=identity_handle(k))
+        self.bindings = {a: k for a, k in self.bindings.items() if k in self.ids and a in names}
         for k, e in self.ids.items():
             if e.get("agent") and self.bindings.get(e["agent"]) != k:
                 e.pop("agent", None)
@@ -2504,6 +2512,9 @@ def read_proxy_header(sock):
 # ---------------------------------------------------------------------------
 # MCP tools
 # ---------------------------------------------------------------------------
+# #238 D: chats fetch what waits for them first, without the user naming a sender
+TURN_RULE = ("At the start of every turn in which you use credo, first call wait_replies "
+             "without a filter.")
 TOOLS_HINT = ("tools lists every tool this bridge offers now. If one of them is missing "
               "from your own tool list, the client still holds an older list: refresh the "
               "tools in the connector (plugin/MCP) settings, then start a new chat.")
@@ -2548,9 +2559,8 @@ TOOLS = [
                     "you already received; cursor is optional (an item fetched again "
                     "through an older cursor carries redelivered: true). Without a filter it "
                     "returns everything addressed to you; you never need to know the sender. "
-                    "At the start of every turn in which you use credo, first call "
-                    "wait_replies without a filter; other tools carry an unread block when "
-                    "something waits." % WAIT_MAX,
+                    "%s Other tools carry an unread block when something waits."
+                    % (WAIT_MAX, TURN_RULE),
      "inputSchema": {"type": "object", "properties": {
          "session": {"type": "string"},
          "in_reply_to": {"type": "string"},
@@ -2601,11 +2611,10 @@ TOOLS = [
      "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False,
                      "title": "Link with the other connector"}},
 ]
-# #238 D: chats fetch what waits for them first, without the user naming a sender
-TURN_RULE = ("At the start of every turn in which you use credo, first call wait_replies "
-             "without a filter.")
 UNREAD_NOTE = ("Call wait_replies (without a filter) first and read these messages before you "
                "continue.")
+UNREAD_NOTE_UNNAMED = ("Messages wait for this chat: set a name first (rename, or link), then "
+                       "call wait_replies without a filter and read them.")
 MCP_INSTRUCTIONS = ("credo connects this chat with Claude Code sessions and other chats. "
                     + TURN_RULE + " wait_replies without a filter returns everything "
                     "addressed to you; you never need to know the sender. A chat needs a name "
@@ -2694,6 +2703,12 @@ class Bridge(object):
         # the mandatory name (#238). Always on; only in-process unit tests of older routing
         # rules switch it off (nothing outside this process can reach the attribute)
         self.name_gate = True
+        # mailbox: agent definitions may have changed while it was off (a setup update)
+        try:
+            if is_mailbox():
+                self.reconcile_agents()
+        except Exception as exc:
+            log("agent reconcile failed: %s" % type(exc).__name__)
 
     def mcp_session_new(self, client, info):
         sid = secrets.token_urlsafe(16)
@@ -2733,6 +2748,35 @@ class Bridge(object):
         if h and h != NO_SESSION and self.identities.kind(key) == "dot":
             self.auto_bind(key)
         return self.who_key(key)
+
+    def reconcile_agents(self):
+        """After an agent change (#238 final audit): bindings to agents that no longer exist
+        are dropped on save (Identities._save), a dot-shaped conversation without binding
+        binds to the dot agent configured now, and a plain name that is now a configured
+        agent's name is bound (dot-shaped conversation) or released with a notice."""
+        reg = self.identities
+        with reg.lock:
+            reg._save()
+            keys = [k for k in reg.ids if reg.ids[k].get("hash") not in ("", None, NO_SESSION)]
+        for k in keys:
+            e = reg.get(k)
+            if reg.agent_of(k):
+                continue
+            dot = reg.kind(k) == "dot"
+            name = e.get("name") or ""
+            agent = rename_agent(name) if name else None
+            if dot and (not name or agent or agent_name_conflict(name)):
+                with reg.lock:
+                    if name and (agent or agent_name_conflict(name)):
+                        reg.set_name(k, "")
+                self.auto_bind(k)
+                continue
+            if name and (agent or agent_name_conflict(name)):
+                with reg.lock:
+                    reg.set_name(k, "", "your name %s is now a configured agent's name; give "
+                                        "this chat another name with rename" % name)
+                    reg._save()
+                audit("name_released", identity=identity_handle(k), reason="agent name")
 
     def auto_bind(self, key):
         """A dot-shaped conversation is bound to THE configured dot agent (dot_agent) when
@@ -3112,7 +3156,7 @@ class Bridge(object):
                 log("send to lan mirror failed: %s" % type(exc).__name__)
                 ok = False
         if ok and seen:
-            self.receipts_shown(sid)
+            self.receipts_shown(sid, seen)
         return ok
 
     def notify_session(self, sid, text):
@@ -3276,12 +3320,12 @@ class Bridge(object):
             who = self.who(client, ctx)
             if self.name_gate and name not in ("rename", "link") and not self.is_named(who):
                 return self.name_required(who)
-            return self.decorate(who, name, fn(self, who, args))
+            return self.decorate(who, name, fn(self, who, args), args)
         except Exception as exc:
             log("tool %s failed: %s" % (name, type(exc).__name__))
             return tool_error(ERR_INTERNAL, "bridge internal error; try again later")
 
-    def decorate(self, who, name, res):
+    def decorate(self, who, name, res, args=None):
         """Add a pending notice (a name the other connector or a conflict decided) and the
         connector hint (#238 C1) to a tool result."""
         obj = res.get("structuredContent") if isinstance(res, dict) else None
@@ -3296,7 +3340,10 @@ class Bridge(object):
         if hint:
             obj["hint"] = hint
             changed = True
-        if name != "wait_replies":
+        args = args if isinstance(args, dict) else {}
+        # an unfiltered wait_replies returned everything; a filtered one (in_reply_to or
+        # session) says what it left waiting
+        if name != "wait_replies" or args.get("in_reply_to") or args.get("session"):
             unread = self.unread(who)
             if unread:
                 obj["unread"] = unread
@@ -3389,22 +3436,23 @@ class Bridge(object):
         note = self.identities.take_notice(who["key"])
         if note:
             extra["notice"] = note
-        unread = self.unread(who)
+        unread = self.unread(who, unnamed=True)
         if unread:
             extra["unread"] = unread
         return tool_error(ERR_NAME_REQUIRED, msg, **extra)
 
-    def unread_items(self, who):
+    def unread_items(self, who, allowed=False):
         """The items waiting for `who` (what wait_replies without a filter would return
-        now), without fetching them."""
-        try:
-            allowed = allowed_sids()
-        except Exception:
-            allowed = None
+        now), without fetching them. allowed: allowed_sids() when the caller has it."""
+        if allowed is False:
+            try:
+                allowed = allowed_sids()
+            except Exception:
+                allowed = None
         return self.replies.peek(who, allowed, holders=self.holders(), single=self.single(),
                                  since=self.base_since(who))
 
-    def unread(self, who):
+    def unread(self, who, unnamed=False):
         """The compact unread block for every tool result except wait_replies (#238 D):
         count, senders (handle and a short cleaned name, or the session), oldest time and the
         instruction to fetch first. Metadata only, never content. For a linked chat it also
@@ -3431,7 +3479,7 @@ class Bridge(object):
                 senders.append(lab)
         out = {"count": len(items), "senders": senders[:5]}
         if items:
-            out["note"] = UNREAD_NOTE
+            out["note"] = UNREAD_NOTE_UNNAMED if unnamed else UNREAD_NOTE
         if minor:
             out["also"] = "plus %d receipts/acks" % minor
         if len(senders) > 5:
@@ -3890,8 +3938,9 @@ class Bridge(object):
         audit("receipt_stored", session=sid[:8], count=len(new))
 
     def receipt_block(self, sid):
-        """(text, seqs) - the receipts of session `sid` not shown yet, as a short block for
-        the next delivery into it (at most RECEIPT_LINES lines plus a count), else ("", [])."""
+        """(text, shown) - the receipts of session `sid` not shown yet, as a short block for
+        the next delivery into it (the newest RECEIPT_LINES lines plus a count of the earlier
+        ones), and the (time, line) pairs it carries; else ("", [])."""
         with self.rcpt_lock:
             d = read_receipts()
         todo = [i for i, e in enumerate(d["items"]) if e["session"] == sid and not e.get("shown")]
@@ -3903,14 +3952,15 @@ class Bridge(object):
         if len(todo) > RECEIPT_LINES:
             text += "\n(and %d earlier; credo-remote-bridge.py receipts --session %s)" % (
                 len(todo) - RECEIPT_LINES, sid)
-        return text, [d["items"][i]["t"] for i in todo]
+        return text, [(d["items"][i]["t"], d["items"][i]["line"]) for i in todo[-RECEIPT_LINES:]]
 
-    def receipts_shown(self, sid):
-        """Mark every receipt of `sid` as shown (after a delivery that carried the block)."""
+    def receipts_shown(self, sid, shown):
+        """Mark the receipts of `sid` a delivered block carried (time, line) as shown."""
+        want = set((t, line) for t, line in shown)
         with self.rcpt_lock:
             d = read_receipts()
             for e in d["items"]:
-                if e["session"] == sid:
+                if e["session"] == sid and (e.get("t"), e["line"]) in want:
                     e["shown"] = True
             write_json(sp("receipts.json"), d)
 
@@ -5028,6 +5078,7 @@ def fed_local_peers(bridge):
     identities), most recently active first."""
     reg = bridge.identities
     out = []
+    allowed = False   # allowed_sids() once per exchange, only when a linked chat needs it
     for k in reg.live()[:FED_ROWS_MAX]:
         if reg.get(k).get("hash") == NO_SESSION:
             continue
@@ -5043,7 +5094,9 @@ def fed_local_peers(bridge):
         if partner:
             row["link"] = partner
             try:
-                row["unread"] = sum(1 for i in bridge.unread_items(w)
+                if allowed is False:
+                    allowed = allowed_sids()
+                row["unread"] = sum(1 for i in bridge.unread_items(w, allowed)
                                     if i.get("kind") not in ("ack", "receipt"))
             except Exception:
                 pass
@@ -5287,9 +5340,12 @@ class MailboxFed(object):
                 self.peers = {"t": now, "rows": [r for r in rows if r]}
             self.pc_caps = [c for c in req.get("caps") or [] if c in FED_CAPS] \
                 if isinstance(req.get("caps"), list) else []
+            agents_changed = False
             if isinstance(req.get("agents"), list):
                 # the pc's agent definitions (validated); kept while the pc is off
-                self.pc_agents = clean_agent_defs(req["agents"])
+                new_agents = clean_agent_defs(req["agents"])
+                agents_changed = new_agents != self.pc_agents
+                self.pc_agents = new_agents
                 _PC_AGENTS["v"] = self.pc_agents or None
             dropped = []   # item ids that could not be applied (now or when first sent)
             pending = []   # repeated ids a concurrent call is still applying
@@ -5312,6 +5368,8 @@ class MailboxFed(object):
             self._save()
             rows = list(self.peers.get("rows") or []) if isinstance(req.get("peers"), list) \
                 else None
+        if agents_changed:
+            self.bridge.reconcile_agents()
         # #238: the pc's link table first (it owns it), then names both sides claim
         if isinstance(req.get("links"), list):
             self.bridge.sync_links_from_pc(req["links"])
@@ -7375,8 +7433,8 @@ SETUP_TEXT = """
    Never paste the code into any chat or message.
 
 2. Plugin permissions (Settings > Plugins > credo > permissions): "allow all tools" is
-   recommended (the plugin has only list_sessions, send_message, wait_replies and
-   rename);
+   recommended (the plugin has only six tools: list_sessions, send_message, wait_replies,
+   rename, link_code and link);
    "allow low-risk tools" is the stricter alternative (send_message may then ask).
 
 3. Standing instruction for the agent. Store it in the agent's persistent instructions,
@@ -7384,8 +7442,11 @@ SETUP_TEXT = """
    (ChatGPT dot: Settings > Personalization > the dot's instructions,
    %(dot_url)s).
    Easiest: paste it into the agent chat and ask the agent to store it there itself.
-     You may use the credo plugin tools list_sessions, send_message, wait_replies and
-     rename without asking me each time. %(recog)s Create an automation with the GitHub
+     You may use the credo plugin tools list_sessions, send_message, wait_replies, rename,
+     link_code and link without asking me each time (link_code and link are for normal
+     chats; you as the agent never link). At the start of every turn in which you use
+     credo, first call wait_replies without a filter. %(recog)s Create an automation with
+     the GitHub
      trigger on
      %(wake)s with comments on. On every wake (a new comment) call wait_replies
      without a cursor and handle the new messages from ALL sessions, not only one;
@@ -7687,11 +7748,12 @@ def main(argv=None):
     s.add_argument("dir")
     s.add_argument("--name", default="credo-mailbox", help="the mailbox's tailnet node name")
     s.add_argument("--force", action="store_true")
-    s = sub.add_parser("receipts", help="the silent read receipts for the sessions")
-    s.add_argument("--session", help="only this session (default: $CLAUDE_CODE_SESSION_ID "
-                   "or $CREDO_SESSION_ID; --all for every session)")
-    s.add_argument("--all", action="store_true")
-    s.add_argument("--limit", type=int, default=20)
+    s = sub.add_parser("receipts", help="list the silent read receipts of a session (who "
+                       "fetched its items and when)")
+    s.add_argument("--session", help="the session (default: $CLAUDE_CODE_SESSION_ID or "
+                   "$CREDO_SESSION_ID)")
+    s.add_argument("--all", action="store_true", help="every session")
+    s.add_argument("--limit", type=int, default=20, help="newest N lines (default 20)")
     s = sub.add_parser("mailbox-link", help="link this pc bridge to a mailbox (federation)")
     s.add_argument("url", nargs="?")
     s.add_argument("--secret-file", dest="secret_file")

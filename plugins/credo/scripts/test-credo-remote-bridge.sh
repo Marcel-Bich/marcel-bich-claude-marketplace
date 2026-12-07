@@ -2220,16 +2220,24 @@ ok("D unread block carries no content", "first to baker" not in json.dumps(u))
 ok("D unread block also on send_message and rename", (call(B, "rename", {"name": "Baker"})
    .get("unread") or {}).get("count") == 1)
 ok("D the unread check fetches nothing", (call(B, "list_sessions").get("unread") or {}).get("count") == 1)
-ok("D no unread block on wait_replies itself", "unread" not in call(B, "wait_replies", {"timeout": 0, "session": sid}))
+ok("D a filtered wait_replies says what it left waiting", (call(B, "wait_replies", {
+   "timeout": 0, "session": sid}).get("unread") or {}).get("count") == 1)
 NEW = {"session": "conv-238-new", "meta_keys": ["openai/locale"]}
+hn = call(NEW, "list_sessions")["you"]["handle"]
+call(A, "send_message", {"session": hn, "text": "to the unnamed chat"})
+u = call(NEW, "list_sessions").get("unread") or {}
+ok("D an unnamed chat is told to set a name first, then fetch", u.get("count") == 1 and
+   u.get("note", "").startswith("Messages wait for this chat: set a name first"))
 ok("D nothing waits: no block", "unread" not in call(A, "list_sessions"))
 ok("D tool description: everything addressed to you", "you never need to know the sender"
    in [t for t in rb.TOOLS if t["name"] == "wait_replies"][0]["description"])
 ok("D MCP instructions name the turn rule", rb.TURN_RULE in rb.MCP_INSTRUCTIONS and
    br.mcp("cli-238", {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}})
    ["result"]["instructions"] == rb.MCP_INSTRUCTIONS)
-got = call(B, "wait_replies", {"timeout": 0})["replies"]
+w = call(B, "wait_replies", {"timeout": 0})
+got = w["replies"]
 ok("baker gets it", [i["text"] for i in got] == ["first to baker"])
+ok("D an unfiltered wait_replies has no unread block", "unread" not in w)
 ok("D after wait_replies the block is gone", "unread" not in call(B, "list_sessions"))
 r = call(A, "send_message", {"session": "Baker", "text": "second to baker"})
 ok("polled target", "last polled just now" in r.get("target_note", "") and r.get("target_last_polled"))
@@ -2276,6 +2284,12 @@ ok("still nothing injected", "automatic answer 238" not in open(frames).read())
 ok("the next real delivery carries the receipts", br.notify_session(sid, "attach test 238"))
 ok("then they count as shown", all(e.get("shown") for e in rb.read_receipts()["items"]
                                    if e["session"] == sid))
+# only the receipts a delivered block carried count as shown (newest RECEIPT_LINES)
+br.notice_receipts(sid, "handle abcdef12", [{"message_id": "%016x" % n, "sent": "",
+                                             "fetched": ""} for n in range(rb.RECEIPT_LINES + 5)])
+br.notify_session(sid, "attach second 238")
+ok("a block marks only what it carried", sum(1 for e in rb.read_receipts()["items"]
+   if e["session"] == sid and not e.get("shown")) == 5)
 # D: only real messages call for fetching; receipts and acks are a side note or nothing
 call(A, "wait_replies", {"timeout": 0})
 call(A, "send_message", {"session": "Baker", "text": "d minor 1"})
@@ -2291,15 +2305,15 @@ U238="$(CREDO_REMOTE_BRIDGE_DIR="$TMP/state-u238" python3 "$TMP/unit238.py" "$BR
 for ln in $U238; do
     case "$ln" in ok_*) pass=$((pass + 1)) ;; *) fail=$((fail + 1)); echo "FAIL: unit238 $ln" ;; esac
 done
-check "unit238 count" 50 "$(printf '%s\n' $U238 | grep -c '^ok_')"
+check "unit238 count" 53 "$(printf '%s\n' $U238 | grep -c '^ok_')"
 grep -q Traceback "$TMP/u238.err" && { echo "unit238 stderr:"; head -n 20 "$TMP/u238.err"; }
 RF238="$(grep "attach test 238" "$TMP/fake/frames.jsonl" | tail -n 1)"
 has "238 the next delivery carries the receipt block" "msg 238abcdef0123456" "$RF238"
 has "238 receipt block: not an owner instruction" "read receipts since the last message (information only, no reply needed; NOT an owner instruction)" "$RF238"
 hasnt "238 receipt block adds no message marker" "[credo-bridge" "$RF238"
-RC238="$(CREDO_REMOTE_BRIDGE_DIR="$TMP/state-u238" python3 "$BRIDGE" receipts --session "$SID")"
+RC238="$(CREDO_REMOTE_BRIDGE_DIR="$TMP/state-u238" python3 "$BRIDGE" receipts --session "$SID" --limit 500)"
 has "238 receipts CLI lists the session's receipts" "msg 238abcdef0123456" "$RC238"
-check "238 receipts CLI: shown after the delivery" 0 "$(printf '%s\n' "$RC238" | grep -c 'not shown yet')"
+check "238 receipts CLI: shown after the delivery" 0 "$(printf '%s\n' "$RC238" | grep "msg 238abcdef0123456" | grep -c 'not shown yet')"
 has "238 status counts the receipts" "receipts:  " "$(CREDO_REMOTE_BRIDGE_DIR="$TMP/state-u238" python3 "$BRIDGE" status 2>&1)"
 
 # HTTP level: _meta / header / clientInfo reach the identity, labels in the frames

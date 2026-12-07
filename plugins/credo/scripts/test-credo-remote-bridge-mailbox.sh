@@ -931,8 +931,12 @@ AG='[{"name":"Nova","kind":"ChatGPT dot","aliases":["dotty"],"token":"x"},{"name
 check "A2 sync with agent definitions" 200 "$(sreq -H "$AUTH" -H 'Tailscale-User-Login: alice@example.com' -d "{\"node\":\"pc\",\"agents\":$AG}" "$S2")"
 check "A2 the mailbox keeps the pc's definitions (validated, nothing else)" '[{"name":"Nova","kind":"ChatGPT dot","aliases":["dotty"]}]' \
     "$(jq -c .pc_agents "$M2ST/fed-mailbox.json")"
-check "A2 a new dot binds as the pc's agent" Nova "$(js "$(calldot conv-dot-a2b)" .you.agent)"
-check "A2 the dot's name on the mailbox" Nova "$(js "$(calldot conv-dot-a2b)" .you.display_name)"
+check "A2 the dot bound to the default agent moves to the pc's agent" Nova "$(js "$(calldot conv-dot-a2)" .you.agent)"
+check "A2 the dot's name on the mailbox" Nova "$(js "$(calldot conv-dot-a2)" .you.display_name)"
+check "A2 a second dot-shaped chat stays unbound (one holder)" null "$(js "$(calldot conv-dot-a2b)" .you.agent)"
+check "A2 a plain chat may hold a name that is no agent yet" Vega "$(creq m2 "$B" -H "Authorization: Bearer $T2" -H 'Content-Type: application/json' \
+    -d '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"rename","arguments":{"name":"Vega"},"_meta":{"openai/session":"conv-a2-vega","openai/locale":"en"}}}' \
+    "$M2U/mcp" >/dev/null; jq -r '.result.structuredContent.display_name' "$B")"
 check "A2 rename to an alias binds by the same rules" Nova \
     "$(creq m2 "$B" -H "Authorization: Bearer $T2" -H 'Content-Type: application/json' \
         -d '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"rename","arguments":{"name":"dotty"},"_meta":{"openai/session":"conv-a2-chat","openai/locale":"en"}}}' \
@@ -941,6 +945,12 @@ sreq -H "$AUTH" -H 'Tailscale-User-Login: alice@example.com' -d '{"node":"pc"}' 
 check "A2 a sync without definitions (older pc) keeps the last ones" Nova "$(jq -r '.pc_agents[0].name' "$M2ST/fed-mailbox.json")"
 sreq -H "$AUTH" -H 'Tailscale-User-Login: alice@example.com' -d '{"node":"pc","agents":[{"name":"Vega","kind":"ChatGPT dot"}]}' "$S2" >/dev/null
 check "A2 a change on the pc arrives without a new setup" Vega "$(jq -r '.pc_agents[0].name' "$M2ST/fed-mailbox.json")"
+check "A2 after the change the dot binds to the new agent" Vega "$(js "$(calldot conv-dot-a2)" .you.agent)"
+R="$(creq m2 "$B" -H "Authorization: Bearer $T2" -H 'Content-Type: application/json' \
+    -d '{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"list_sessions","arguments":{},"_meta":{"openai/session":"conv-a2-vega","openai/locale":"en"}}}' \
+    "$M2U/mcp" >/dev/null; jq -c '.result.structuredContent' "$B")"
+check "A2 a plain chat whose name became an agent's name must rename" name_required "$(js "$R" .code)"
+has "A2 it is told why" "is now a configured agent's name" "$(js "$R" .notice)"
 hasnt "A2 the mailbox never gets a stamp key" "credo_stamp.pub" "$(ls "$M2ST/stamp" 2>/dev/null)"
 
 # --- 11. unit level: pc side dedupe, no stamped items crossing, validation ------------------
