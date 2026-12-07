@@ -16,7 +16,9 @@ bump: patch
   the version next to the copied scripts (`credo/scripts/credo_version.py`), so a copy
   without the hidden `.claude-plugin` folder still reports the version
 - Read receipts, the `receipts` command and the `post` notes show local time with the
-  zone; machine fields stay UTC
+  zone; machine fields stay UTC. `mailbox-setup` gives the mailbox container the pc's zone
+  as a POSIX `TZ` string in `compose.yaml` (the image has no tzdata), so the mailbox shows
+  the pc's local time too; apply it with `docker compose up -d`
 - The `post` note now reads "the chat has not fetched messages yet"
 
 ### Changed

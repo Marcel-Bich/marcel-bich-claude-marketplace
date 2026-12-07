@@ -825,7 +825,12 @@ pc, copy the whole `credo/` folder to the device again (with its hidden `.claude
 folder), then on the device `docker compose up -d --build` AND `docker compose restart
 bridge`. The scripts are a read-only mount, not part of the image. When only the scripts
 changed, `up -d --build` sees nothing to rebuild and the running bridge keeps the old code
-until the restart. `mailbox-setup` also writes `credo/scripts/credo_version.py` (the version
+until the restart. A changed `compose.yaml` needs `docker compose up -d`, which re-creates
+the container; a restart alone keeps the old environment. `mailbox-setup` puts the pc's
+zone into the bridge container's environment as a POSIX `TZ` string (the footer line of
+the pc's `/etc/localtime`, else a POSIX `$TZ`; none means UTC), because the alpine image
+has no tzdata; times on the mailbox (receipts, `pc_last_seen_at`) are then in the pc's
+local time, and `--force` refreshes that line. `mailbox-setup` also writes `credo/scripts/credo_version.py` (the version
 next to the scripts, read before `plugin.json`), so the mailbox reports its own
 `bridge_version` in `list_sessions` even after a copy without the hidden folder; check it
 there after the update.

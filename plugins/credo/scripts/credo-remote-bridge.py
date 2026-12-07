@@ -211,11 +211,13 @@ FED_SEEN_KEEP = 2000         # applied ids remembered for dedupe
 FED_WAIT = 15                # seconds the pc long-polls the mailbox
 FED_WAIT_MAX = 25
 FED_STALE = 90               # seconds: the other side counts as up within this
-# Mailbox side, #239. The pc counts as online within this. A healthy pc syncs back to back and
-# every long poll refreshes it at its start and its end, so the gap is at most one poll
-# (FED_WAIT, at most FED_WAIT_MAX = 25 s); 45 s also absorbs one failed exchange and the
-# first three backoff steps (2 + 5 + 10 s) without flapping, and goes false within a minute
-# after the syncs stop (FED_STALE = 90 kept the pc "online" for about 1.5 minutes).
+# Mailbox side, #239. The pc counts as online within this. A healthy pc syncs back to back
+# and every long poll refreshes it at its start and its end, so the normal gap is at most
+# one poll (FED_WAIT, at most FED_WAIT_MAX = 25 s). A hanging exchange can take 30-40 s
+# (the pc's request timeout is the wait plus 15 s) before the pc retries; 45 s covers one
+# such exchange or a short failure with the first backoff steps (2 + 5 s), and goes false
+# within a minute after the syncs stop (FED_STALE = 90 kept the pc "online" for about 1.5
+# minutes). A longer outage shows as offline, which is then the honest state.
 PC_STALE = 45
 FED_RATE = 240               # exchanges per minute (all callers)
 FED_AUTH_FAIL_RATE = 10      # failed authentications per minute before 429
@@ -5391,7 +5393,9 @@ class MailboxFed(object):
         """The pc's remote conversations, only while the pc is up (else not listed)."""
         with self.cond:
             snap = dict(self.peers)
-        if not snap or time.time() - float(snap.get("t") or 0) > pc_stale():
+        # the same time base as pc_online (last_sync), so the pc's chats are listed exactly
+        # while the pc counts as online (#239 audit m2)
+        if not snap or not self.pc_online():
             return []
         return [fed_peer_out(p, "pc") for p in snap.get("rows") or []]
 
@@ -7071,14 +7075,11 @@ def run_post(args):
 
 def post_polled_note(polled):
     """The last-polled line of `post` (#238 B), with the local time (#239)."""
-    try:
-        polled = float(polled or 0)
-    except (TypeError, ValueError):
-        polled = 0.0
-    if polled <= 0:
+    i = polled_info(polled)
+    if i["target_last_polled"] is None:
         return "the chat has not fetched messages yet; it reads this on its first wait_replies"
-    return "the chat last polled %s (%s); it reads this on its next wait_replies" % (
-        ago(time.time() - polled), local_time(polled))
+    return "the chat %s" % i["target_note"].replace(
+        "; it reads", " (%s); it reads" % show_time(i["target_last_polled"]), 1)
 
 
 def mailbox_ready():
@@ -7663,7 +7664,10 @@ Updating the mailbox later (a new credo version):
      docker compose up -d --build
      docker compose restart bridge
    The scripts are a read-only mount, so up -d --build alone keeps the old code running when
-   only the scripts changed. list_sessions on the mailbox shows its bridge_version.
+   only the scripts changed. A changed compose.yaml (e.g. its TZ line, the pc's zone that
+   mailbox-setup sets for the bridge) needs docker compose up -d, which re-creates the
+   container; a restart alone keeps the old environment. list_sessions on the mailbox
+   shows its bridge_version.
 """
 
 MAILBOX_UPDATE = ("run mailbox-setup <folder> --force on the pc, copy the whole credo/ "
@@ -7693,10 +7697,47 @@ def copy_mailbox_runtime(dst):
     # #239, the version also as a plain .py next to the scripts (the mailbox reported
     # "unknown" after an update that did not bring the hidden .claude-plugin folder along)
     v = read_version(HERE)
+    vf = os.path.join(dst, "scripts", VERSION_FILE)
     if v != "unknown":
-        with open(os.path.join(dst, "scripts", VERSION_FILE), "w") as fh:
+        with open(vf, "w") as fh:
             fh.write("# The credo version of these scripts, written by "
                      "credo-remote-bridge.py mailbox-setup.\nVERSION = \"%s\"\n" % v)
+    elif os.path.exists(vf):
+        os.remove(vf)   # never leave an older version behind (it would be read first)
+
+
+POSIX_TZ_RE = re.compile(r"[A-Za-z<][A-Za-z0-9<>+-]{2,15}[0-9][A-Za-z0-9<>+,./:-]{0,60}\Z")
+
+
+def posix_tz():
+    """The pc's local zone as a POSIX TZ string, for the mailbox container (python alpine
+    has no tzdata; musl reads a POSIX TZ directly). That is the footer line of the TZif file
+    /etc/localtime (version 2 and later end with it), else $TZ when it is a POSIX string,
+    else None (the container stays on UTC)."""
+    path = os.environ.get("CREDO_REMOTE_BRIDGE_LOCALTIME") or "/etc/localtime"
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read(1 << 20)
+        if data[:4] == b"TZif" and data[4:5] not in (b"\0", b"1"):
+            foot = data.rstrip(b"\n").rsplit(b"\n", 1)[-1].decode("ascii")
+            if POSIX_TZ_RE.match(foot):
+                return foot
+    except (OSError, UnicodeDecodeError):
+        pass
+    env = os.environ.get("TZ", "").lstrip(":")
+    return env if POSIX_TZ_RE.match(env) else None
+
+
+def compose_with_tz(text, tz):
+    """compose.yaml with exactly one TZ line in the bridge container's environment (after
+    its CREDO_REMOTE_BRIDGE_ROLE line); none when tz is None. Nothing else changes."""
+    lines = [ln for ln in text.splitlines(True) if not ln.startswith("      TZ: ")]
+    if tz:
+        for i, ln in enumerate(lines):
+            if ln.strip() == "CREDO_REMOTE_BRIDGE_ROLE: mailbox":
+                lines.insert(i + 1, '      TZ: "%s"\n' % tz)
+                break
+    return "".join(lines)
 
 
 def run_mailbox_setup(args):
@@ -7723,6 +7764,12 @@ def run_mailbox_setup(args):
     for fn in MAILBOX_TEMPLATE_FILES:
         out = os.path.join(dst, "ts-config", fn) if fn == "serve.json" else os.path.join(dst, fn)
         shutil.copyfile(os.path.join(MAILBOX_TEMPLATES, fn), out)
+    # #239 audit M1, the bridge shows local times in the pc's zone
+    cpath = os.path.join(dst, "compose.yaml")
+    with open(cpath) as fh:
+        ctext = fh.read()
+    with open(cpath, "w") as fh:
+        fh.write(compose_with_tz(ctext, posix_tz()))
     # one secret for both sides: reuse the pc's (or the folder's) if there is one
     secret = fed_secret()
     mine = read_text(os.path.join(dst, "data", "fed-secret")).strip()
