@@ -62,7 +62,8 @@ the message. Each identity has its own read position, so the agent needs no curs
 
 State (machine-wide, all profiles): $CREDO_REMOTE_BRIDGE_DIR, default
 ~/.claude/credo/remote-bridge (0700): oauth-state.json, pair.json, replies.json,
-cursors.json, inbox/, pending/, audit.log, bridge.log, bridge.pid, enabled, wake.json, tls/.
+cursors.json, inbox/, pending/, audit.log, bridge.log, bridge.pid, enabled, wake.json,
+wakes.json, tls/.
 
 Config (credo config, builtin < global < profile; the project layer is never read):
 remote.bridge.* - see templates/config.default.yaml.
@@ -181,6 +182,12 @@ PROXY_V2_SIG = b"\r\n\r\n\x00\r\nQUIT\n"
 # question, progress (no action needed), message (spontaneous, not a reply)
 KINDS = ("ack", "result", "error", "question", "progress", "message")
 WAKE_KINDS = ("result", "error", "question", "message")
+# the wake outcome of one stored item (#242, wakes.json, read by `post`): none (no wake
+# channel), skipped (reason), requested (the comment is being posted), sent, failed
+WAKE_STATES = ("none", "skipped", "requested", "sent", "failed")
+WAKE_REC_KEEP = 300
+WAKE_REASON_MAX = 160
+WAKE_WHY_WAITING = "the chat is waiting in wait_replies right now and gets it directly"
 # machine-readable tool error codes (tool results with isError: true)
 ERR_SESSION_UNKNOWN = "session_unknown"      # no such session, or not exposed to the agent
 ERR_SESSION_OFFLINE = "session_offline"      # known, but delivery failed (not running)
@@ -227,7 +234,7 @@ FED_BACKOFF = (2, 5, 10, 30, 60, 120, 300)
 FED_POSTS_KEEP = 500         # pc: outcomes of session posts to mailbox chats remembered
 POST_WAIT = 10               # seconds `post` waits for the outcome of a post to a mailbox chat
 # item #238: one name per chat across pc and mailbox, read receipts
-FED_CAPS = ("links", "receipts")   # what this bridge understands beyond #234 (exchange caps)
+FED_CAPS = ("links", "receipts", "wakes")   # what this bridge understands beyond #234
 LINK_CODE_TTL = 600          # seconds a link code stays valid (one use)
 LINK_CODE_RE = re.compile(r"[0-9A-Z]{4}-[0-9A-Z]{4}\Z")
 LINK_WAIT = 10               # seconds rename waits for the other bridge to confirm a link
@@ -1450,6 +1457,8 @@ class Replies(object):
         # item, wake when nobody waits)
         self.stamp_for = None   # (msg_id, to, owner) -> stamp this item?
         self.wake_for = None    # item -> trigger the wake channel for it?
+        self.wake_why = None    # item -> why it is not woken (#242, recorded for `post`)
+        self.wake_ready = None  # () -> is a wake channel set up? (#242)
         self.peer_key = None    # handle -> identity key (post --to <remote peer>)
         self.on_added = None    # item -> None, after every stored item (federation push)
         self.fed_post = None    # pc: (session, handle, text, kind, at, fid) -> queue a post
@@ -1492,17 +1501,34 @@ class Replies(object):
             self._save()
 
     def _wake(self, item, waiting):
+        """Trigger the wake channel for an item that needs the agent and record the outcome
+        under the item's id (#242, wakes.json), so `post` can say what happened."""
         if item["kind"] not in WAKE_KINDS or not self.on_queued:
             return
+        why = None
         if self.wake_for is not None:
             go = self.wake_for(item)
+            if not go and self.wake_why is not None:
+                why = self.wake_why(item)
         else:
             go = not waiting
+            why = None if go else WAKE_WHY_WAITING
+        res = None
         if go:
             try:
-                self.on_queued()
+                res = self.on_queued()
             except Exception as exc:
                 log("wake failed: %s" % type(exc).__name__)
+                res = {"state": "failed"}
+        elif self.wake_ready is not None and not self.wake_ready():
+            res = {"state": "none", "reason": "no wake channel set up"}
+        elif why:
+            res = {"state": "skipped", "reason": why}
+        if isinstance(res, dict):
+            try:
+                wake_record(item["message_id"], res)
+            except Exception as exc:
+                log("wake record failed: %s" % type(exc).__name__)
 
     def add_peer(self, owner, sender, text):
         """A message from one remote identity to another (item #230): kind message, owned
@@ -2395,6 +2421,99 @@ def gh_rest(method, path, body=None, timeout=30):
         return 0, None
 
 
+_WAKE_REC_LOCK = threading.Lock()
+
+
+def clean_wake(o):
+    """A wake outcome reduced to its known fields (state, reason for none/skipped, PR number
+    otherwise), or None; also for one that came from the mailbox."""
+    if not isinstance(o, dict) or o.get("state") not in WAKE_STATES:
+        return None
+    out = {"state": o["state"]}
+    if o["state"] in ("none", "skipped"):
+        r = o.get("reason")
+        r = "".join(c for c in r if c.isprintable())[:WAKE_REASON_MAX] if isinstance(r, str) \
+            else ""
+        if r:
+            out["reason"] = r
+    else:
+        pr = o.get("pr")
+        if isinstance(pr, int) and not isinstance(pr, bool) and 0 < pr < 10 ** 9:
+            out["pr"] = pr
+    return out
+
+
+def wake_record(key, o):
+    """Daemon: store the wake outcome of one item (key = its message id) or of one wake
+    comment (key = "w:<id>") in wakes.json; the newest WAKE_REC_KEEP are kept."""
+    wid = o.get("wid") if isinstance(o, dict) else None
+    o = clean_wake(o)
+    if o is None:
+        return
+    rec = dict(o, t=time.time())
+    if isinstance(wid, str) and re.fullmatch(r"[0-9a-f]{16}", wid):
+        rec["wid"] = wid   # the wake comment that serves this item (its sent/failed record)
+    with _WAKE_REC_LOCK:
+        d = read_json(sp("wakes.json"), {}) or {}
+        d = d if isinstance(d, dict) else {}
+        d.pop(key, None)
+        d[key] = rec
+        while len(d) > WAKE_REC_KEEP:
+            d.pop(next(iter(d)))
+        write_json(sp("wakes.json"), d)
+
+
+def wake_outcome(item_id):
+    """The wake outcome recorded for one item, with a requested wake resolved to sent or
+    failed once its comment went out; None when nothing is recorded (yet)."""
+    d = read_json(sp("wakes.json"), {}) or {}
+    if not isinstance(d, dict):
+        return None
+    rec = d.get(item_id)
+    o = clean_wake(rec)
+    if o and o["state"] == "requested" and isinstance(rec.get("wid"), str):
+        done = clean_wake(d.get("w:" + rec["wid"]))
+        if done and done["state"] in ("sent", "failed"):
+            o = dict(done, pr=o.get("pr")) if o.get("pr") else done
+    return o
+
+
+def post_wake_line(o, where=""):
+    """The wake line `post` prints for an outcome (#242); `where` names the bridge that
+    decided when it is not this one (" on the mailbox"). Never "sent" unless recorded."""
+    o = clean_wake(o)
+    if o is None:
+        return "wake: unknown (the bridge has not picked the post up yet)"
+    pr = o.get("pr")
+    on = " on PR #%d" % pr if pr else ""
+    if o["state"] == "sent":
+        return "wake: sent (wake comment posted%s)" % on
+    if o["state"] == "requested":
+        return "wake: requested (the bridge is posting the wake comment%s now)" % on
+    if o["state"] == "failed":
+        return "wake: failed (the wake comment%s could not be posted; see audit.log)" % on
+    if o["state"] == "none":
+        return "wake: none (%s%s)" % (o.get("reason") or "no wake channel set up", where)
+    return "wake: skipped (%s)" % (o.get("reason") or "no reason recorded")
+
+
+def fed_wake_line(d, post_id):
+    """The wake line for a post to a mailbox chat, from the pc's federation state: the
+    mailbox reports its wake outcome with the delivery (#242)."""
+    d = d if isinstance(d, dict) else {}
+    posts = d.get("posts") if isinstance(d.get("posts"), dict) else {}
+    if posts.get(post_id) != "delivered":
+        return "wake: pending (the mailbox decides when the post arrives there)"
+    wakes = d.get("post_wakes") if isinstance(d.get("post_wakes"), dict) else {}
+    o = clean_wake(wakes.get(post_id))
+    if o:
+        return post_wake_line(o, " on the mailbox")
+    caps = d.get("mailbox_caps") if isinstance(d.get("mailbox_caps"), list) else []
+    if "wakes" in caps:
+        return "wake: unknown (the mailbox did not report it)"
+    return "wake: not reported (the mailbox runs an older credo that does not report it)"
+
+
 class Wake(object):
     """The wake channel: a `wake` comment on the private PR, deleted again once the agent
     fetched. The pc role posts with the gh CLI, the mailbox role with gh_rest (token file)."""
@@ -2426,21 +2545,32 @@ class Wake(object):
         return dict(w, pr=pr)
 
     def post(self):
+        """Post the wake comment (in a thread) unless one is still outstanding. Returns the
+        outcome (#242): none (no channel), skipped (outstanding), or requested with the PR
+        and the id ("wid") under which the thread records sent or failed."""
         w = self.conf()
         if not w:
-            return False
+            return {"state": "none", "reason": "no wake channel set up"}
         with self.lock:
             out = w.get("outstanding")
-            if out and time.time() - float(out) < WAKE_OUTSTANDING_TTL:
-                return False
+            try:
+                age = time.time() - float(out) if out else None
+            except (TypeError, ValueError):
+                age = None
+            if age is not None and age < WAKE_OUTSTANDING_TTL:
+                return {"state": "skipped", "reason": "a wake signal is already out (posted %s) "
+                        "and the chat has not fetched since" % ago(age)}
             w["outstanding"] = time.time()
             write_json(sp("wake.json"), w)
-        threading.Thread(target=self._post, args=(w,), daemon=True).start()
-        return True
+        wid = secrets.token_hex(8)
+        threading.Thread(target=self._post, args=(w, wid), daemon=True).start()
+        return {"state": "requested", "pr": w["pr"], "wid": wid}
 
-    def _post(self, w):
+    def _post(self, w, wid=None):
         ok = self.comment(w)
         audit("wake_posted" if ok else "wake_failed", repo_pr=str(w["pr"]))
+        if wid:
+            wake_record("w:" + wid, {"state": "sent" if ok else "failed", "pr": w["pr"]})
         if not ok:
             with self.lock:
                 w2 = self.conf() or {}
@@ -2732,6 +2862,8 @@ class Bridge(object):
         self.replies.agent_for = self.owner_agent
         self.replies.stamp_for = self.stamp_for
         self.replies.wake_for = self.wake_for
+        self.replies.wake_why = self.wake_why
+        self.replies.wake_ready = lambda: self.wake.conf() is not None
         self.identities = Identities()
         self.identities.legacy_agent = self.client_agent
         self.identities.on_drop = self.replies.drop_cursors
@@ -2949,6 +3081,19 @@ class Bridge(object):
         if not self.owner_is_agent(owner):
             return False
         return not self.waiting.get(owner)
+
+    def wake_why(self, item):
+        """Why wake_for did not wake for an item (#242: `post` prints it)."""
+        owner = self.item_owner(item)
+        if isinstance(owner, str) and owner.startswith(FED_OWNER):
+            return "the reply goes to the mailbox, which wakes the chat there"
+        if owner is not None and not self.owner_is_agent(owner):
+            return ("the wake channel signals only the agent chat; this chat reads it on its "
+                    "next wait_replies")
+        if owner is None and (item.get("owner") or item.get("in_reply_to")) \
+                and not item.get("to"):
+            return "no known chat to wake for it"
+        return WAKE_WHY_WAITING
 
     # tools -------------------------------------------------------------------
     def me(self, who):
@@ -5486,12 +5631,15 @@ class MailboxFed(object):
         if rows is not None:
             self.bridge.resolve_conflicts(rows)
         applied = 0
+        wakes = {}   # #242: post id -> wake outcome of a session post applied now
         for it in fresh:
             try:
                 ok = self.apply(it)
             except Exception as exc:
                 log("fed apply failed: %s" % type(exc).__name__)
                 ok = False
+            if ok and clean_wake(it.get("_wake")):
+                wakes[it["fid"]] = clean_wake(it["_wake"])
             with self.cond:
                 try:
                     if ok:
@@ -5520,6 +5668,8 @@ class MailboxFed(object):
                 "applied": applied, "dropped": dropped, "pending": pending,
                 "caps": list(FED_CAPS), "links": links,
                 "peers": fed_trim_rows(fed_local_peers(self.bridge)), "messages": []}
+        if wakes:
+            resp["wakes"] = wakes
         out = [{k: e[k] for k in keys if e.get(k) is not None} for e in msgs]
         for m in out:
             if "text" in m:
@@ -5571,9 +5721,12 @@ class MailboxFed(object):
             else "message"
         at = it.get("at") if isinstance(it.get("at"), str) and \
             re.fullmatch(r"[0-9T:.+Z-]{10,40}", it["at"]) else None
-        self.bridge.replies.add(sess, defang(text)[:MAX_REPLY], None, at, kind, owner=owner,
-                                via="pc", unstamped=True, cut=it.get("cut") is True,
-                                item_id=it.get("fid"), posted=True)
+        item = self.bridge.replies.add(sess, defang(text)[:MAX_REPLY], None, at, kind,
+                                       owner=owner, via="pc", unstamped=True,
+                                       cut=it.get("cut") is True, item_id=it.get("fid"),
+                                       posted=True)
+        # #242: the wake outcome goes back with the answer, so `post` on the pc can say it
+        it["_wake"] = wake_outcome(item["message_id"])
         return True
 
 
@@ -5671,6 +5824,9 @@ class PcFed(object):
         # full | expired (read by `post`), and whether the mailbox takes them (it says so
         # with the dropped list in its answer; an older mailbox would drop them silently)
         self.posts = d.get("posts") if isinstance(d.get("posts"), dict) else {}
+        # #242: post id -> the wake outcome the mailbox reported with the delivery
+        pw = d.get("post_wakes")
+        self.post_wakes = pw if isinstance(pw, dict) else {}
         # True: the mailbox takes posts; False: it answered without saying so (older
         # credo); None: no answer since the link yet
         mp = d.get("mailbox_posts")
@@ -5688,7 +5844,7 @@ class PcFed(object):
             "applied": self.applied[-FED_SEEN_KEEP:], "peers": self.peers,
             "last_ok": self.last_ok, "last_error": self.last_error, "fails": self.fails,
             "url": self.url, "posts": self.posts, "mailbox_posts": self.mb_posts,
-            "mailbox_caps": self.mb_caps})
+            "mailbox_caps": self.mb_caps, "post_wakes": self.post_wakes})
 
 
     # #238 ---------------------------------------------------------------------------
@@ -5918,8 +6074,17 @@ class PcFed(object):
             failed = []
             if isinstance(dropped, list):
                 self.mb_posts = True
+                wakes = resp.get("wakes") if isinstance(resp.get("wakes"), dict) else {}
                 for e in sent:
                     lost = e["fid"] in dropped
+                    w = None if lost else clean_wake(wakes.get(e["fid"]))
+                    if w:
+                        # #242: the mailbox's wake outcome, stored with the status so
+                        # `post` reads both at once
+                        self.post_wakes.pop(e["fid"], None)
+                        self.post_wakes[e["fid"]] = w
+                        while len(self.post_wakes) > FED_POSTS_KEEP:
+                            self.post_wakes.pop(next(iter(self.post_wakes)))
                     self._set_status(e["fid"], "dropped" if lost else "delivered")
                     if lost:
                         failed.append(e)
@@ -7039,9 +7204,18 @@ def run_post(args):
         % ("sending" if fpeer or post_id else "signing")
     if post_id:
         rc = report_fed_post(fpeer, post_id)
+        woken = False
         if rc == 0:
             record_sent(session, post_id, fpeer["name"], kind, e["text"])
-        print("post: msg %s; %s" % (post_id, post_polled_note(fpeer.get("polled"))))
+            # #242: the mailbox reports its wake outcome with the delivery
+            if kind not in WAKE_KINDS:
+                print("post: wake: none (a %s update does not wake the chat)" % kind)
+            else:
+                d = read_json(sp("fed-pc.json"), {}) or {}
+                wl = fed_wake_line(d, post_id)
+                print("post: %s" % wl)
+                woken = wl.startswith(("wake: sent", "wake: requested"))
+        print("post: msg %s; %s" % (post_id, post_polled_note(fpeer.get("polled"), woken)))
         if masked_note:
             print(note)
         return rc
@@ -7070,7 +7244,11 @@ def run_post(args):
         target = to_name = agent["name"]
     record_sent(session, item_id, to_name, kind, e["text"])
     print("post: queued for %s (msg %s)" % (target, item_id))
-    print("post: %s" % post_polled_note(polled))
+    sys.stdout.flush()   # the queued line first, even while post waits for the wake
+    line, woken = post_wake(item_id, kind, isinstance(owner, str)
+                            and owner.startswith(FED_OWNER))
+    print("post: %s" % line)
+    print("post: %s" % post_polled_note(polled, woken))
     if masked_note:
         print(note)
     return 0
@@ -7099,13 +7277,43 @@ def record_sent(session, item_id, to, kind, text):
         pass
 
 
-def post_polled_note(polled):
-    """The last-polled line of `post` (#238 B), with the local time (#239)."""
+WOKEN_NOTE = "the wake signal prompts it to fetch this, no manual nudge needed"
+
+
+def post_polled_note(polled, woken=False):
+    """The last-polled line of `post` (#238 B), with the local time (#239). woken: a wake
+    went out (or is being posted) for it, so no manual nudge is needed (#242)."""
     i = polled_info(polled)
     if i["target_last_polled"] is None:
-        return "the chat has not fetched messages yet; it reads this on its first wait_replies"
-    return "the chat %s" % i["target_note"].replace(
+        return "the chat has not fetched messages yet; %s" % (
+            WOKEN_NOTE if woken else "it reads this on its first wait_replies")
+    note = i["target_note"].replace(
         "; it reads", " (%s); it reads" % show_time(i["target_last_polled"]), 1)
+    if woken:
+        note = note.split("; it reads", 1)[0] + "; " + WOKEN_NOTE
+    return "the chat %s" % note
+
+
+def post_wake(item_id, kind, via_mailbox=False):
+    """(line, woken) for a local post (#242): what the wake channel does for it. A decision
+    this side can make alone is said at once; otherwise `post` waits (up to post_wait()) for
+    the daemon's recorded outcome. Never "sent" unless the daemon recorded it."""
+    if kind not in WAKE_KINDS:
+        return "wake: none (a %s update does not wake the chat)" % kind, False
+    if via_mailbox:
+        return "wake: pending (the mailbox decides when the reply arrives there)", False
+    if Wake().conf() is None:
+        return "wake: none (no wake channel set up)", False
+    if daemon_record() is None:
+        return ("wake: pending (the bridge is not running; it decides when it picks the post "
+                "up)"), False
+    deadline = time.time() + post_wait()
+    while True:
+        o = wake_outcome(item_id)
+        if (o and o["state"] != "requested") or time.time() >= deadline:
+            break
+        time.sleep(0.2)
+    return post_wake_line(o), bool(o) and o["state"] in ("requested", "sent")
 
 
 def mailbox_ready():

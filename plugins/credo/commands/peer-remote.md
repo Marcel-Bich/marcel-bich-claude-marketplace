@@ -75,7 +75,9 @@ Chats only see a message when they poll (`wait_replies`). `send_message` to anot
 and `post` therefore say when the target last polled (`target_last_polled`,
 `target_note`: "last polled 14h ago; it reads this on its next wait_replies", or that it
 has not fetched messages yet); `post` prints "the chat last polled 14h ago (<local date
-time with zone>); ..." or "the chat has not fetched messages yet; ...".
+time with zone>); ..." or "the chat has not fetched messages yet; ...". When a wake goes
+out for the post (see Wake channel), that line ends with "the wake signal prompts it to
+fetch this, no manual nudge needed" instead.
 
 ## Remote identities (one per conversation)
 
@@ -570,7 +572,23 @@ The agent cannot be woken by an MCP server, but it can trigger on GitHub pull re
 comments. `wake setup` creates (if missing) the PRIVATE repo `<gh-user>/credo-wake` with an
 open draft PR. When a reply is queued and the agent is not waiting in `wait_replies`, the
 bridge posts the comment `wake` there; after the agent fetched the replies it deletes those
-comments again. Never make that repo public: anyone could then wake the agent and put text
+comments again. The bridge records the wake outcome of every item (`wakes.json`), and
+`post` prints it as one line after "queued for", waiting a few seconds for the bridge
+(`CREDO_REMOTE_BRIDGE_POST_WAIT`):
+
+- `wake: sent (wake comment posted on PR #<n>)`, or `wake: requested (...)` while the
+  comment is still being posted;
+- `wake: skipped (<reason>)`: a wake is already out and the chat has not fetched since,
+  the chat is waiting in `wait_replies` right now, or the chat is not the agent chat
+  (the wake channel signals only the agent);
+- `wake: failed (...)`: the comment could not be posted (see `audit.log`);
+- `wake: none (no wake channel set up)`, or `(a progress update does not wake the chat)`;
+- `wake: pending (...)`: the bridge is not running, or the mailbox decides (a post or
+  reply to a mailbox chat; for a delivered post the mailbox reports its own outcome,
+  "... on the mailbox");
+- `wake: unknown (...)`: the bridge did not pick the post up in time.
+
+`post` never says "sent" unless the bridge recorded it. Never make that repo public: anyone could then wake the agent and put text
 in front of it (`wake setup` refuses a public repo).
 
 ## Always-on mailbox (optional)

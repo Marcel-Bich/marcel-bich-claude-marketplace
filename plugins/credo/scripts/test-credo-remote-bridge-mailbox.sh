@@ -620,6 +620,9 @@ OUT="$(pcb post --session "$SID" --to Lima5 "to lima via the mailbox" 2>&1)"; RC
 check "238 post to a linked chat (rc)" 0 "$RC"
 has "238 post to a linked chat goes through the mailbox" "through the mailbox" "$OUT"
 has "238 post says when the chat reads it (it has not polled yet)" "the chat has not fetched messages yet; it reads this on its first wait_replies" "$OUT"
+# #242: the mailbox reports its wake outcome with the delivery (no wake channel there yet)
+has "242 post through the mailbox prints the mailbox's wake outcome" \
+    "post: wake: none (no wake channel set up on the mailbox)" "$OUT"
 PID238="$(printf '%s' "$OUT" | sed -n 's/^post: msg \([0-9a-f]\{16\}\).*/\1/p')"
 check "238 post prints the message id" 1 "$(printf '%s' "$PID238" | grep -c .)"
 lima_post() { call mb "$TM" conv-l wait_replies '{"timeout":1}' | jq -e '.replies[] | select(.text == "to lima via the mailbox")' >/dev/null; }

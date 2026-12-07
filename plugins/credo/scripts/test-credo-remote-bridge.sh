@@ -592,6 +592,7 @@ POUT="$(python3 "$BRIDGE" post --session "$SID" "$(printf 'unsolicited hello\npa
 # #240: the post leaves a trace of the masked text; the PostToolUse hook shows it once
 PID_="$(printf '%s' "$POUT" | sed -n 's/^post: queued for .* (msg \([0-9a-f]\{16\}\))$/\1/p')"
 check "post trace written" "$PID_" "$(jq -r .id "$CREDO_REMOTE_BRIDGE_DIR/sent/$PID_.json" 2>/dev/null)"
+has "242 post without a wake channel says none" "post: wake: none (no wake channel set up)" "$POUT"
 hasnt "post trace masked" "hunter2xyz" "$(cat "$CREDO_REMOTE_BRIDGE_DIR/sent/$PID_.json")"
 PH="$(jq -n -c --arg s "$SID" --arg o "$POUT" '{session_id: $s, tool_name: "Bash",
     tool_response: {stdout: $o, stderr: ""}}')"
@@ -615,10 +616,15 @@ has "wake draft PR" "api -X POST repos/alice/credo-wake/pulls -f head=wake -f ba
 has "wake draft PR is draft" "-F draft=true" "$(cat "$GH_LOG")"
 check "wake state" '{"repo":"alice/credo-wake","pr":1}' "$(jq -c . "$CREDO_REMOTE_BRIDGE_DIR/wake.json")"
 : > "$GH_LOG"
-python3 "$BRIDGE" post --session "$SID" "wake me" >/dev/null
+WOUT="$(python3 "$BRIDGE" post --session "$SID" "wake me")"
 for _ in $(seq 1 40); do grep -q "issues/1/comments -f body=wake" "$GH_LOG" && break; sleep 0.2; done
 has "wake comment posted" "api -X POST repos/alice/credo-wake/issues/1/comments -f body=wake" "$(cat "$GH_LOG")"
-python3 "$BRIDGE" post --session "$SID" "second while outstanding" >/dev/null
+# #242: post waits for the daemon's wake outcome and prints it
+has "242 live post prints the sent wake" "post: wake: sent (wake comment posted on PR #1)" "$WOUT"
+has "242 live post: no manual nudge needed" "the wake signal prompts it to fetch this, no manual nudge needed" "$WOUT"
+WOUT="$(python3 "$BRIDGE" post --session "$SID" "second while outstanding")"
+has "242 live second post: skipped while outstanding" "post: wake: skipped (a wake signal is already out (posted " "$WOUT"
+hasnt "242 live second post: no nudge claim" "no manual nudge" "$WOUT"
 sleep 2.5
 check "one wake while outstanding" 1 "$(grep -c "issues/1/comments -f body=wake" "$GH_LOG")"
 check "agent fetches" 2 "$(call "$ACC1" wait_replies '{"timeout":2}' | jq '.replies | length')"
@@ -2332,6 +2338,177 @@ RC238="$(CREDO_REMOTE_BRIDGE_DIR="$TMP/state-u238" python3 "$BRIDGE" receipts --
 has "238 receipts CLI lists the session's receipts" "msg 238abcdef0123456" "$RC238"
 check "238 receipts CLI: shown after the delivery" 0 "$(printf '%s\n' "$RC238" | grep "msg 238abcdef0123456" | grep -c 'not shown yet')"
 has "238 status counts the receipts" "receipts:  " "$(CREDO_REMOTE_BRIDGE_DIR="$TMP/state-u238" python3 "$BRIDGE" status 2>&1)"
+
+# --- #242: the daemon records the wake outcome per item; post prints one honest wake line --------
+cat > "$TMP/unit242.py" <<'EOF'
+import contextlib, importlib.util, io, json, os, sys, threading, time
+spec = importlib.util.spec_from_file_location("rb", sys.argv[1])
+rb = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(rb)
+sid = sys.argv[2]
+out = []
+def ok(name, cond):
+    out.append(("ok_" if cond else "NOK_") + name.replace(" ", "_"))
+os.environ["CREDO_REMOTE_BRIDGE_CONFIG_JSON"] = json.dumps(
+    {"sessions": "all", "agents": [{"name": "Nova", "kind": "ChatGPT dot"}]})
+os.environ["CREDO_REMOTE_BRIDGE_POST_WAIT"] = "5"
+rb.config(refresh=True)
+st = os.environ["CREDO_REMOTE_BRIDGE_DIR"]
+br = rb.Bridge("https://box-1.example.ts.net")
+br.name_gate = False
+posted = []
+rb.Wake.comment = staticmethod(lambda w: posted.append(w["pr"]) or True)
+WAKE = os.path.join(st, "wake.json")
+def channel(on=True):
+    if on:
+        rb.write_json(WAKE, {"repo": "alice/credo-wake", "pr": 7})
+    elif os.path.exists(WAKE):
+        os.unlink(WAKE)
+def final(mid, t=5):
+    end = time.time() + t
+    while time.time() < end:
+        o = rb.wake_outcome(mid)
+        if o and o["state"] != "requested":
+            return o
+        time.sleep(0.05)
+    return rb.wake_outcome(mid)
+def add(text, **kw):
+    return br.replies.add(sid, text, **kw)["message_id"]
+# 1. the daemon side: one outcome per stored item
+m = add("no channel", to="Nova")
+ok("no channel: none", rb.wake_outcome(m) == {"state": "none", "reason": "no wake channel set up"})
+channel()
+m = add("first", to="Nova")
+o = rb.wake_outcome(m)
+ok("requested right away, with the PR", o["state"] in ("requested", "sent") and o["pr"] == 7)
+ok("sent once the comment is posted", final(m) == {"state": "sent", "pr": 7})
+m = add("second", to="Nova")
+o = rb.wake_outcome(m)
+ok("second while outstanding: skipped", o["state"] == "skipped"
+   and o["reason"].startswith("a wake signal is already out (posted ")
+   and o["reason"].endswith(") and the chat has not fetched since"))
+ok("one comment only", posted == [7])
+ok("progress: no wake, no record", rb.wake_outcome(add("p", to="Nova", kind="progress")) is None)
+channel()   # the agent fetched: no wake outstanding
+br.replies.waiters = 1
+o = rb.wake_outcome(add("while waiting", to="Nova"))
+ok("chat waiting: skipped", o == {"state": "skipped", "reason":
+   "the chat is waiting in wait_replies right now and gets it directly"})
+br.replies.waiters = 0
+br.call_tool("cli-242", "rename", {"name": "Able"}, {"session": "conv-242-a", "meta_keys": ["openai/locale"]})
+ka = br.identities.resolve("Able")
+o = rb.wake_outcome(add("to able", owner=ka))
+ok("plain chat: skipped", o == {"state": "skipped", "reason":
+   "the wake channel signals only the agent chat; this chat reads it on its next wait_replies"})
+br.replies.own("242b000000000001", rb.FED_OWNER + "abcd1234")
+o = rb.wake_outcome(add("reply to a mailbox chat", msg_id="242b000000000001"))
+ok("reply to a mailbox chat: skipped here", o == {"state": "skipped", "reason":
+   "the reply goes to the mailbox, which wakes the chat there"})
+channel(False)
+o = rb.wake_outcome(add("to able, no channel", owner=ka))
+ok("no channel wins over skipped", o == {"state": "none", "reason": "no wake channel set up"})
+channel()
+rb.Wake.comment = staticmethod(lambda w: False)
+ok("failed comment: failed", final(add("fails", to="Nova")) == {"state": "failed", "pr": 7})
+rb.Wake.comment = staticmethod(lambda w: posted.append(w["pr"]) or True)
+ok("wakes.json is private", oct(os.stat(os.path.join(st, "wakes.json")).st_mode & 0o777) == "0o600")
+# 2. the line post prints for each outcome (never "sent" unless the daemon recorded it)
+L = rb.post_wake_line
+ok("line sent", L({"state": "sent", "pr": 7}) == "wake: sent (wake comment posted on PR #7)")
+ok("line requested", L({"state": "requested", "pr": 7})
+   == "wake: requested (the bridge is posting the wake comment on PR #7 now)")
+ok("line failed", L({"state": "failed", "pr": 7})
+   == "wake: failed (the wake comment on PR #7 could not be posted; see audit.log)")
+ok("line skipped", L({"state": "skipped", "reason": "why"}) == "wake: skipped (why)")
+ok("line none", L({"state": "none", "reason": "no wake channel set up"})
+   == "wake: none (no wake channel set up)")
+ok("line none on the mailbox", L({"state": "none", "reason": "no wake channel set up"}, " on the mailbox")
+   == "wake: none (no wake channel set up on the mailbox)")
+ok("line unknown", L(None) == "wake: unknown (the bridge has not picked the post up yet)")
+# a record from the mailbox is cleaned before it is stored or printed
+C = rb.clean_wake
+ok("clean keeps known fields", C({"state": "sent", "pr": 3, "x": 1}) == {"state": "sent", "pr": 3})
+ok("clean drops unknown states", C({"state": "boom"}) is None and C("sent") is None and C(None) is None)
+ok("clean cuts and strips the reason", C({"state": "skipped", "reason": "a\x1bb" + "x" * 400})
+   == {"state": "skipped", "reason": "ab" + "x" * 158})
+ok("clean drops a bad PR number", C({"state": "sent", "pr": True}) == {"state": "sent"}
+   and C({"state": "sent", "pr": -1}) == {"state": "sent"})
+# the line for a post to a mailbox chat comes from the pc's federation state
+F = rb.fed_wake_line
+fid = "242c000000000001"
+ok("fed line: delivered with an outcome", F({"posts": {fid: "delivered"}, "post_wakes": {fid: {
+   "state": "requested", "pr": 2}}, "mailbox_caps": ["wakes"]}, fid)
+   == "wake: requested (the bridge is posting the wake comment on PR #2 now)")
+ok("fed line: not delivered yet", F({"posts": {fid: "queued"}}, fid)
+   == "wake: pending (the mailbox decides when the post arrives there)")
+ok("fed line: a mailbox that reports wakes but sent none", F({"posts": {fid: "delivered"},
+   "mailbox_caps": ["wakes"]}, fid) == "wake: unknown (the mailbox did not report it)")
+ok("fed line: an older mailbox", F({"posts": {fid: "delivered"}, "mailbox_caps": []}, fid)
+   == "wake: not reported (the mailbox runs an older credo that does not report it)")
+# 3. the polled note no longer asks for a nudge when a wake goes out
+N = rb.post_polled_note
+ok("note: next wait_replies without a wake", N(time.time() - 60).endswith("; it reads this on its next wait_replies"))
+ok("note: woken, polled", N(time.time() - 60, woken=True).endswith(
+   "; the wake signal prompts it to fetch this, no manual nudge needed"))
+ok("note: woken, never polled", N(None, woken=True) ==
+   "the chat has not fetched messages yet; the wake signal prompts it to fetch this, no manual nudge needed")
+# 4. post end to end (in process): the daemon ingests while post waits for the outcome
+def post(*a):
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        rc = rb.main(["post"] + list(a))
+    return rc, buf.getvalue()
+rc, txt = post("--session", sid, "--kind", "progress", "--in-reply-to", "242b000000000002", "step")
+ok("post progress: none", "post: wake: none (a progress update does not wake the chat)\n" in txt)
+rc, txt = post("--session", sid, "bridge down")
+ok("post without a daemon: pending", rc == 0 and
+   "post: wake: pending (the bridge is not running; it decides when it picks the post up)\n" in txt
+   and "nudge" not in txt)
+br.replies.ingest()   # the two posts above (the bridge "starts"), then a fresh wake state
+time.sleep(0.3)
+rb.daemon_record = lambda: {"pid": 1}
+stop = threading.Event()
+def pump():
+    while not stop.wait(0.1):
+        br.replies.ingest()
+th = threading.Thread(target=pump, daemon=True)
+th.start()
+channel()
+posted[:] = []
+rc, txt = post("--session", sid, "wake her")
+lines = txt.splitlines()
+ok("post sent: queued, wake, note in that order", rc == 0 and len(lines) == 3
+   and lines[0].startswith("post: queued for Nova (msg ")
+   and lines[1] == "post: wake: sent (wake comment posted on PR #7)"
+   and lines[2].endswith("the wake signal prompts it to fetch this, no manual nudge needed"))
+ok("post sent: one comment", posted == [7])
+rc, txt = post("--session", sid, "again")
+ok("post while outstanding: skipped", "post: wake: skipped (a wake signal is already out (posted " in txt
+   and "it reads this on" in txt and "nudge" not in txt)
+channel(False)
+rc, txt = post("--session", sid, "no channel")
+ok("post no channel: none", "post: wake: none (no wake channel set up)\n" in txt)
+channel()
+br.replies.own("242b000000000003", rb.FED_OWNER + "abcd1234")
+rc, txt = post("--session", sid, "--in-reply-to", "242b000000000003", "to the mailbox chat")
+ok("post reply through the mailbox: decided there",
+   "post: wake: pending (the mailbox decides when the reply arrives there)\n" in txt)
+stop.set()
+th.join()
+rb.daemon_record = lambda: {"pid": 1}
+os.environ["CREDO_REMOTE_BRIDGE_POST_WAIT"] = "0.3"
+rc, txt = post("--session", sid, "nobody ingests")
+ok("post not picked up in time: unknown", "post: wake: unknown (the bridge has not picked the post up yet)\n" in txt)
+hay = json.dumps(rb.read_json(os.path.join(st, "wakes.json")))
+ok("no token or repo in wakes.json", "alice/credo-wake" not in hay and "token" not in hay)
+print("\n".join(out))
+EOF
+U242="$(CREDO_REMOTE_BRIDGE_DIR="$TMP/state-u242" python3 "$TMP/unit242.py" "$BRIDGE" "$SID" 2>"$TMP/u242.err")"
+for ln in $U242; do
+    case "$ln" in ok_*) pass=$((pass + 1)) ;; *) fail=$((fail + 1)); echo "FAIL: unit242 $ln" ;; esac
+done
+check "unit242 count" 39 "$(printf '%s\n' $U242 | grep -c '^ok_')"
+grep -q Traceback "$TMP/u242.err" && { echo "unit242 stderr:"; head -n 20 "$TMP/u242.err"; }
 
 # HTTP level: _meta / header / clientInfo reach the identity, labels in the frames
 full_pair; T230="$ACC"
