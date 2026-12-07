@@ -18,11 +18,12 @@ bump: minor
   to link first (rename as the fallback). The dot keeps working through its agent binding
   and never links
 - Read receipts: a sender gets "msg <id> from <sent>, fetched <time>" when a chat fetches
-  its message - another chat as a `receipt` item (also across the federation), a posting
-  session as a bridge notice (at most one per minute, bundled; it names the reader by
-  handle and short name, is marked as not an owner instruction and starts a turn in an
-  idle session). Never stamped, never wakes the remote agent, no message marker, no
-  receipt for a receipt or a redelivery. `post` prints the message id
+  its item - another chat as a `receipt` item (also across the federation); a session
+  silently (posts, automatic replies, acks and errors): stored on the pc, listed by the new
+  `receipts` command and counted in `status`, and carried as a short block by the next real
+  delivery into the session, so a receipt never costs a turn. Never stamped, never a wake,
+  no message marker, no receipt for a receipt or a redelivery. `post` prints the message
+  id
 - `post` and `send_message` say when the target chat last polled (`target_note`)
 - Mailbox first: posts and chat messages to a chat linked on both bridges go through the
   mailbox while the pc reaches it, else to the pc identity; the dot stays pc first. Tool

@@ -455,6 +455,8 @@ steps and the paste text the script prints in English.
   persistent instructions and the one-line grant for sessions (see "Owner delegation"). Show both texts translated
   into the user's language; the key lines and the verify command stay verbatim.
 - `wake setup|off|status|test`: the optional wake channel (below).
+- `receipts [--session <id> | --all] [--limit N]`: the silent read receipts for sessions
+  (who fetched which item and when; see "One name per chat").
 - `import-state <file>`: one-time import of an earlier bridge state
   (`{"clients": {...}, "tokens": {sha256: {exp, kind, client_id}}}`), so a connected
   agent keeps working without pairing again.
@@ -675,18 +677,22 @@ it by id. Instead:
   normal chat carry a `hint` to use the credo-mailbox connector first (the dot gets the
   opposite hint on the mailbox). When the pc is off its connector cannot answer at all; the
   tool descriptions tell the model to use the credo-mailbox connector then.
-- Read receipts (mandatory): when a chat fetches a message with `wait_replies`, its sender
-  gets one short receipt "msg <id> from <sent date time>, fetched <date time>": another
-  chat as an item of kind `receipt` (`receipts` lists the lines, `from_peer` the reader),
-  across the federation too; a session that posted (`post` prints `msg <id>`) as a bridge
-  notice in its peer envelope, at most one notice per session and minute (more lines are
-  bundled, at most 20 plus a count). The notice names the reader by handle and a short
-  cleaned name and says it is not an owner instruction. Such a notice starts a turn in an
-  idle session (at most one a minute). Receipts are never stamped, never wake the remote
-  agent, carry no message marker (the Stop hook captures nothing from them) and never get a receipt
-  themselves; a redelivery (an older cursor) sends none. Acks, errors and a session's
-  automatic replies get no receipt. Both bridges announce `caps` (`links`, `receipts`) in
-  the exchange; an older bridge on the other side gets neither links nor receipts.
+- Read receipts (mandatory): when a chat fetches an item with `wait_replies`, its sender
+  gets one short receipt "msg <id> from <sent date time>, fetched <date time>". Another
+  chat gets it as an item of kind `receipt` (`receipts` lists the lines, `from_peer` the
+  reader), across the federation too. For a session it is SILENT (owner decision): every
+  item the session sent counts (a `post`, which prints `msg <id>`, an automatic reply
+  captured by the Stop hook, and the ack or error for its message). The pc bridge stores
+  the receipt in `receipts.json` (the newest 500) and never injects it on its own, so it
+  costs no turn. `credo-remote-bridge.py receipts [--session <id> | --all]` lists them,
+  `status` counts them, and the next real delivery into that session (a message or a
+  bridge notice) carries the ones not shown yet as a short block at its end (at most 20
+  lines plus a count). The reader is named by handle and a short cleaned name, and the
+  block says it is not an owner instruction. Receipts are never stamped, never wake
+  anything, carry no message marker (the Stop hook captures nothing from them) and never
+  get a receipt themselves; a redelivery (an older cursor) sends none. Both bridges
+  announce `caps` (`links`, `receipts`) in the exchange; an older bridge on the other side
+  gets neither links nor receipts.
   Receipts and link messages have a queue cap of their own (`queue_max`), so they never
   take the room of messages.
 - Linking is for normal chats. The dot (a conversation bound to a configured agent) has

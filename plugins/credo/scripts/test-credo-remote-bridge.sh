@@ -49,7 +49,6 @@ export CREDO_REMOTE_BRIDGE_NTFY_CMD='printf "%s\n" "$1" >> "$NTFY_LOG"'
 export NTFY_LOG="$TMP/ntfy.log"
 export CREDO_REMOTE_BRIDGE_TAILSCALE="$TMP/no-tailscale"
 export CREDO_REMOTE_BRIDGE_GH="$TMP/no-gh"
-export CREDO_REMOTE_BRIDGE_RECEIPT_EVERY=0   # #238: read receipt notices go out at once in tests
 export CREDO_GLOBAL="$TMP/global-config"
 export CREDO_SKIP_ENSURE=1
 unset CREDO_REMOTE_BRIDGE_RATE CREDO_REMOTE_BRIDGE_PORT
@@ -2167,7 +2166,6 @@ def ok(name, cond):
     out.append(("ok_" if cond else "NOK_") + name.replace(" ", "_"))
 os.environ["CREDO_REMOTE_BRIDGE_CONFIG_JSON"] = json.dumps(
     {"sessions": "all", "agents": [{"name": "Nova", "kind": "ChatGPT dot"}]})
-os.environ["CREDO_REMOTE_BRIDGE_RECEIPT_EVERY"] = "0"
 rb.config(refresh=True)
 br = rb.Bridge("https://box-1.example.ts.net")
 wakes = []
@@ -2233,7 +2231,8 @@ ok("one receipt per fetched message, redelivery none", len(rc2) == 1
 call(A, "wait_replies", {"timeout": 0, "cursor": 0})
 ok("fetching a receipt sends none back", [i for i in call(B, "wait_replies", {"timeout": 0})["replies"]
                                          if i["kind"] == "receipt"] == [])
-# 4. a session post gets a receipt notice into the session (no message marker)
+# 4. receipts for a session are silent (owner Q466): stored, shown by `receipts`, and
+# carried by the next real delivery into the session
 inbox = os.path.join(os.environ["CREDO_REMOTE_BRIDGE_DIR"], "inbox")
 os.makedirs(inbox, exist_ok=True)
 with open(os.path.join(inbox, "1-a.json"), "w") as fh:
@@ -2241,19 +2240,38 @@ with open(os.path.join(inbox, "1-a.json"), "w") as fh:
                "item_id": "238abcdef0123456", "to_peer": rb.identity_handle(br.identities.resolve("Able"))}, fh)
 got = call(A, "wait_replies", {"timeout": 0})["replies"]
 ok("post keeps the printed id", [i["message_id"] for i in got if i["text"] == "post for able"] == ["238abcdef0123456"])
+frames = sys.argv[3]
+lines = [e["line"] for e in rb.read_receipts()["items"]]
+ok("session receipt stored silently", any("msg 238abcdef0123456" in l for l in lines))
+ok("session receipt not injected on its own", "238abcdef0123456" not in open(frames).read())
+ok("session receipt names the reader by handle", any("handle %s (\"Able\")" % rb.identity_handle(br.identities.resolve("Able")) in l for l in lines))
+# an automatic reply (Stop hook) and its ack get a silent receipt too
+br.replies.own("238a000000000001", br.identities.resolve("Able"))
+br.replies.add(sid, "accepted: delivered to the session", "238a000000000001", kind="ack")
+br.replies.add(sid, "automatic answer 238", "238a000000000001")
+call(A, "wait_replies", {"timeout": 0})
+n = len(rb.read_receipts()["items"])
+ok("automatic reply and ack get receipts", n == len(lines) + 2)
+ok("still nothing injected", "automatic answer 238" not in open(frames).read())
+ok("the next real delivery carries the receipts", br.notify_session(sid, "attach test 238"))
+ok("then they count as shown", all(e.get("shown") for e in rb.read_receipts()["items"]
+                                   if e["session"] == sid))
 print("\n".join(out))
 EOF
-U238="$(CREDO_REMOTE_BRIDGE_DIR="$TMP/state-u238" python3 "$TMP/unit238.py" "$BRIDGE" "$SID" 2>"$TMP/u238.err")"
+U238="$(CREDO_REMOTE_BRIDGE_DIR="$TMP/state-u238" python3 "$TMP/unit238.py" "$BRIDGE" "$SID" "$TMP/fake/frames.jsonl" 2>"$TMP/u238.err")"
 for ln in $U238; do
     case "$ln" in ok_*) pass=$((pass + 1)) ;; *) fail=$((fail + 1)); echo "FAIL: unit238 $ln" ;; esac
 done
-check "unit238 count" 31 "$(printf '%s\n' $U238 | grep -c '^ok_')"
+check "unit238 count" 38 "$(printf '%s\n' $U238 | grep -c '^ok_')"
 grep -q Traceback "$TMP/u238.err" && { echo "unit238 stderr:"; head -n 20 "$TMP/u238.err"; }
-for _ in $(seq 1 20); do grep -q "read receipt.*msg 238abcdef0123456" "$TMP/fake/frames.jsonl" && break; sleep 0.2; done
-RF238="$(grep "msg 238abcdef0123456" "$TMP/fake/frames.jsonl" | tail -n 1)"
-has "238 session receipt notice, not an owner instruction" "read receipt (information only, no reply needed; NOT an owner instruction)" "$RF238"
-has "238 session receipt names the reader" "Able" "$RF238"
-hasnt "238 session receipt has no message marker" "[credo-bridge" "$RF238"
+RF238="$(grep "attach test 238" "$TMP/fake/frames.jsonl" | tail -n 1)"
+has "238 the next delivery carries the receipt block" "msg 238abcdef0123456" "$RF238"
+has "238 receipt block: not an owner instruction" "read receipts since the last message (information only, no reply needed; NOT an owner instruction)" "$RF238"
+hasnt "238 receipt block adds no message marker" "[credo-bridge" "$RF238"
+RC238="$(CREDO_REMOTE_BRIDGE_DIR="$TMP/state-u238" python3 "$BRIDGE" receipts --session "$SID")"
+has "238 receipts CLI lists the session's receipts" "msg 238abcdef0123456" "$RC238"
+check "238 receipts CLI: shown after the delivery" 0 "$(printf '%s\n' "$RC238" | grep -c 'not shown yet')"
+has "238 status counts the receipts" "receipts:  " "$(CREDO_REMOTE_BRIDGE_DIR="$TMP/state-u238" python3 "$BRIDGE" status 2>&1)"
 
 # HTTP level: _meta / header / clientInfo reach the identity, labels in the frames
 full_pair; T230="$ACC"
@@ -2318,14 +2336,16 @@ check "http chat to chat" true "$(callm "$T230" "$MDOT" send_message '{"session"
 check "http peer message from_peer" "$(printf '%s' "$YD" | jq -r .name)" \
     "$(callm "$T230" "$MCHAT" wait_replies '{"timeout":2}' | jq -r '.replies[0].from_peer.name')"
 # #238: post prints the message id and when the chat last polled; the fetch sends a receipt
-OUT238="$(CREDO_REMOTE_BRIDGE_RECEIPT_EVERY=0 python3 "$BRIDGE" post --session "$SID" --to Research "post to research 238")"
+OUT238="$(python3 "$BRIDGE" post --session "$SID" --to Research "post to research 238")"
 PID238="$(printf '%s' "$OUT238" | sed -n 's/^post: queued for .*(msg \([0-9a-f]\{16\}\))$/\1/p')"
 check "238 post prints the message id" 1 "$(printf '%s' "$PID238" | grep -cE '^[0-9a-f]{16}$')"
 has "238 post says when the chat last polled" "the chat last polled" "$OUT238"
 check "238 the chat gets the post under that id" "post to research 238" \
     "$(callm "$T230" "$MCHAT" wait_replies '{"timeout":3}' | jq -r --arg m "$PID238" '.replies[] | select(.message_id == $m) | .text')"
-for _ in $(seq 1 40); do grep -q "msg $PID238" "$TMP/fake/frames.jsonl" && break; sleep 0.2; done
-has "238 the posting session gets the read receipt" "read receipt" "$(grep "msg $PID238" "$TMP/fake/frames.jsonl")"
+has_rcpt238() { python3 "$BRIDGE" receipts --session "$SID" | grep -q "msg $PID238"; }
+for _ in $(seq 1 40); do has_rcpt238 && break; sleep 0.2; done
+has_rcpt238; check "238 the posting session gets a silent read receipt" 0 "$?"
+check "238 the receipt is not injected on its own" 0 "$(grep -c "msg $PID238" "$TMP/fake/frames.jsonl")"
 # #233: the Stop-hook capture keeps registered names readable (known-names.json cache)
 LONGN="acme-conversation-with-long-name-alpha1"
 RN="$(callm "$T230" "$MCHAT" rename "{\"name\":\"$LONGN\"}")"

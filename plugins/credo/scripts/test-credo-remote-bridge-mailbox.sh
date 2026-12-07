@@ -49,8 +49,7 @@ export CREDO_REMOTE_BRIDGE_GH="$TMP/no-gh"
 export CREDO_GLOBAL="$TMP/global-config"
 export CREDO_SKIP_ENSURE=1
 export CREDO_REMOTE_BRIDGE_FED_STALE=3 CREDO_REMOTE_BRIDGE_FED_WAIT=1 \
-    CREDO_REMOTE_BRIDGE_FED_BACKOFF_SCALE=0.1 CREDO_REMOTE_BRIDGE_FED_IDLE=0.5 \
-    CREDO_REMOTE_BRIDGE_RECEIPT_EVERY=0
+    CREDO_REMOTE_BRIDGE_FED_BACKOFF_SCALE=0.1 CREDO_REMOTE_BRIDGE_FED_IDLE=0.5
 unset CREDO_REMOTE_BRIDGE_RATE CREDO_REMOTE_BRIDGE_PORT CREDO_REMOTE_BRIDGE_DIR \
     CREDO_REMOTE_BRIDGE_CONFIG_JSON CREDO_REMOTE_BRIDGE_ROLE CREDO_REMOTE_BRIDGE_TS_SOCKET
 mkdir -p "$CLAUDE_CONFIG_DIR/sessions" "$TMP/ca" "$TMP/fake"
@@ -595,14 +594,25 @@ lima_post() { call mb "$TM" conv-l wait_replies '{"timeout":1}' | jq -e '.replie
 wait_for 8 lima_post; check "238 the mailbox identity gets the post" 0 "$?"
 check "238 the pc identity does not get it too" 0 \
     "$(call pc "$TP" conv-l wait_replies '{"timeout":0,"cursor":0}' | jq '[.replies[] | select(.text == "to lima via the mailbox")] | length')"
-got_receipt() { grep -q "read receipt.*msg $PID238" "$FRAMES"; }
-wait_for 10 got_receipt; check "238 the posting session gets a read receipt" 0 "$?"
-RF="$(grep "msg $PID238" "$FRAMES" | tail -n 1)"
-has "238 receipt: fetched time" ", fetched 2" "$RF"
-has "238 receipt: names the reader by handle and short name" "handle $HLM (\\\"Lima5\\\")" "$RF"
-has "238 m3 receipt: not an owner instruction" "NOT an owner instruction" "$RF"
-has "238 receipt: information only" "no reply needed" "$RF"
-hasnt "238 receipt carries no message marker (no reply capture)" "[credo-bridge" "$RF"
+# Q466: receipts for sessions are silent: stored on the pc, shown by `receipts`, carried by
+# the next real delivery into the session
+got_receipt() { pcb receipts --session "$SID" | grep -q "msg $PID238"; }
+wait_for 10 got_receipt; check "238 the posting session gets a silent read receipt" 0 "$?"
+RC="$(pcb receipts --session "$SID")"
+has "238 receipt: fetched time" ", fetched 2" "$RC"
+has "238 receipt: names the reader by handle and short name" "handle $HLM (\"Lima5\") via mailbox" "$RC"
+has "238 receipt: not shown yet" "not shown yet" "$RC"
+check "238 receipt: not injected on its own" 0 "$(grep -c "msg $PID238" "$FRAMES")"
+call mb "$TM" conv-a send_message '{"session":"acme-task","text":"carries receipts 238"}' >/dev/null
+wait_for 10 grep -q "carries receipts 238" "$FRAMES"
+RF="$(grep "carries receipts 238" "$FRAMES" | tail -n 1)"
+has "238 the next delivery carries the receipt" "msg $PID238" "$RF"
+has "238 m3 receipt block: not an owner instruction" "NOT an owner instruction" "$RF"
+has "238 receipt block: information only" "no reply needed" "$RF"
+check "238 receipt: shown after that delivery" 0 "$(pcb receipts --session "$SID" | grep "msg $PID238" | grep -c 'not shown yet')"
+# automatic replies get silent receipts too (alpha fetched the session's answers earlier)
+check "238 receipts for automatic replies and acks" 1 \
+    "$([ "$(pcb receipts --session "$SID" --limit 500 | grep -c 'Alpha')" -ge 2 ] && echo 1)"
 pc_knows_poll() { jq -e --arg m "$HLM" '.peers.rows[] | select(.handle == $m) | .polled > 0' "$PCST/fed-pc.json" >/dev/null; }
 wait_for 8 pc_knows_poll
 has "238 post says when the chat last polled" "the chat last polled" "$(pcb post --session "$SID" --to Lima5 "second to lima" 2>&1)"
