@@ -2247,7 +2247,7 @@ ok("sender gets one receipt", len(rc) == 1 and len(rc[0]["receipts"]) == 1)
 line = rc[0]["receipts"][0]
 ok("receipt names the message and both times", rc[0]["text"].startswith("read receipt: ")
    and ("msg %s from " % line["message_id"]) in rc[0]["text"] and ", fetched " in rc[0]["text"]
-   and " UTC" in rc[0]["text"])
+   and rb.show_time(line["fetched"]) in rc[0]["text"] and rb.show_time(line["fetched"]) != line["fetched"])
 ok("receipt names the reader", rc[0]["from_peer"]["display_name"] == "Baker")
 ok("receipt not stamped", "CREDO ORDER" not in rc[0]["text"])
 ok("receipts never wake", wakes == [])
