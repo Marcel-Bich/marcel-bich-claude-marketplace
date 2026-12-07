@@ -230,12 +230,16 @@ relayed back automatically.
 
 Sent echo: whatever a session really sends to a remote peer is shown in its terminal as a
 hook message, deterministically (not left to the model): a `result` the Stop hook captured
-and every successful `post` (a PostToolUse hook on Bash reads the post's "queued for ...
-(msg <id>)" or "msg <id>;" line). The block names the peer, the kind, the local time and
-the msg id, followed by the exact text that left (after masking, without any line prefix,
-so it copies as is); after 40 lines it ends with "(N more lines)". `post` leaves the masked
-text in `sent/<msg id>.json` in the bridge directory (0600); the hook shows it once and
-removes it, leftovers are pruned after a day. Nothing is shown for a failed post.
+(shown with kind `reply`) and every successful `post` (shown with its kind; a PostToolUse
+and a PostToolUseFailure hook on Bash read the post's "queued for ... (msg <id>)" or
+"msg <id>;" line). "sent" means the text left the session; it may still wait in a queue
+(for example for the next mailbox sync). The block names the peer, the kind, the local time
+and the msg id, followed by the exact text that left (after masking, without any line
+prefix, so it copies as is); after 40 lines it ends with "(N more lines)". `post` leaves the
+masked text in `sent/<msg id>.json` in the bridge directory (0600); the hook of the posting
+session (`--session`) shows it once and removes it, leftovers are pruned after a day.
+Nothing is shown for a failed post. A post run with `run_in_background` or whose output is
+cut before its "queued for" line is not echoed (its trace is pruned later).
 
 ## The agent's name and aliases
 

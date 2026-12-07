@@ -612,7 +612,8 @@ bridge_capture() {
 # --- sent echo (credo item #240) ----------------------------------------------------------
 # Whatever this session really sent to a remote peer is shown in the terminal as a hook
 # systemMessage: a Stop-hook reply capture (bridge_capture) and a successful
-# `credo-remote-bridge.py post` (mode "sent", a PostToolUse hook on Bash: the post prints
+# `credo-remote-bridge.py post` (mode "sent", a PostToolUse and PostToolUseFailure hook on
+# Bash, only for a trace of this session: the post prints
 # "post: queued for <peer> (msg <id>)" or "post: msg <id>; ..." and leaves the masked text it
 # sent in $BRIDGE_DIR/sent/<id>.json, which is shown once and removed). The text is the masked
 # text that left, never re-derived from the command line.
@@ -654,10 +655,15 @@ sent_add() {
 # sent_posts: mode "sent" - the msg ids a bridge post printed in this Bash call's output, each
 # shown from its trace file once (the file is removed, so nothing is shown twice)
 sent_posts() {
-    local ids id f fields to kind mid txt
+    local ids id f fields sess to kind mid txt sid
+    sid="$(printf '%s' "$INPUT" | jq -r '.session_id // empty' 2>/dev/null)"
+    valid_sid "$sid" || return 0
+    # PostToolUse: the output in tool_response; PostToolUseFailure (the Bash call failed after
+    # the post, e.g. a later command of the same line): the output in error
     ids="$(printf '%s' "$INPUT" | jq -r '
         select((.tool_name // "") == "Bash")
-        | .tool_response | (if type == "object" then (.stdout // "") elif type == "string" then . else "" end)
+        | ((.tool_response | if type == "object" then (.stdout // "") elif type == "string" then . else "" end),
+           (.error // "" | strings))
         | strings | split("\n")[]
         | (capture("^post: queued for .* \\(msg (?<id>[0-9a-f]{16})\\)$")
            // capture("^post: msg (?<id>[0-9a-f]{16}); ")) | .id' 2>/dev/null | awk '!seen[$0]++')"
@@ -665,12 +671,14 @@ sent_posts() {
         case "$id" in *[!0-9a-f]*|"") continue ;; esac
         f="$BRIDGE_DIR/sent/$id.json"
         [ -f "$f" ] && [ ! -L "$f" ] || continue
-        # one field per line: to, kind, id (newlines flattened), the text as a JSON string
+        # one field per line: session, to, kind, id (newlines flattened), the text as JSON
         fields="$(jq -r 'select((.text | type) == "string")
-            | ([.to, .kind, .id] | map(tostring | gsub("[\r\n]"; " "))[]), (.text | tojson)' \
+            | ([.session, .to, .kind, .id] | map(tostring | gsub("[\r\n]"; " "))[]), (.text | tojson)' \
             "$f" 2>/dev/null)"
+        { IFS= read -r sess; IFS= read -r to; IFS= read -r kind; IFS= read -r mid; IFS= read -r txt; } <<<"$fields"
+        # a post for another session (post --session <other>) is shown there, not here
+        [ "$sess" = "$sid" ] || continue
         rm -f -- "$f" 2>/dev/null
-        { IFS= read -r to; IFS= read -r kind; IFS= read -r mid; IFS= read -r txt; } <<<"$fields"
         [ "$mid" = "$id" ] && [ -n "$txt" ] || continue
         sent_add "$(sent_block "$to" "$kind" "$id" "$txt")"
     done

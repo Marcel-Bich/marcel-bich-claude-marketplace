@@ -1105,9 +1105,9 @@ R38="$(jq -n -r '"\u2500" * 38')"
 H38="$(jq -n -r '"\u2500\u2500 sent "')$R30"
 ID1=0123456789abcdef
 ID2=fedcba9876543210
-trace() { # id, to, kind, text
-    jq -n -c --arg id "$1" --arg to "$2" --arg k "$3" --arg t "$4" \
-        '{session: "s", id: $id, to: $to, kind: $k, text: $t}' > "$SENTD/$1.json"
+trace() { # id, to, kind, text, session (default the hook session)
+    jq -n -c --arg s "${5:-$SID}" --arg id "$1" --arg to "$2" --arg k "$3" --arg t "$4" \
+        '{session: $s, id: $id, to: $to, kind: $k, text: $t}' > "$SENTD/$1.json"
 }
 post_payload() { # stdout of the Bash call, tool name (default Bash)
     jq -n -c --arg s "$SID" --arg o "$1" --arg tn "${2:-Bash}" '{session_id: $s, hook_event_name: "PostToolUse",
@@ -1150,7 +1150,7 @@ OUT="$(smsg "$(sent_run "$(post_payload "post: queued for Nova (msg $ID1)")")")"
 check "sent: long text cut after 40 lines" "40|(5 more lines)|$R38" "$(printf '%s\n' "$OUT" | tail -n 3 | paste -sd '|' -)"
 check "sent: line 41 not shown" 0 "$(printf '%s\n' "$OUT" | grep -cx 41)"
 
-printf '{"session":"s","id":"%s","to":"x","kind":"message","text":"evil"}\n' "$ID1" > "$TMP/evil.json"
+printf '{"session":"'"$SID"'","id":"%s","to":"x","kind":"message","text":"evil"}\n' "$ID1" > "$TMP/evil.json"
 ln -s "$TMP/evil.json" "$SENTD/$ID1.json"
 check "sent: a symlinked trace is ignored" "" "$(sent_run "$(post_payload "post: queued for x (msg $ID1)")")"
 rm -f "$SENTD/$ID1.json"
@@ -1161,6 +1161,25 @@ check "sent: a trace whose id differs is ignored" "" "$(sent_run "$(post_payload
 check "sent: hooks.json runs mode sent on PostToolUse Bash" 1 \
     "$(jq '[.hooks.PostToolUse[] | select(.matcher == "Bash") | .hooks[].command
            | select(test("credo-remote-mirror.sh\\\\?\" sent$"))] | length' "$HOOKS_JSON")"
+check "sent: hooks.json runs mode sent on PostToolUseFailure Bash" 1 \
+    "$(jq '[.hooks.PostToolUseFailure[] | select(.matcher == "Bash") | .hooks[].command
+           | select(test("credo-remote-mirror.sh\\\\?\" sent$"))] | length' "$HOOKS_JSON")"
+
+# a post for another session (post --session <other>) is not shown here and its trace stays
+rm -f "$SENTD/$ID1.json"
+trace "$ID1" "Nova" message "for the other one" "bbbbbbbb-1111-2222-3333-dddddddddddd"
+check "sent: a trace of another session is not shown" "" "$(sent_run "$(post_payload "post: queued for Nova (msg $ID1)")")"
+check "sent: a trace of another session stays" 1 "$(ls "$SENTD" | wc -l | tr -d ' ')"
+rm -f "$SENTD/$ID1.json"
+
+# PostToolUseFailure: the Bash call failed after the post (a later command), output in error
+trace "$ID1" "Nova" message "posted before a failing command"
+FP="$(jq -n -c --arg s "$SID" --arg e "$(printf 'Exit code 1\npost: queued for Nova (msg %s)\npost: the chat polled now' "$ID1")" \
+    '{session_id: $s, hook_event_name: "PostToolUseFailure", tool_name: "Bash",
+      tool_input: {command: "x"}, error: $e, is_interrupt: false}')"
+OUT="$(smsg "$(sent_run "$FP")")"
+check "sent: shown from PostToolUseFailure error output" "posted before a failing command" "$(printf '%s\n' "$OUT" | sed -n 6p)"
+check "sent: PostToolUseFailure consumes the trace" "" "$(ls "$SENTD")"
 
 # Stop-hook reply capture: the captured reply is shown, masked, once
 BTR="$TMP/bridge-transcript.jsonl"

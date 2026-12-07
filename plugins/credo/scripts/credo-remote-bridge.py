@@ -6974,8 +6974,11 @@ def record_sent(session, item_id, to, kind, text):
         os.makedirs(d, mode=0o700, exist_ok=True)
         for n in os.listdir(d):
             f = os.path.join(d, n)
-            if time.time() - os.path.getmtime(f) > 86400:
-                os.unlink(f)
+            try:
+                if time.time() - os.path.getmtime(f) > 86400:
+                    os.unlink(f)
+            except OSError:
+                pass   # shown and removed by the hook meanwhile
         path = os.path.join(d, "%s.json" % item_id)
         fd = os.open(path + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w") as fh:
