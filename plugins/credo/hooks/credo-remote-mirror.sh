@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# credo-remote-mirror.sh <ask|permission|stop> - mirror real owner blockers to a sink
+# credo-remote-mirror.sh <ask|permission|stop|sent> - mirror real owner blockers to a sink
 # (credo item #146).
 #
 # Observe-only hook. It forwards ONLY the events that need the owner, one JSON event per
@@ -20,7 +20,9 @@
 #               a blocker event carries its Blocker line and the lines below it the same way
 # stop also captures replies for the remote agent bridge (item #224, see bridge_capture),
 # independent of remote.mirror_command.
-# The hook prints no decision, never blocks or changes a tool call, and always exits 0.
+# The hook prints no decision, never blocks or changes a tool call, and always exits 0; its only
+# output is a systemMessage showing what this session sent to a remote peer (stop and the
+# PostToolUse mode sent, item #240, see sent_block).
 # The sink runs in the background (fire-and-forget) with a timeout and its output
 # discarded; the event arrives on its stdin. Dedup state per session (sent Ask ids, Q and
 # T codes, blocker texts, remote replies); a permission prompt is sent once per window.
@@ -528,6 +530,8 @@ BRIDGE_PROG='
       | {id: (($pb | capture("^\\s*External peer text\\.[^\n]*\n\\[credo-bridge (?<id>[0-9a-f]{16})\\]") | .id)
               // ($pt | capture("^\\s*(Another Claude session sent a message:[ \\t]*\n\\s*)?<cross-session-message[^>]*>\\s*External peer text\\.[^\n]*\n\\[credo-bridge (?<id>[0-9a-f]{16})\\]") | .id) // ""),
          text: (if $a == null or $a < $p then "" else ($e[$a].message.content | text_of) end),
+         # the sender the bridge named in the envelope, for the sent echo (#240)
+         from: (first([$pb, $pt][] | capture("\\[credo-bridge [0-9a-f]{16}\\] Message from (?<f>[^\n]{1,200}?), handle [^\n,]{1,80}, via the credo remote bridge\\.") | .f) // ""),
          reason: "no-id"}
       end'
 
@@ -564,7 +568,7 @@ bridge_known_names() {
 }
 
 bridge_capture() {
-    local pend="$BRIDGE_DIR/pending/$SID" tpath sum id text out f last has_last=false reason
+    local pend="$BRIDGE_DIR/pending/$SID" tpath sum id text out f last has_last=false reason from
     [ -s "$pend" ] || { bridge_dbg no-pending; return 0; }
     tpath="$(printf '%s' "$INPUT" | jq -r '.transcript_path // empty' 2>/dev/null)"
     [ -n "$tpath" ] && [ -f "$tpath" ] || { bridge_dbg no-transcript; return 0; }
@@ -598,12 +602,99 @@ bridge_capture() {
     grep -v "^$id	" "$pend" > "$pend.tmp" 2>/dev/null
     mv -f "$pend.tmp" "$pend" 2>/dev/null
     bridge_dbg "captured $id"
+    # show the masked reply that left (#240)
+    from="$(printf '%s' "$sum" | jq -r '.from // "" | strings | gsub("[\r\n]"; " ")' 2>/dev/null)"
+    sent_add "$(sent_block "${from:-the remote peer}" reply "$id" \
+        "$(printf '%s' "$out" | jq -c '.text // .event.text // "" | strings' 2>/dev/null)")"
+    return 0
+}
+
+# --- sent echo (credo item #240) ----------------------------------------------------------
+# Whatever this session really sent to a remote peer is shown in the terminal as a hook
+# systemMessage: a Stop-hook reply capture (bridge_capture) and a successful
+# `credo-remote-bridge.py post` (mode "sent", a PostToolUse and PostToolUseFailure hook on
+# Bash, only for a trace of this session: the post prints
+# "post: queued for <peer> (msg <id>)" or "post: msg <id>; ..." and leaves the masked text it
+# sent in $BRIDGE_DIR/sent/<id>.json, which is shown once and removed). The text is the masked
+# text that left, never re-derived from the command line.
+SENT_MAX_LINES="${CREDO_REMOTE_SENT_MAX_LINES:-40}"
+
+# SENT_FMT_DEF: the display format, kept in this one jq def (the owner may still change it).
+# Input: peer, kind, local time, msg id, the text lines to show, the number of lines left out.
+# The body lines carry no prefix, so the text can be copied as is. Claude Code shows a
+# systemMessage after "<hook name> says: ", so the first line is the header rule.
+SENT_FMT_DEF='def sent_fmt($peer; $kind; $time; $id; $lines; $more):
+    ("\u2500" * 30) as $r30 | ("\u2500" * 38) as $r38
+    | (["\u2500\u2500 sent " + $r30,
+        "To:    " + $peer + " (" + $kind + ")",
+        "Time:  " + $time,
+        "ID:    " + $id,
+        $r38]
+       + $lines
+       + (if $more > 0 then ["(" + ($more | tostring) + " more lines)"] else [] end)
+       + [$r38]) | join("\n");'
+
+# sent_block <peer> <kind> <id> <text as a JSON string>: the formatted block; long texts are
+# cut after SENT_MAX_LINES lines
+sent_block() {
+    local max="$SENT_MAX_LINES"
+    case "$max" in ""|*[!0-9]*|0) max=40 ;; esac
+    jq -n -r --arg p "$1" --arg k "$2" --arg id "$3" --argjson text "$4" --argjson max "$max" \
+        --arg t "$(LC_ALL=C date '+%b %d %H:%M %Z')" "$SENT_FMT_DEF"'
+        ($text | sub("\n+\\z"; "") | split("\n")) as $ls
+        | sent_fmt($p; $k; $t; $id; $ls[0:$max]; ([($ls | length) - $max, 0] | max))' 2>/dev/null
+}
+
+# sent_add <block>: collect one block for the single systemMessage of this hook run
+SENT_MSG=""
+sent_add() {
+    [ -n "$1" ] || return 0
+    if [ -n "$SENT_MSG" ]; then SENT_MSG="$SENT_MSG"$'\n'"$1"; else SENT_MSG="$1"; fi
+}
+
+# sent_posts: mode "sent" - the msg ids a bridge post printed in this Bash call's output, each
+# shown from its trace file once (the file is removed, so nothing is shown twice)
+sent_posts() {
+    local ids id f fields sess to kind mid txt sid
+    sid="$(printf '%s' "$INPUT" | jq -r '.session_id // empty' 2>/dev/null)"
+    valid_sid "$sid" || return 0
+    # PostToolUse: the output in tool_response; PostToolUseFailure (the Bash call failed after
+    # the post, e.g. a later command of the same line): the output in error
+    ids="$(printf '%s' "$INPUT" | jq -r '
+        select((.tool_name // "") == "Bash")
+        | ((.tool_response | if type == "object" then (.stdout // "") elif type == "string" then . else "" end),
+           (.error // "" | strings))
+        | strings | split("\n")[]
+        | (capture("^post: queued for .* \\(msg (?<id>[0-9a-f]{16})\\)$")
+           // capture("^post: msg (?<id>[0-9a-f]{16}); ")) | .id' 2>/dev/null | awk '!seen[$0]++')"
+    for id in $ids; do
+        case "$id" in *[!0-9a-f]*|"") continue ;; esac
+        f="$BRIDGE_DIR/sent/$id.json"
+        [ -f "$f" ] && [ ! -L "$f" ] || continue
+        # one field per line: session, to, kind, id (newlines flattened), the text as JSON
+        fields="$(jq -r 'select((.text | type) == "string")
+            | ([.session, .to, .kind, .id] | map(tostring | gsub("[\r\n]"; " "))[]), (.text | tojson)' \
+            "$f" 2>/dev/null)"
+        { IFS= read -r sess; IFS= read -r to; IFS= read -r kind; IFS= read -r mid; IFS= read -r txt; } <<<"$fields"
+        # a post for another session (post --session <other>) is shown there, not here
+        [ "$sess" = "$sid" ] || continue
+        rm -f -- "$f" 2>/dev/null
+        [ "$mid" = "$id" ] && [ -n "$txt" ] || continue
+        sent_add "$(sent_block "$to" "$kind" "$id" "$txt")"
+    done
     return 0
 }
 
 main() {
     case "$MODE" in
         ask|permission|stop) ;;
+        sent)
+            INPUT="$(cat 2>/dev/null || true)"
+            # cheap exit for every other Bash call
+            case "$INPUT" in *'post: '*) ;; *) return 0 ;; esac
+            command -v jq >/dev/null 2>&1 || return 0
+            sent_posts
+            return 0 ;;
         *) return 0 ;;
     esac
     INPUT="$(cat 2>/dev/null || true)"
@@ -637,4 +728,6 @@ main() {
 }
 
 main
+# the one hook output of this run (#240): what was sent, as a systemMessage
+[ -n "$SENT_MSG" ] && jq -n -c --arg m "$SENT_MSG" '{systemMessage: $m}' 2>/dev/null
 exit 0
