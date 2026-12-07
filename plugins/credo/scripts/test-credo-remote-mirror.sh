@@ -1140,7 +1140,7 @@ rm -f "$SENTD/$ID1.json"
 
 trace "$ID1" "desk" result "one"
 trace "$ID2" "Nova" message "two"
-OUT="$(sent_run "$(post_payload "$(printf 'post: delivered to desk through the mailbox (it gets it with wait_replies)\npost: msg %s; the chat polled now\npost: queued for Nova (msg %s)' "$ID1" "$ID2")")")"
+OUT="$(sent_run "$(post_payload "$(printf 'post: delivered to desk through the mailbox (it waits there for its wait_replies)\npost: msg %s; the chat polled now\npost: queued for Nova (msg %s)' "$ID1" "$ID2")")")"
 check "sent: two posts in one call, one JSON" 1 "$(printf '%s' "$OUT" | jq -s 'length')"
 check "sent: two blocks, mailbox post and pc post" "To:    desk (result)|one|To:    Nova (message)|two" \
     "$(smsg "$OUT" | grep -E '^(To:|one|two)' | paste -sd '|' -)"
