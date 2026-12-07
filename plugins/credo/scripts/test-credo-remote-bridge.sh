@@ -624,7 +624,8 @@ has "242 live post prints the sent wake" "post: wake: sent (wake comment posted 
 has "242 live post: no manual nudge needed" "the wake signal prompts it to fetch this, no manual nudge needed" "$WOUT"
 WOUT="$(python3 "$BRIDGE" post --session "$SID" "second while outstanding")"
 has "242 live second post: skipped while outstanding" "post: wake: skipped (a wake signal is already out (posted " "$WOUT"
-hasnt "242 live second post: no nudge claim" "no manual nudge" "$WOUT"
+has "242 live second post: the wake already out covers it" \
+    "the wake signal already out prompts it to fetch this too, no manual nudge needed" "$WOUT"
 sleep 2.5
 check "one wake while outstanding" 1 "$(grep -c "issues/1/comments -f body=wake" "$GH_LOG")"
 check "agent fetches" 2 "$(call "$ACC1" wait_replies '{"timeout":2}' | jq '.replies | length')"
@@ -2425,6 +2426,33 @@ ok("line none", L({"state": "none", "reason": "no wake channel set up"})
 ok("line none on the mailbox", L({"state": "none", "reason": "no wake channel set up"}, " on the mailbox")
    == "wake: none (no wake channel set up on the mailbox)")
 ok("line unknown", L(None) == "wake: unknown (the bridge has not picked the post up yet)")
+ok("line failed before the comment points to bridge.log", L({"state": "failed"})
+   == "wake: failed (the wake comment could not be posted; see bridge.log)")
+# every outcome the mailbox decided names the mailbox
+MB = " on the mailbox"
+ok("mailbox line sent", L({"state": "sent", "pr": 2}, MB)
+   == "wake: sent (wake comment posted on PR #2 by the bridge on the mailbox)")
+ok("mailbox line requested", L({"state": "requested", "pr": 2}, MB)
+   == "wake: requested (the bridge on the mailbox is posting the wake comment on PR #2 now)")
+ok("mailbox line failed", L({"state": "failed", "pr": 2}, MB)
+   == "wake: failed (the wake comment on PR #2 could not be posted by the bridge on the mailbox; "
+      "see audit.log on the mailbox)")
+ok("mailbox line skipped", L({"state": "skipped", "reason": "why"}, MB)
+   == "wake: skipped on the mailbox (why)")
+# the note mode each outcome leads to
+W = rb.wake_note_mode
+ok("note mode per outcome", [W({"state": "sent", "pr": 1}), W({"state": "requested"}),
+   W({"state": "skipped", "reason": rb.WAKE_WHY_OUT + " (posted 1m ago) and the chat has not fetched since"}),
+   W({"state": "skipped", "reason": rb.WAKE_WHY_WAITING}), W({"state": "skipped", "reason": "x"}),
+   W({"state": "none"}), W({"state": "failed"}), W(None)]
+   == ["woken", "woken", "already", "waiting", None, None, None, None])
+# wakes.json keeps only the newest WAKE_REC_KEEP records
+for n in range(rb.WAKE_REC_KEEP + 5):
+    rb.wake_record("%016x" % (0x2420000000000000 + n), {"state": "none", "reason": "r"})
+wk = rb.read_json(os.path.join(st, "wakes.json"))
+ok("wakes.json pruned to WAKE_REC_KEEP", len(wk) == rb.WAKE_REC_KEEP
+   and "%016x" % 0x2420000000000000 not in wk
+   and "%016x" % (0x2420000000000000 + rb.WAKE_REC_KEEP + 4) in wk)
 # a record from the mailbox is cleaned before it is stored or printed
 C = rb.clean_wake
 ok("clean keeps known fields", C({"state": "sent", "pr": 3, "x": 1}) == {"state": "sent", "pr": 3})
@@ -2438,13 +2466,50 @@ F = rb.fed_wake_line
 fid = "242c000000000001"
 ok("fed line: delivered with an outcome", F({"posts": {fid: "delivered"}, "post_wakes": {fid: {
    "state": "requested", "pr": 2}}, "mailbox_caps": ["wakes"]}, fid)
-   == "wake: requested (the bridge is posting the wake comment on PR #2 now)")
+   == ("wake: requested (the bridge on the mailbox is posting the wake comment on PR #2 now)", "woken"))
 ok("fed line: not delivered yet", F({"posts": {fid: "queued"}}, fid)
-   == "wake: pending (the mailbox decides when the post arrives there)")
+   == ("wake: pending (the mailbox decides when the post arrives there)", None))
 ok("fed line: a mailbox that reports wakes but sent none", F({"posts": {fid: "delivered"},
-   "mailbox_caps": ["wakes"]}, fid) == "wake: unknown (the mailbox did not report it)")
+   "mailbox_caps": ["wakes"]}, fid) == ("wake: unknown (the mailbox did not report it)", None))
 ok("fed line: an older mailbox", F({"posts": {fid: "delivered"}, "mailbox_caps": []}, fid)
-   == "wake: not reported (the mailbox runs an older credo that does not report it)")
+   == ("wake: not reported (the mailbox runs an older credo that does not report it)", None))
+# the mailbox side puts its wake outcome into the exchange answer; the pc keeps it with the
+# delivery, ignores ids it did not send, cleans the reason and caps what it keeps
+br.call_tool("cli-242", "rename", {"name": "Mina"}, {"session": "conv-242-m", "meta_keys": ["openai/locale"]})
+km = br.identities.resolve("Mina")
+real_agent = br.owner_is_agent
+br.owner_is_agent = lambda o: True   # Mina stands for an agent-bound chat on the mailbox
+channel()
+mbf = rb.MailboxFed(br)
+mfid = "242d000000000001"
+resp = mbf.exchange({"epoch": mbf.epoch, "caps": list(rb.FED_CAPS), "items": [
+    {"fid": mfid, "type": "post", "to_handle": rb.identity_handle(km), "session": sid,
+     "text": "to mina", "_wake": {"state": "sent", "pr": 99}},
+    {"fid": "242d000000000002", "type": "peer", "_wake": {"state": "sent", "pr": 98}}]}, 0)
+br.owner_is_agent = real_agent
+ok("mailbox answer carries the wake of the applied post only",
+   set(resp.get("wakes") or {}) == {mfid} and resp["wakes"][mfid]["state"] in ("requested", "sent")
+   and resp["wakes"][mfid].get("pr") == 7)
+pcf = rb.PcFed(br)
+pcf.outbox = [{"fid": f, "type": "post", "to_handle": "abcdef12", "session": sid, "text": "t"}
+              for f in (mfid, "242d000000000003")]
+pcf.apply({"dropped": [], "caps": list(rb.FED_CAPS), "wakes": {
+    mfid: {"state": "requested", "pr": 7},
+    "242d000000000003": {"state": "skipped", "reason": "far\x07 away\nnow"},
+    "242d00000000dead": {"state": "sent", "pr": 1}}}, 0, {mfid, "242d000000000003"})
+fd = rb.read_json(os.path.join(st, "fed-pc.json"))
+ok("pc stores the mailbox's requested wake with the delivery", fd["posts"].get(mfid) == "delivered"
+   and F(fd, mfid) == ("wake: requested (the bridge on the mailbox is posting the wake comment on "
+                       "PR #7 now)", "woken"))
+ok("pc cleans a reason with control characters", fd["post_wakes"]["242d000000000003"]
+   == {"state": "skipped", "reason": "far awaynow"})
+ok("pc ignores a wake for an id it did not send", "242d00000000dead" not in fd["post_wakes"])
+pcf.outbox = [{"fid": "%016x" % (0x2420e00000000000 + n), "type": "post", "to_handle": "abcdef12",
+               "session": sid, "text": "t"} for n in range(rb.FED_POSTS_KEEP + 3)]
+ids = set(e["fid"] for e in pcf.outbox)
+pcf.apply({"dropped": [], "caps": list(rb.FED_CAPS),
+           "wakes": dict((f, {"state": "sent", "pr": 7}) for f in ids)}, 0, ids)
+ok("post_wakes capped at FED_POSTS_KEEP", len(pcf.post_wakes) == rb.FED_POSTS_KEEP)
 # 3. the polled note no longer asks for a nudge when a wake goes out
 N = rb.post_polled_note
 ok("note: next wait_replies without a wake", N(time.time() - 60).endswith("; it reads this on its next wait_replies"))
@@ -2452,6 +2517,11 @@ ok("note: woken, polled", N(time.time() - 60, woken=True).endswith(
    "; the wake signal prompts it to fetch this, no manual nudge needed"))
 ok("note: woken, never polled", N(None, woken=True) ==
    "the chat has not fetched messages yet; the wake signal prompts it to fetch this, no manual nudge needed")
+ok("note: a wake already out", N(time.time() - 60, "already").endswith(
+   "; the wake signal already out prompts it to fetch this too, no manual nudge needed"))
+ok("note: the chat waits", N(time.time() - 60, "waiting").endswith(
+   "; it is waiting in wait_replies right now and gets this directly")
+   and "next wait_replies" not in N(time.time() - 60, "waiting"))
 # 4. post end to end (in process): the daemon ingests while post waits for the outcome
 def post(*a):
     buf = io.StringIO()
@@ -2484,7 +2554,8 @@ ok("post sent: queued, wake, note in that order", rc == 0 and len(lines) == 3
 ok("post sent: one comment", posted == [7])
 rc, txt = post("--session", sid, "again")
 ok("post while outstanding: skipped", "post: wake: skipped (a wake signal is already out (posted " in txt
-   and "it reads this on" in txt and "nudge" not in txt)
+   and "the wake signal already out prompts it to fetch this too, no manual nudge needed" in txt
+   and "it reads this on" not in txt)
 channel(False)
 rc, txt = post("--session", sid, "no channel")
 ok("post no channel: none", "post: wake: none (no wake channel set up)\n" in txt)
@@ -2507,7 +2578,7 @@ U242="$(CREDO_REMOTE_BRIDGE_DIR="$TMP/state-u242" python3 "$TMP/unit242.py" "$BR
 for ln in $U242; do
     case "$ln" in ok_*) pass=$((pass + 1)) ;; *) fail=$((fail + 1)); echo "FAIL: unit242 $ln" ;; esac
 done
-check "unit242 count" 39 "$(printf '%s\n' $U242 | grep -c '^ok_')"
+check "unit242 count" 53 "$(printf '%s\n' $U242 | grep -c '^ok_')"
 grep -q Traceback "$TMP/u242.err" && { echo "unit242 stderr:"; head -n 20 "$TMP/u242.err"; }
 
 # HTTP level: _meta / header / clientInfo reach the identity, labels in the frames

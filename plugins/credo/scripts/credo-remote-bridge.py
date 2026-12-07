@@ -188,6 +188,7 @@ WAKE_STATES = ("none", "skipped", "requested", "sent", "failed")
 WAKE_REC_KEEP = 300
 WAKE_REASON_MAX = 160
 WAKE_WHY_WAITING = "the chat is waiting in wait_replies right now and gets it directly"
+WAKE_WHY_OUT = "a wake signal is already out"
 # machine-readable tool error codes (tool results with isError: true)
 ERR_SESSION_UNKNOWN = "session_unknown"      # no such session, or not exposed to the agent
 ERR_SESSION_OFFLINE = "session_offline"      # known, but delivery failed (not running)
@@ -2486,32 +2487,54 @@ def post_wake_line(o, where=""):
         return "wake: unknown (the bridge has not picked the post up yet)"
     pr = o.get("pr")
     on = " on PR #%d" % pr if pr else ""
+    by = " by the bridge%s" % where if where else ""
     if o["state"] == "sent":
-        return "wake: sent (wake comment posted%s)" % on
+        return "wake: sent (wake comment posted%s%s)" % (on, by)
     if o["state"] == "requested":
-        return "wake: requested (the bridge is posting the wake comment%s now)" % on
+        return "wake: requested (the bridge%s is posting the wake comment%s now)" % (where, on)
     if o["state"] == "failed":
-        return "wake: failed (the wake comment%s could not be posted; see audit.log)" % on
+        # a failed comment is audited (with its PR); an error before it only in bridge.log
+        return "wake: failed (the wake comment%s could not be posted%s; see %s%s)" % (
+            on, by, "audit.log" if pr else "bridge.log", where)
     if o["state"] == "none":
         return "wake: none (%s%s)" % (o.get("reason") or "no wake channel set up", where)
-    return "wake: skipped (%s)" % (o.get("reason") or "no reason recorded")
+    return "wake: skipped%s (%s)" % (where, o.get("reason") or "no reason recorded")
+
+
+def wake_note_mode(o):
+    """How the last-polled note of `post` reads after a wake outcome (#242): "woken" (a
+    wake goes out for it), "already" (an unfetched wake is already out), "waiting" (the
+    chat is waiting in wait_replies) or None (it reads it on its next wait_replies)."""
+    o = clean_wake(o)
+    if not o:
+        return None
+    if o["state"] in ("requested", "sent"):
+        return "woken"
+    if o["state"] == "skipped":
+        r = o.get("reason") or ""
+        if r.startswith(WAKE_WHY_OUT):
+            return "already"
+        if r == WAKE_WHY_WAITING:
+            return "waiting"
+    return None
 
 
 def fed_wake_line(d, post_id):
-    """The wake line for a post to a mailbox chat, from the pc's federation state: the
+    """(line, note mode) for a post to a mailbox chat, from the pc's federation state: the
     mailbox reports its wake outcome with the delivery (#242)."""
     d = d if isinstance(d, dict) else {}
     posts = d.get("posts") if isinstance(d.get("posts"), dict) else {}
     if posts.get(post_id) != "delivered":
-        return "wake: pending (the mailbox decides when the post arrives there)"
+        return "wake: pending (the mailbox decides when the post arrives there)", None
     wakes = d.get("post_wakes") if isinstance(d.get("post_wakes"), dict) else {}
     o = clean_wake(wakes.get(post_id))
     if o:
-        return post_wake_line(o, " on the mailbox")
+        return post_wake_line(o, " on the mailbox"), wake_note_mode(o)
     caps = d.get("mailbox_caps") if isinstance(d.get("mailbox_caps"), list) else []
     if "wakes" in caps:
-        return "wake: unknown (the mailbox did not report it)"
-    return "wake: not reported (the mailbox runs an older credo that does not report it)"
+        return "wake: unknown (the mailbox did not report it)", None
+    return ("wake: not reported (the mailbox runs an older credo that does not report it)",
+            None)
 
 
 class Wake(object):
@@ -2558,8 +2581,8 @@ class Wake(object):
             except (TypeError, ValueError):
                 age = None
             if age is not None and age < WAKE_OUTSTANDING_TTL:
-                return {"state": "skipped", "reason": "a wake signal is already out (posted %s) "
-                        "and the chat has not fetched since" % ago(age)}
+                return {"state": "skipped", "reason": "%s (posted %s) and the chat has not "
+                        "fetched since" % (WAKE_WHY_OUT, ago(age))}
             w["outstanding"] = time.time()
             write_json(sp("wake.json"), w)
         wid = secrets.token_hex(8)
@@ -5633,6 +5656,8 @@ class MailboxFed(object):
         applied = 0
         wakes = {}   # #242: post id -> wake outcome of a session post applied now
         for it in fresh:
+            # #242: only apply_post sets the wake outcome; nothing the pc sent counts as one
+            it.pop("_wake", None)
             try:
                 ok = self.apply(it)
             except Exception as exc:
@@ -7204,17 +7229,15 @@ def run_post(args):
         % ("sending" if fpeer or post_id else "signing")
     if post_id:
         rc = report_fed_post(fpeer, post_id)
-        woken = False
+        woken = None
         if rc == 0:
             record_sent(session, post_id, fpeer["name"], kind, e["text"])
             # #242: the mailbox reports its wake outcome with the delivery
             if kind not in WAKE_KINDS:
                 print("post: wake: none (a %s update does not wake the chat)" % kind)
             else:
-                d = read_json(sp("fed-pc.json"), {}) or {}
-                wl = fed_wake_line(d, post_id)
+                wl, woken = fed_wake_line(read_json(sp("fed-pc.json"), {}) or {}, post_id)
                 print("post: %s" % wl)
-                woken = wl.startswith(("wake: sent", "wake: requested"))
         print("post: msg %s; %s" % (post_id, post_polled_note(fpeer.get("polled"), woken)))
         if masked_note:
             print(note)
@@ -7278,42 +7301,50 @@ def record_sent(session, item_id, to, kind, text):
 
 
 WOKEN_NOTE = "the wake signal prompts it to fetch this, no manual nudge needed"
+WOKEN_NOTES = {
+    "woken": WOKEN_NOTE,
+    "already": "the wake signal already out prompts it to fetch this too, no manual nudge "
+               "needed",
+    "waiting": "it is waiting in wait_replies right now and gets this directly"}
 
 
-def post_polled_note(polled, woken=False):
-    """The last-polled line of `post` (#238 B), with the local time (#239). woken: a wake
-    went out (or is being posted) for it, so no manual nudge is needed (#242)."""
+def post_polled_note(polled, woken=None):
+    """The last-polled line of `post` (#238 B), with the local time (#239). woken: the note
+    mode after the wake outcome (wake_note_mode; True = "woken"): then no manual nudge is
+    needed, or the chat is waiting and gets it directly (#242)."""
+    tail = WOKEN_NOTES.get("woken" if woken is True else woken)
     i = polled_info(polled)
     if i["target_last_polled"] is None:
         return "the chat has not fetched messages yet; %s" % (
-            WOKEN_NOTE if woken else "it reads this on its first wait_replies")
+            tail or "it reads this on its first wait_replies")
     note = i["target_note"].replace(
         "; it reads", " (%s); it reads" % show_time(i["target_last_polled"]), 1)
-    if woken:
-        note = note.split("; it reads", 1)[0] + "; " + WOKEN_NOTE
+    if tail:
+        note = note.split("; it reads", 1)[0] + "; " + tail
     return "the chat %s" % note
 
 
 def post_wake(item_id, kind, via_mailbox=False):
-    """(line, woken) for a local post (#242): what the wake channel does for it. A decision
-    this side can make alone is said at once; otherwise `post` waits (up to post_wait()) for
-    the daemon's recorded outcome. Never "sent" unless the daemon recorded it."""
+    """(line, note mode) for a local post (#242): what the wake channel does for it. A
+    decision this side can make alone is said at once; otherwise `post` waits (up to
+    post_wait()) for the daemon's recorded outcome. Never "sent" unless the daemon recorded
+    it."""
     if kind not in WAKE_KINDS:
-        return "wake: none (a %s update does not wake the chat)" % kind, False
+        return "wake: none (a %s update does not wake the chat)" % kind, None
     if via_mailbox:
-        return "wake: pending (the mailbox decides when the reply arrives there)", False
+        return "wake: pending (the mailbox decides when the reply arrives there)", None
     if Wake().conf() is None:
-        return "wake: none (no wake channel set up)", False
+        return "wake: none (no wake channel set up)", None
     if daemon_record() is None:
         return ("wake: pending (the bridge is not running; it decides when it picks the post "
-                "up)"), False
+                "up)"), None
     deadline = time.time() + post_wait()
     while True:
         o = wake_outcome(item_id)
         if (o and o["state"] != "requested") or time.time() >= deadline:
             break
         time.sleep(0.2)
-    return post_wake_line(o), bool(o) and o["state"] in ("requested", "sent")
+    return post_wake_line(o), wake_note_mode(o)
 
 
 def mailbox_ready():
@@ -7443,8 +7474,9 @@ def report_fed_post(fpeer, post_id):
             break
         time.sleep(0.2)
     if status == "delivered":
-        print("post: delivered to %s through the mailbox (it gets it with wait_replies)"
-              % name)
+        # #242: when the chat sees it is said by the wake line and the last-polled note
+        print("post: delivered to %s through the mailbox (it waits there for its "
+              "wait_replies)" % name)
         return 0
     if status == "dropped":
         print("post: not delivered: the mailbox does not know %s any more" % name)

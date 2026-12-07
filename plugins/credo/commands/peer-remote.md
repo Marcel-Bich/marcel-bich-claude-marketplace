@@ -77,7 +77,9 @@ and `post` therefore say when the target last polled (`target_last_polled`,
 has not fetched messages yet); `post` prints "the chat last polled 14h ago (<local date
 time with zone>); ..." or "the chat has not fetched messages yet; ...". When a wake goes
 out for the post (see Wake channel), that line ends with "the wake signal prompts it to
-fetch this, no manual nudge needed" instead.
+fetch this, no manual nudge needed" instead ("the wake signal already out prompts it to
+fetch this too, ..." when an unfetched wake is already out, "it is waiting in wait_replies
+right now and gets this directly" when the chat is waiting).
 
 ## Remote identities (one per conversation)
 
@@ -581,11 +583,13 @@ comments again. The bridge records the wake outcome of every item (`wakes.json`)
 - `wake: skipped (<reason>)`: a wake is already out and the chat has not fetched since,
   the chat is waiting in `wait_replies` right now, or the chat is not the agent chat
   (the wake channel signals only the agent);
-- `wake: failed (...)`: the comment could not be posted (see `audit.log`);
+- `wake: failed (...)`: the comment could not be posted (see `audit.log`, or `bridge.log`
+  when it failed before the comment);
 - `wake: none (no wake channel set up)`, or `(a progress update does not wake the chat)`;
 - `wake: pending (...)`: the bridge is not running, or the mailbox decides (a post or
-  reply to a mailbox chat; for a delivered post the mailbox reports its own outcome,
-  "... on the mailbox");
+  reply to a mailbox chat); for a delivered post the mailbox reports its own outcome and
+  every such line names it ("by the bridge on the mailbox", "skipped on the mailbox",
+  "none (... on the mailbox)");
 - `wake: unknown (...)`: the bridge did not pick the post up in time.
 
 `post` never says "sent" unless the bridge recorded it. Never make that repo public: anyone could then wake the agent and put text

@@ -12,4 +12,5 @@ bump: patch
   for a post to a mailbox chat the mailbox reports its outcome with the delivery (new
   exchange capability `wakes`). When a wake goes out, the last-polled line says "the wake
   signal prompts it to fetch this, no manual nudge needed" instead of "it reads this on
-  its next wait_replies".
+  its next wait_replies" (also when an unfetched wake is already out; a waiting chat
+  "gets this directly"). Outcomes the mailbox decided name the mailbox in every line.
