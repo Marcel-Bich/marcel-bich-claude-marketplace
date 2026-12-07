@@ -17,7 +17,7 @@ allowed-tools:
 The remote bridge lets a cloud agent that can only talk through its chat (for example a
 ChatGPT agent with a custom plugin) reach this machine's Claude Code sessions as a normal
 credo peer. It is a small MCP server (`scripts/credo-remote-bridge.py`, Python stdlib) with
-exactly four tools and nothing else - no shell, no files:
+exactly six tools and nothing else - no shell, no files:
 
 - `list_sessions` (read-only): the sessions it may talk to, named like the LAN relay names
   them: `` `harness`--`network`--`device`--`user`--`profile`--`session`+sid-short `` (local
@@ -44,7 +44,37 @@ exactly four tools and nothing else - no shell, no files:
 - `rename(name)`: sets the calling conversation's display name, like `/rename` in Claude
   Code (the tool description tells the model to call it on `/rename <name>`, `.rename
   <name>` or "rename / introduce this chat"); returns the current name, display name, kind
-  and handle.
+  and handle. A name is unique across the pc and the mailbox bridge (see "One name per
+  chat" below).
+- `link_code()` / `link(code)`: link this chat's identity on one connector with its
+  identity on the other connector (pc bridge and always-on mailbox), so the chat has one
+  name on both (see "One name per chat" below).
+
+The name is mandatory. A chat without a name gets only `rename` and `link`; every other
+tool answers `name_required` with the names already taken (pc and mailbox), the chat's own
+handle (`you`) and the instruction to link first (code from the other connector) or, if
+the other connector is not reachable or not present, to rename. A conversation bound to a
+configured agent (the dot, also when bound automatically) counts as named through the
+agent's name; a client without conversation ids keeps its agent's name as before. A call
+without a conversation id from a client that sends them cannot have a name and is refused.
+
+Fetch first: every tool result except `wait_replies` (also the `name_required` refusal)
+carries a compact `unread` block while items wait for the chat: `count`, `senders`
+(handle and a short cleaned name, or the session), `oldest` and the instruction "Call
+wait_replies (without a filter) first and read these messages before you continue." -
+metadata only, never content. Only real messages (message, result, question, progress,
+error) count and call for fetching; acks and receipts only add `also` ("plus N
+receipts/acks"), and when only they wait there is no block. For a linked chat it also
+counts the real messages that wait on the other connector (`other_connector`,
+`other_note`). `wait_replies` without a filter returns
+everything addressed to the chat (the sender never has to be known), and the tool
+descriptions and the MCP `initialize` `instructions` say: "At the start of every turn in
+which you use credo, first call wait_replies without a filter."
+
+Chats only see a message when they poll (`wait_replies`). `send_message` to another chat
+and `post` therefore say when the target last polled (`target_last_polled`,
+`target_note`: "last polled 14h ago; it reads this on its next wait_replies", or that it
+has not fetched messages yet).
 
 ## Remote identities (one per conversation)
 
@@ -59,6 +89,11 @@ client alone (the behaviour before identities; such a client keeps the name and 
 the agent it was paired for). Once a client has sent conversation ids, a later call
 without one is a separate `unknown` identity without any agent: it never reads or takes
 what belongs to the agent or another conversation, and it cannot rename itself.
+
+Replay gap. A conversation reads from the moment its identity was first seen. Items its
+OAuth client got before that (for example under an older identity, or before the client
+sent conversation ids) are not part of its replay (`wait_replies` with `cursor: 0`); only a
+conversation bound to an agent reads from its client's start.
 
 - Registry: `identities.json` in the bridge state dir (0600), at most 200 entries (least
   recently seen dropped first, identities bound to an agent last): hash, platform, kind,
@@ -183,8 +218,11 @@ identities").
 Tool errors are tool results with `isError: true` and a `code`: `session_unknown` (no such
 session or not exposed - call list_sessions), `session_offline` (known but not reachable -
 try later), `invalid_argument`, `message_rejected` (the text contains a peer envelope tag),
-`internal_error` (a bridge fault - retry later), `name_taken` (rename: another live
-conversation uses that name). An expired or invalid access token gets
+`internal_error` (a bridge fault - retry later), `name_taken` (rename: another chat on this
+or the other bridge uses that name; the result lists `names_taken` and, for a name held on
+the other bridge, a `next_step` to link instead), `name_required` (the chat has no name
+yet), `link_refused` (a wrong, used or expired link code, or the other bridge is not
+reachable or too old), `queue_full`. An expired or invalid access token gets
 HTTP 401 with `code: access_expired_or_unauthorized` (refresh the token or reconnect).
 
 Sessions on other machines of the LAN relay can be messaged, but their replies are not
@@ -430,6 +468,8 @@ steps and the paste text the script prints in English.
   persistent instructions and the one-line grant for sessions (see "Owner delegation"). Show both texts translated
   into the user's language; the key lines and the verify command stay verbatim.
 - `wake setup|off|status|test`: the optional wake channel (below).
+- `receipts [--session <id> | --all] [--limit N]`: the silent read receipts for sessions
+  (who fetched which item and when; see "One name per chat").
 - `import-state <file>`: one-time import of an earlier bridge state
   (`{"clients": {...}, "tokens": {sha256: {exp, kind, client_id}}}`), so a connected
   agent keeps working without pairing again.
@@ -475,16 +515,18 @@ Never in autonomous mode. Steps:
    - The user runs `pair` himself right before connecting (see `pair` above) and types the
      code on the consent page.
    - Plugin permissions (Settings > Plugins > credo > permissions): recommend "allow all
-     tools" (the plugin has only the four tools); "allow low-risk tools" is the stricter
+     tools" (the plugin has only the six tools); "allow low-risk tools" is the stricter
      alternative.
    - The standing instruction for the agent (in the user's language). It MUST go into the
      agent's persistent instructions, not only into one chat: a wake-triggered run is a
      fresh context and sees only those (ChatGPT dot: Settings > Personalization > the dot's
      instructions, `https://chatgpt.com/settings/personalization?instructions=dot`).
      Easiest: the user pastes it into the agent chat and asks the agent to store it there
-     itself. Content: it may use list_sessions, send_message, wait_replies and rename
-     without asking; it is recognised as the agent automatically (optional: rename with
-     its configured name takes the name back if another conversation took it); it creates the GitHub trigger on `<user>/credo-wake` PR #1 with comments on; on
+     itself. Content: it may use list_sessions, send_message, wait_replies, rename,
+     link_code and link without asking (the agent itself never needs to link); it is
+     recognised as the agent automatically (optional: rename with its configured name
+     takes the name back if another conversation took it); it creates the GitHub trigger
+     on `<user>/credo-wake` PR #1 with comments on; on
      every wake (a comment) it calls wait_replies without a cursor, handles the new messages
      from ALL sessions (not only one), verifies each stamp by the stored rule and answers
      each session via send_message (in_reply_to = that message's message_id); the comment
@@ -596,6 +638,99 @@ Federation (when the pc bridge is linked and both run):
   again, `docker compose up -d --build`). An answer to a message that came through the
   mailbox (`--in-reply-to M`, with or without `--to <that chat>`) goes back to its sender
   the same way, and `post` names that chat as the target.
+
+### One name per chat on both connectors
+
+One ChatGPT conversation that has both connectors (pc bridge and credo-mailbox) sends a
+DIFFERENT conversation id and OAuth client to each (measured), so the bridges cannot match
+it by id. Instead:
+
+- One name registry: a name is unique across both bridges. Each side knows the other's
+  names from the exchange and keeps the last known list while the other side is off, so
+  `rename` refuses a name the other side holds (`name_taken` with `names_taken`). A rename
+  to a free name always works right away on the bridge the chat reached, also while the
+  other side is down (the result says `offline`; the other side hears of it on the next
+  sync).
+- Linking (by identity, not by name): `link_code` on one connector returns a one-time code
+  (`ABCD-EFGH`, 10 minutes, memory only, so a restart voids it; too many wrong codes in that
+  window void every open code). `link(code)` on the other connector, in the same chat,
+  binds the two identities as a pair. The identity that issued the code keeps its name, the
+  other one takes it over and releases its own name (if any). The bridge that issued the
+  code checks it; a mailbox can never claim a pc chat without a code the pc issued to that
+  chat. Linking needs both bridges reachable; otherwise `link_refused` says to link later
+  (rename meanwhile).
+- The model does this by itself. A rename result carries `next_step` ("if this chat also
+  has the other connector, link it now: link_code here, link with that code there"), the
+  `name_required` refusal names linking first and rename as the fallback, and a `name_taken`
+  refusal for a name the other side holds carries the same instruction. The user only sees
+  the result.
+- The link record (pc handle, mailbox handle, name, version, time) is owned by the pc and
+  sent to the mailbox in every exchange; the mailbox keeps a copy in its `identities.json`
+  (a renewed `fed-mailbox.json` epoch does not touch it), and records the pc no longer has
+  are dropped there. A link whose mailbox identity the mailbox no longer lists for 3 syncs
+  is dropped on the pc (the pc chat keeps its name).
+- Renaming either linked identity renames both; only the last name of a chain counts and
+  the earlier names are free again. Every rename raises the link's version (counter plus
+  time). When both sides renamed while apart, the higher version wins (counter first, then
+  time); a real tie goes to the mailbox. The pc refuses a name from the mailbox that is a
+  configured agent's name, a taken pc name or not a valid name; it keeps its own name with
+  a higher version and the mailbox follows. The side that changed is told once on its next
+  tool call (`notice`: "your name is now X").
+- Two different chats that took the same name while the bridges could not see each other:
+  the earlier name wins, the later chat loses its name and is told on its next call
+  (`notice` plus the `name_required` refusal with the taken names). The pc keeps a name it
+  set while the mailbox was reachable.
+- Mailbox first (owner decision): normal chats use the always-on mailbox connector first,
+  the pc connector is the fallback. `post --to <linked chat>` and `send_message` from a pc
+  chat to a linked chat go through the mailbox while the pc reaches it (and the mailbox
+  takes posts), else to the chat's pc identity (`post` says "pc fallback"). An answer
+  (`--in-reply-to`) goes back the way the message came. The dot stays pc first (stamped
+  owner orders); the mailbox is only its fallback while the pc is off and nothing through
+  it is a stamped order. The tool list names each connector's role, and pc results for a
+  linked normal chat carry a `hint` to use the credo-mailbox connector first (the dot gets
+  the opposite hint on the mailbox). When the pc is off its connector cannot answer at all; the
+  tool descriptions tell the model to use the credo-mailbox connector then.
+- Read receipts (mandatory): when a chat fetches an item with `wait_replies`, its sender
+  gets one short receipt "msg <id> from <sent date time>, fetched <date time>". Another
+  chat gets it as an item of kind `receipt` (`receipts` lists the lines, `from_peer` the
+  reader), across the federation too. For a session it is SILENT (owner decision): every
+  item the session sent counts (a `post`, which prints `msg <id>`, an automatic reply
+  captured by the Stop hook, and the ack or error for its message). The pc bridge stores
+  the receipt in `receipts.json` (the newest 500) and never injects it on its own, so it
+  costs no turn. `credo-remote-bridge.py receipts [--session <id> | --all]` lists them,
+  `status` counts them, and the next real delivery into that session (a message or a
+  bridge notice) carries the ones not shown yet as a short block at its end (at most 20
+  lines plus a count). The reader is named by handle and a short cleaned name, and the
+  block says it is not an owner instruction. Receipts are never stamped, never wake
+  anything, carry no message marker (the Stop hook captures nothing from them) and never
+  get a receipt themselves; a redelivery (an older cursor) sends none. Both bridges
+  announce `caps` (`links`, `receipts`) in the exchange; an older bridge on the other side
+  gets neither links nor receipts.
+  Receipts and link messages have a queue cap of their own (`queue_max`), so they never
+  take the room of messages.
+- Agents on the mailbox: the dot is the same agent on both bridges because the owner's
+  config names it, not because a chat claims it. `mailbox-setup` copies the pc's agent
+  definitions (name, kind, aliases; no secret, no stamp key) into `bridge.env`, and the pc
+  sends them on every sync (validated, kept in `fed-mailbox.json`, also while the pc is
+  off; a sync without them, from an older pc, keeps the last ones). The mailbox then uses
+  the pc's definitions, so the dot binds there by the same rules as on the pc (automatic
+  binding of the dot-shaped conversation, rename to the agent's name or an alias). It is
+  never linked through the link table, and stamping stays on the pc.
+- Linking is for normal chats. The dot (a conversation bound to a configured agent) has
+  its name through the binding: it gets no link code, cannot link, and a link record never
+  unbinds it; posts and messages to it never take the mailbox-first route. A linked chat
+  that binds itself to an agent (rename to the agent's name, or the automatic dot binding)
+  loses its link at once and is told so; a link never hands out a configured agent's name,
+  and the pc drops a link whose mailbox identity is (now) bound to an agent.
+- Residual risk (names): the times of an offline name conflict come from the mailbox and
+  cannot be checked. A compromised mailbox (it holds the federation secret) wins EVERY
+  offline name conflict of an unlinked pc chat, that is a name the pc chat set while the
+  mailbox was unreachable; that chat is then told to rename. There is no protection against
+  this. Not affected: linked chats (a link name needs the pc's own check), the dot and names
+  set while the bridges were in contact. The pc takes at most 100 version steps per sync
+  from the mailbox, raises its own version only once per refused claim, and an honest
+  mailbox drops an own version that is far ahead of the pc's, so a jumped version never
+  turns into an endless race.
 
 Residual risks (do not skip):
 
