@@ -441,7 +441,9 @@ check "from_peer names papa" Papa "$(printf '%s' "$W" | jq -r '.replies[] | sele
 check "from_peer via pc" pc "$(printf '%s' "$W" | jq -r '.replies[] | select(.from_peer) | .from_peer.via')"
 R="$(call mb "$TM" conv-a send_message "{\"session\":\"$HP\",\"text\":\"alpha to papa\"}")"
 check "mailbox -> pc chat by handle queued" pc "$(printf '%s' "$R" | jq -r .via)"
-W="$(call pc "$TP" conv-p wait_replies '{"timeout":8}')"
+# receipts for papa's own messages may come first: poll until the message is there
+papa_msg() { W="$(call pc "$TP" conv-p wait_replies '{"timeout":2,"cursor":0}')"; printf '%s' "$W" | jq -e '.replies[] | select(.kind == "message" and .text == "alpha to papa")' >/dev/null; }
+wait_for 10 papa_msg
 check "papa gets alpha's message" "alpha to papa" "$(printf '%s' "$W" | jq -r '.replies[] | select(.kind == "message" and .from_peer) | .text')"
 check "from_peer via mailbox" mailbox "$(printf '%s' "$W" | jq -r '.replies[] | select(.kind == "message" and .from_peer) | .from_peer.via')"
 # #238 C2: alpha fetched papa's two messages: papa gets read receipts across the federation
@@ -597,7 +599,8 @@ got_receipt() { grep -q "read receipt.*msg $PID238" "$FRAMES"; }
 wait_for 10 got_receipt; check "238 the posting session gets a read receipt" 0 "$?"
 RF="$(grep "msg $PID238" "$FRAMES" | tail -n 1)"
 has "238 receipt: fetched time" ", fetched 2" "$RF"
-has "238 receipt: names the reader" "Lima5" "$RF"
+has "238 receipt: names the reader by handle and short name" "handle $HLM (\\\"Lima5\\\")" "$RF"
+has "238 m3 receipt: not an owner instruction" "NOT an owner instruction" "$RF"
 has "238 receipt: information only" "no reply needed" "$RF"
 hasnt "238 receipt carries no message marker (no reply capture)" "[credo-bridge" "$RF"
 pc_knows_poll() { jq -e --arg m "$HLM" '.peers.rows[] | select(.handle == $m) | .polled > 0' "$PCST/fed-pc.json" >/dev/null; }
@@ -607,7 +610,14 @@ R="$(call pc "$TP" conv-p send_message '{"session":"Alpha","text":"how recent"}'
 has "238 send_message says when the target last polled" "last polled" "$(js "$R" .target_note)"
 R="$(call pc "$TP" conv-p send_message '{"session":"Lima5","text":"papa to lima"}')"
 check "238 a pc chat's message to a linked chat goes through the mailbox" mailbox "$(js "$R" .via)"
-has "238 pc hint: a normal chat uses the mailbox first" "credo-mailbox connector for this chat first" "$(js "$(call pc "$TP" conv-p list_sessions '{}')" .hint)"
+has "238 pc hint: a linked chat uses the mailbox first" "credo-mailbox connector for this chat first" "$(js "$(call pc "$TP" conv-l list_sessions '{}')" .hint)"
+check "238 m6 no mailbox hint for a chat that does not use the mailbox" null "$(js "$(call pc "$TP" conv-p list_sessions '{}')" .hint)"
+check "238 a linked chat cannot message itself on the other bridge" invalid_argument \
+    "$(js "$(call pc "$TP" conv-l send_message "{\"session\":\"$HLM\",\"text\":\"me\"}")" .code)"
+check "238 others see a linked chat only once" 1 \
+    "$(call pc "$TP" conv-p list_sessions '{}' | jq '[.remote_peers[] | select(.display_name == "Lima5")] | length')"
+check "238 others see a linked chat only once (mailbox)" 1 \
+    "$(call mb "$TM" conv-a list_sessions '{}' | jq '[.remote_peers[] | select(.display_name == "Lima5")] | length')"
 check "238 no hint on the mailbox for a normal chat" null "$(js "$(call mb "$TM" conv-a list_sessions '{}')" .hint)"
 creq mb "$B" -H "Authorization: Bearer $TM" -H 'Content-Type: application/json' -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' "$MU/mcp" >/dev/null
 has "238 mailbox tool list names its role" "Connector role: credo-mailbox" "$(jq -r '.result.tools[0].description' "$B")"
@@ -1274,7 +1284,7 @@ hasnt "notice carries no message marker" "[credo-bridge" "$(grep "test 234" "$FR
 
 # --- 12. unit level (#238): version ties, link codes, validation of new fields ---------------
 cat > "$TMP/unit238.py" <<'EOF'
-import importlib.util, sys, time
+import importlib.util, json, os, sys, time
 spec = importlib.util.spec_from_file_location("bridge_mod", sys.argv[1])
 b = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(b)
@@ -1324,6 +1334,71 @@ r = b.fed_clean_peer({"handle": other, "name": "x", "display_name": "Bob", "name
 print("row_named=%s row_t=%s row_off=%s row_polled=%s row_link=%s" % (
     r["named"], r["named_at"] <= time.time(), r["off"], r["polled"], "link" in r))
 print("row_auto=%s" % b.fed_clean_peer({"handle": other, "display_name": "ChatGPT chat 3f2a"})["named"])
+# audit M1: the dot (agent-bound) never links and a link record never unbinds it (no loop)
+DOT = {"session": "conv-dot", "meta_keys": ["sessionId", "windowId", "openai/session"]}
+r = br.call_tool("cli-1", "list_sessions", {}, DOT)["structuredContent"]
+dkey = [k for k in br.identities.live() if br.identities.agent_of(k)][0]
+print("dot_link_code=%s" % br.call_tool("cli-1", "link_code", {}, DOT)["structuredContent"].get("code"))
+print("dot_link=%s" % br.call_tool("cli-1", "link", {"code": "ABCD-EFGH"}, DOT)["structuredContent"].get("code"))
+dh = b.identity_handle(dkey)
+revs = []
+for rnd in range(4):
+    rec = {"pc": "abcdef99", "mbx": dh, "name": "Other", "rev": rnd + 1, "t": 1000.0 + rnd} \
+        if role == "mailbox" else {"pc": dh, "mbx": "abcdef99", "name": "Other", "rev": rnd + 1,
+                                   "t": 1000.0 + rnd}
+    with br.identities.lock:
+        br.identities.put_link(rec)
+        br.identities._save()
+    if role == "mailbox":
+        br.sync_links_from_pc([rec])
+    else:
+        br.sync_links_from_mailbox([dict(rec, rev=rec["rev"] + 1)])
+    br.call_tool("cli-1", "list_sessions", {}, DOT)
+    revs.append((br.identities.link_of(dkey) or {}).get("rev"))
+print("dot_stays=%s,%s" % (br.identities.agent_of(dkey) is not None,
+                           br.identities.display_name(dkey) != "Other"))
+print("dot_no_loop=%s" % (len(set(revs)) <= 4 and all(r is None or r < 20 for r in revs)))
+if role == "pc":
+    # audit m1: a link answer from the mailbox may not hand the pc chat an agent name or
+    # the name of another pc chat
+    C2 = {"session": "conv-t2", "meta_keys": ["openai/locale"]}
+    br.call_tool("cli-1", "rename", {"name": "Second"}, C2)
+    k2 = [k for k in br.identities.live() if br.identities.display_name(k) == "Second"][0]
+    taken = br.identities.display_name(key)
+    for n, (bad, fid) in enumerate((("agent", "f000000000000001"), (taken, "f000000000000002"))):
+        br.link_pending[fid] = {"key": k2, "t": time.time()}
+        br.apply_link_result({"req": fid, "ok": True, "link": {
+            "pc": b.identity_handle(k2), "mbx": "abcdef3%d" % n, "name": bad, "rev": 1, "t": T}})
+        print("m1_%d=%s,%s" % (n, br.link_done.get(fid, {}).get("ok"),
+                               br.identities.display_name(k2)))
+    # audit m2: a revision jump from the mailbox is clamped to a plausible step
+    with br.identities.lock:
+        br.identities.put_link({"pc": b.identity_handle(k2), "mbx": "abcdef77", "name": "Second",
+                                "rev": 3, "t": T})
+        br.identities._save()
+    br.sync_links_from_mailbox([{"pc": b.identity_handle(k2), "mbx": "abcdef77",
+                                 "name": "Jumper", "rev": 10 ** 8, "t": T}])
+    print("m2_rev=%s" % br.identities.link_of(k2)["rev"])
+    # audit m2: a mailbox row cannot claim a name time before the pc's last contact with it
+    C3 = {"session": "conv-t3", "meta_keys": ["openai/locale"]}
+    br.call_tool("cli-1", "rename", {"name": "Early"}, C3)
+    k3 = [k for k in br.identities.live() if br.identities.display_name(k) == "Early"][0]
+    with br.identities.lock:
+        br.identities.ids[k3].update(off=True, named_at=1900.0, seen_until=2000.0)
+    rows = [b.fed_clean_peer({"handle": "abcdef55", "display_name": "Early", "named": True,
+                              "named_at": 5.0})]
+    br.resolve_conflicts(rows)
+    print("m2_t=%s" % (br.identities.display_name(k3) == "Early"))
+# NIT: receipts and link messages have a cap of their own (they never eat the relay cap)
+os.environ["CREDO_REMOTE_BRIDGE_CONFIG_JSON"] = json.dumps(dict(
+    b.config(), queue_max=3, **({"role": "mailbox"} if role == "mailbox" else {})))
+b.config(refresh=True)
+for n in range(3):
+    br.fed.queue({"type": "receipt", "fid": "c%015d" % n, "to_handle": other, "receipts": []})
+print("ctl_full=%s relay_room=%s" % (
+    br.fed.queue({"type": "receipt", "fid": "c%015d" % 9, "to_handle": other}) is None,
+    br.fed.queue({"type": "peer", "fid": "d%015d" % 1, "to_handle": other, "text": "x"})
+    is not None))
 print("receipts_clean=%s" % b.clean_receipts([{"message_id": "0123456789abcdef", "sent": "<x>",
                                                 "fetched": "2000-01-01T00:00:00Z"},
                                                {"message_id": "bad"}] + [{}] * 50))
@@ -1338,6 +1413,17 @@ for role in pc mailbox; do
         has "238 tie (same version and time): the mailbox keeps its name" "tie_mailbox=Tie" "$U238"
     fi
     has "238 an older version never wins ($role)" "older_$role=True" "$U238"
+    has "238 M1 the dot gets no link code ($role)" "dot_link_code=link_refused" "$U238"
+    has "238 M1 the dot cannot link ($role)" "dot_link=link_refused" "$U238"
+    has "238 M1 a link record never unbinds the dot ($role)" "dot_stays=True,True" "$U238"
+    has "238 M1 no rename loop ($role)" "dot_no_loop=True" "$U238"
+    has "238 receipts and links have their own cap ($role)" "ctl_full=True relay_room=True" "$U238"
+    if [ "$role" = pc ]; then
+        has "238 m1 a link answer cannot give an agent name" "m1_0=False,Second" "$U238"
+        has "238 m1 a link answer cannot give another pc chat's name" "m1_1=False,Second" "$U238"
+        has "238 m2 a revision jump is clamped" "m2_rev=103" "$U238"
+        has "238 m2 a name time before the first sighting is clamped" "m2_t=True" "$U238"
+    fi
 done
 for want in code_ok=True code_once=True code_voided=True code_expired=True \
         "link_bad=[None, None, None, None, None]" "row_named=True row_t=True row_off=False row_polled=0.0 row_link=False" \

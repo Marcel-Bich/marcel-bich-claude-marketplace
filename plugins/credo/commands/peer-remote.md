@@ -508,8 +508,10 @@ Never in autonomous mode. Steps:
      instructions, `https://chatgpt.com/settings/personalization?instructions=dot`).
      Easiest: the user pastes it into the agent chat and asks the agent to store it there
      itself. Content: it may use list_sessions, send_message, wait_replies, rename,
-     link_code and link without asking; it is recognised as the agent automatically (optional: rename with
-     its configured name takes the name back if another conversation took it); it creates the GitHub trigger on `<user>/credo-wake` PR #1 with comments on; on
+     link_code and link without asking (the agent itself never needs to link); it is
+     recognised as the agent automatically (optional: rename with its configured name
+     takes the name back if another conversation took it); it creates the GitHub trigger
+     on `<user>/credo-wake` PR #1 with comments on; on
      every wake (a comment) it calls wait_replies without a cursor, handles the new messages
      from ALL sessions (not only one), verifies each stamp by the stored rule and answers
      each session via send_message (in_reply_to = that message's message_id); the comment
@@ -669,7 +671,7 @@ it by id. Instead:
   takes posts), else to the chat's pc identity (`post` says "pc fallback"). An answer
   (`--in-reply-to`) goes back the way the message came. The dot stays pc first (stamped
   owner orders); the mailbox is only its fallback while the pc is off and nothing through
-  it is a stamped order. The tool list names each connector's role, and pc results for a
+  it is a stamped order. The tool list names each connector's role, and pc results for a linked
   normal chat carry a `hint` to use the credo-mailbox connector first (the dot gets the
   opposite hint on the mailbox). When the pc is off its connector cannot answer at all; the
   tool descriptions tell the model to use the credo-mailbox connector then.
@@ -678,11 +680,24 @@ it by id. Instead:
   chat as an item of kind `receipt` (`receipts` lists the lines, `from_peer` the reader),
   across the federation too; a session that posted (`post` prints `msg <id>`) as a bridge
   notice in its peer envelope, at most one notice per session and minute (more lines are
-  bundled, at most 20 plus a count). Receipts are never stamped, never wake the agent, carry
-  no message marker (the Stop hook captures nothing from them) and never get a receipt
+  bundled, at most 20 plus a count). The notice names the reader by handle and a short
+  cleaned name and says it is not an owner instruction. Such a notice starts a turn in an
+  idle session (at most one a minute). Receipts are never stamped, never wake the remote
+  agent, carry no message marker (the Stop hook captures nothing from them) and never get a receipt
   themselves; a redelivery (an older cursor) sends none. Acks, errors and a session's
   automatic replies get no receipt. Both bridges announce `caps` (`links`, `receipts`) in
   the exchange; an older bridge on the other side gets neither links nor receipts.
+  Receipts and link messages have a queue cap of their own (`queue_max`), so they never
+  take the room of messages.
+- Linking is for normal chats. The dot (a conversation bound to a configured agent) has
+  its name through the binding: it gets no link code, cannot link, and a link record never
+  unbinds it; posts and messages to it never take the mailbox-first route.
+- Residual risk (names): the pc trusts the mailbox's version counter only up to 100 steps
+  per sync, and a mailbox name time before the pc's last contact with the mailbox counts as
+  that contact time. Beyond that a compromised mailbox (it holds the federation secret) can
+  still claim a slightly later time and so take the name of an unlinked pc chat that was
+  renamed while the mailbox was unreachable; that chat is then told to rename. Linked
+  chats, the dot and names set while the bridges were in contact are not affected.
 
 Residual risks (do not skip):
 

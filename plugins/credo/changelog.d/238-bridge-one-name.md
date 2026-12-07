@@ -16,10 +16,13 @@ bump: minor
 - The name is mandatory. A chat without a name gets only `rename` and `link`; every other
   tool answers `name_required` with the taken names, the chat's handle and the instruction
   to link first (rename as the fallback). The dot keeps working through its agent binding
+  and never links
 - Read receipts: a sender gets "msg <id> from <sent>, fetched <time>" when a chat fetches
   its message - another chat as a `receipt` item (also across the federation), a posting
-  session as a bridge notice (at most one per minute, bundled). Never stamped, no wake, no
-  message marker, no receipt for a receipt or a redelivery. `post` prints the message id
+  session as a bridge notice (at most one per minute, bundled; it names the reader by
+  handle and short name, is marked as not an owner instruction and starts a turn in an
+  idle session). Never stamped, never wakes the remote agent, no message marker, no
+  receipt for a receipt or a redelivery. `post` prints the message id
 - `post` and `send_message` say when the target chat last polled (`target_note`)
 - Mailbox first: posts and chat messages to a chat linked on both bridges go through the
   mailbox while the pc reaches it, else to the pc identity; the dot stays pc first. Tool

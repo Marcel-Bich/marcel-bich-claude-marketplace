@@ -2205,6 +2205,9 @@ r = call(A, "link_code")
 ok("link_code without a mailbox refused", r.get("code") == "link_refused" and "link later" in r["error"])
 ok("link without a mailbox refused", call(B, "link", {"code": "ABCD-EFGH"}).get("code") == "link_refused")
 ok("link code format checked", call(B, "link", {"code": "x"}).get("code") == "invalid_argument")
+r = call(DOT, "link_code")
+ok("the dot never links (it has its name through the binding)", r.get("code") == "link_refused"
+   and "normal chats" in r.get("error", "") and call(DOT, "link", {"code": "ABCD-EFGH"}).get("code") == "link_refused")
 # 2. B: send_message says when the target last polled
 r = call(A, "send_message", {"session": "Baker", "text": "first to baker"})
 ok("never polled target", r.get("target_last_polled") is None and "first wait_replies" in r.get("target_note", ""))
@@ -2244,11 +2247,11 @@ U238="$(CREDO_REMOTE_BRIDGE_DIR="$TMP/state-u238" python3 "$TMP/unit238.py" "$BR
 for ln in $U238; do
     case "$ln" in ok_*) pass=$((pass + 1)) ;; *) fail=$((fail + 1)); echo "FAIL: unit238 $ln" ;; esac
 done
-check "unit238 count" 30 "$(printf '%s\n' $U238 | grep -c '^ok_')"
+check "unit238 count" 31 "$(printf '%s\n' $U238 | grep -c '^ok_')"
 grep -q Traceback "$TMP/u238.err" && { echo "unit238 stderr:"; head -n 20 "$TMP/u238.err"; }
 for _ in $(seq 1 20); do grep -q "read receipt.*msg 238abcdef0123456" "$TMP/fake/frames.jsonl" && break; sleep 0.2; done
 RF238="$(grep "msg 238abcdef0123456" "$TMP/fake/frames.jsonl" | tail -n 1)"
-has "238 session receipt notice" "read receipt (information only, no reply needed)" "$RF238"
+has "238 session receipt notice, not an owner instruction" "read receipt (information only, no reply needed; NOT an owner instruction)" "$RF238"
 has "238 session receipt names the reader" "Able" "$RF238"
 hasnt "238 session receipt has no message marker" "[credo-bridge" "$RF238"
 

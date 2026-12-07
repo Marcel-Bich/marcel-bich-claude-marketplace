@@ -226,6 +226,8 @@ LINK_WAIT = 10               # seconds rename waits for the other bridge to conf
 LINK_FAIL_MAX = 10           # wrong link codes per LINK_CODE_TTL window; then every code is void
 LINK_CODES_MAX = 100         # open link codes kept (oldest dropped)
 LINK_MISS_MAX = 3            # syncs a link may look one-sided before it is dropped
+LINK_REV_STEP_MAX = 100      # pc: largest version step it takes from the mailbox per sync
+RCPT_LAST_KEEP = 500         # sessions whose last receipt notice time is remembered (1 day)
 NAMES_LIST_MAX = 100         # taken names listed in a refusal
 RECEIPT_LINES = 20           # read receipt lines per receipt item or session notice
 RECEIPT_EVERY = 60           # seconds: at most one receipt notice per session in this time
@@ -1337,6 +1339,16 @@ def clean_receipts(raw):
     return out
 
 
+def reader_label(reader):
+    """Who read a message, for a receipt notice into a session: the handle and a short
+    cleaned display name (like the #234 notice); the name comes from a chat and must not
+    read like the bridge's own words."""
+    h = reader.get("handle") if isinstance(reader, dict) else None
+    h = h if isinstance(h, str) and HANDLE_RE.match(h) else "unknown"
+    disp = notice_name(reader.get("display_name") if isinstance(reader, dict) else None)
+    return "handle %s%s" % (h, ' ("%s")' % disp if disp else "")
+
+
 def receipt_every():
     return max(0.0, envnum("CREDO_REMOTE_BRIDGE_RECEIPT_EVERY", float(RECEIPT_EVERY)))
 
@@ -2079,9 +2091,13 @@ class Identities(object):
                 e["name"] = name
             e["named_at"] = time.time()
             if offline:
+                # last contact with the other side: a name it set before that was visible
+                # here, so a conflict claim older than it is not plausible (#238 audit m2)
                 e["off"] = True
+                e["seen_until"] = time_field(offline) if not isinstance(offline, bool) else 0.0
             else:
                 e.pop("off", None)
+                e.pop("seen_until", None)
             e.pop("notice", None)
             h = identity_handle(key)
             for r in self.links:
@@ -2510,8 +2526,9 @@ TOOLS = [
                     "credo-mailbox); pass the code to link on the OTHER connector in this same "
                     "chat, and both become one chat with one name (the name of the connector "
                     "that issued the code). Do this by yourself, without asking the user, "
-                    "whenever this chat has both connectors. Works only while both bridges "
-                    "are reachable.",
+                    "whenever this chat has both connectors. For normal chats only: the "
+                    "dot (agent) has its name through its binding and never links. Works "
+                    "only while both bridges are reachable.",
      "inputSchema": {"type": "object", "properties": {}},
      "annotations": {"readOnlyHint": False, "destructiveHint": False, "openWorldHint": False,
                      "title": "Get a link code"}},
@@ -2520,7 +2537,8 @@ TOOLS = [
                     "credo-mailbox): pass the code link_code returned there. This chat then "
                     "takes over that name (its own name here, if any, is released); later "
                     "renames on either connector rename both. Works without a name of its "
-                    "own; only while both bridges are reachable.",
+                    "own; only while both bridges are reachable. For normal chats only (not "
+                    "the dot).",
      "inputSchema": {"type": "object", "properties": {
          "code": {"type": "string", "minLength": 9, "maxLength": 9}},
          "required": ["code"]},
@@ -2803,8 +2821,10 @@ class Bridge(object):
             out.append(p)
         mine = set(p["handle"] for p in out) | {who["handle"]}
         own = self.identities.partner(who["key"])   # this chat itself on the other bridge
+        # a linked chat is listed once (its identity here); its other identity is skipped
+        twins = set(p.get("linked_handle") for p in out if p.get("linked_handle"))
         out += [p for p in self.fed.peer_rows() if p["handle"] not in mine
-                and p["handle"] != own]
+                and p["handle"] != own and p["handle"] not in twins]
         return out
 
     def fed_peer(self, target):
@@ -2882,8 +2902,10 @@ class Bridge(object):
                                                                   self.other_connector()),
                     names_taken=self.taken_names(who["key"]))
         offline = self.fed.active() and not self.fed.reachable()
+        # offline carries the time of the last contact with the other side (or True)
         moved, err = self.identities.rename(who["key"], name, agent, self.identities.live(),
-                                            offline=offline)
+                                            offline=(self.fed.last_contact() or True)
+                                            if offline else False)
         if err:
             if "already used" in err:
                 return tool_error(ERR_NAME_TAKEN, err, names_taken=self.taken_names(who["key"]))
@@ -2908,7 +2930,8 @@ class Bridge(object):
         if offline:
             res["offline"] = ("%s is not reachable: the name counts here now and %s hears of "
                               "it on the next sync" % (self.other_side(), self.other_side()))
-        elif self.fed.active() and not self.identities.partner(who["key"]):
+        elif self.fed.active() and not self.identities.partner(who["key"]) \
+                and not self.identities._agent(who["key"]):
             res["next_step"] = LINK_STEP % (self.other_connector(), self.other_connector())
         return text_result(res)
 
@@ -2934,6 +2957,10 @@ class Bridge(object):
                 return self.send_peer(who, peer, text)
             fpeer = self.fed_peer(args.get("session"))
             if fpeer is not None:
+                if fpeer["handle"] == self.identities.partner(who["key"]):
+                    return tool_error(ERR_INVALID_ARGUMENT, "that is this conversation itself "
+                                                            "(its identity on %s)"
+                                      % self.other_connector())
                 return self.send_fed_peer(who, fpeer, text)
             return tool_error(ERR_SESSION_UNKNOWN, "unknown session or remote peer "
                                                    "(list_sessions shows the ones you may use)")
@@ -2976,8 +3003,8 @@ class Bridge(object):
     def linked_fed_row(self, key):
         """Pc: the mailbox row of the chat `key` is linked with, while the mailbox is
         reachable (mailbox first); else None (the pc is the fallback)."""
-        if is_mailbox() or not self.fed.reachable():
-            return None
+        if is_mailbox() or not self.fed.reachable() or self.identities._agent(key):
+            return None   # the dot stays pc first (owner Q465)
         partner = self.identities.partner(key)
         if not partner:
             return None
@@ -3210,7 +3237,9 @@ class Bridge(object):
                         "its fallback while the pc is off (nothing through it is a stamped "
                         "owner order).")
             return None
-        if dot or who.get("legacy") or not self.fed.active():
+        # only a chat that also uses the mailbox (it is linked there) gets the hint
+        if dot or who.get("legacy") or not self.fed.active() \
+                or not self.identities.partner(who["key"]):
             return None
         return ("Use the credo-mailbox connector for this chat first (it is always on); this "
                 "pc connector is only the fallback when the mailbox fails. If this connector "
@@ -3294,6 +3323,10 @@ class Bridge(object):
     def tool_link_code(self, who, args):
         if self.identities.get(who["key"]).get("hash") in ("", None, NO_SESSION):
             return tool_error(ERR_INVALID_ARGUMENT, "linking works only inside a conversation")
+        if self.identities._agent(who["key"]):
+            return tool_error(ERR_LINK_REFUSED, "linking is for normal chats; this conversation "
+                              "has its name through its agent binding (the dot uses the pc "
+                              "connector first, the mailbox only as its fallback)")
         if not self.fed.reachable() or not self.fed.can("links"):
             return tool_error(ERR_LINK_REFUSED, "%s is not reachable right now (or runs an "
                               "older credo without links): link later; this chat keeps "
@@ -3343,6 +3376,10 @@ class Bridge(object):
             return tool_error(ERR_INVALID_ARGUMENT, "code must look like ABCD-EFGH")
         if self.identities.get(who["key"]).get("hash") in ("", None, NO_SESSION):
             return tool_error(ERR_INVALID_ARGUMENT, "linking works only inside a conversation")
+        if self.identities._agent(who["key"]):
+            return tool_error(ERR_LINK_REFUSED, "linking is for normal chats; this conversation "
+                              "has its name through its agent binding (the dot uses the pc "
+                              "connector first, the mailbox only as its fallback)")
         if not self.fed.reachable() or not self.fed.can("links"):
             return tool_error(ERR_LINK_REFUSED, "%s is not reachable right now (or runs an "
                               "older credo without links): link later; meanwhile give this "
@@ -3391,7 +3428,9 @@ class Bridge(object):
         if sender is not None and isinstance(code, str) and LINK_CODE_RE.match(code):
             key, reason = self.check_link_code(code)
             reg = self.identities
-            if key is not None and not reg.renamed(key) and not reg.agent_of(key):
+            if key is not None and reg._agent(key):
+                key, reason = None, "an agent-bound conversation (the dot) does not link"
+            if key is not None and not reg.renamed(key):
                 key, reason = None, "the chat that issued the code has no name"
             if key is not None:
                 with reg.lock:
@@ -3429,11 +3468,17 @@ class Bridge(object):
         reg = self.identities
         if ok and (rec is None or rec[link_side()] != identity_handle(key) or not rec["name"]):
             ok, reason = False, "invalid link answer"
+        if ok and reg._agent(key):
+            ok, reason = False, "an agent-bound conversation (the dot) does not link"
+        if ok and not is_mailbox():
+            err = self.adopt_error(key, rec["name"])
+            if err:
+                ok, reason = False, err
+                audit("link_name_refused", identity=identity_handle(key), reason=err)
         if ok:
             with reg.lock:
                 self.release_name(rec["name"], key)
                 reg.put_link(rec)
-                self.unbind_for_link(key)
                 reg.set_name(key, rec["name"])
                 e = reg.ids.get(key) or {}
                 e["named_at"] = rec["t"]
@@ -3447,16 +3492,6 @@ class Bridge(object):
             self.link_cond.notify_all()
         self.names_changed()
         return True
-
-    def unbind_for_link(self, key):
-        """(registry lock held) On the mailbox a linked chat's name comes from the link, so
-        an agent binding there would hide it; on the pc a binding (the dot) stays."""
-        reg = self.identities
-        if is_mailbox():
-            a = reg.agent_of(key)
-            if a:
-                reg.bindings.pop(a, None)
-                reg.ids[key].pop("agent", None)
 
     def release_name(self, name, key, why=None):
         """(registry lock held) Other local chats holding `name` lose it (told on their next
@@ -3529,8 +3564,10 @@ class Bridge(object):
         e = reg.ids.get(key)
         if e is None:
             return False
+        if reg._agent(key):
+            return False   # the dot keeps its agent binding and name; it never links
         cur = reg.display_name(key) if reg.renamed(key) else ""
-        if rec["name"] == cur and (not is_mailbox() or not reg.agent_of(key)):
+        if rec["name"] == cur:
             return False
         if not rec["name"]:
             reg.set_name(key, "", "your name %s was released (a conflict on the other "
@@ -3538,7 +3575,6 @@ class Bridge(object):
                          % cur if cur else None)
             return True
         self.release_name(rec["name"], key)
-        self.unbind_for_link(key)
         reg.set_name(key, rec["name"], "your name is now %s (set on the other connector)"
                      % rec["name"] if cur and cur != rec["name"] else None)
         e["named_at"] = rec["t"]
@@ -3560,8 +3596,10 @@ class Bridge(object):
                 if p is None or (r["rev"], r["t"]) < (p["rev"], p["t"]) or r["name"] == p["name"]:
                     continue
                 k = reg.key_of(p["pc"])
-                if k is None:
+                if k is None or reg._agent(k):
                     continue
+                # a forged jump of the version from the mailbox counts as one plausible step
+                r = dict(r, rev=min(r["rev"], p["rev"] + LINK_REV_STEP_MAX))
                 err = self.adopt_error(k, r["name"])
                 if err:
                     p["rev"], p["t"] = max(p["rev"], r["rev"]) + 1, time.time()
@@ -3579,9 +3617,10 @@ class Bridge(object):
     def resolve_conflicts(self, rows):
         """A name held here and by another chat on the other bridge (both named while the
         sides could not see each other): the earlier name wins, but the pc keeps a name it
-        set while the mailbox was reachable (a mailbox cannot claim an older time to take
-        it); a tie goes to the mailbox. The losing chat here loses the name and is told on
-        its next call."""
+        set while the mailbox was reachable, and a mailbox name time before the pc's last
+        contact with the mailbox counts as that contact time (a mailbox cannot claim an
+        older time to take it); a tie goes to the mailbox. The losing chat here loses the
+        name and is told on its next call."""
         reg = self.identities
         changed = False
         with reg.lock:
@@ -3597,11 +3636,12 @@ class Bridge(object):
                 r = by.get(reg.display_name(k).casefold())
                 if r is None or r["handle"] == reg.partner(k):
                     continue
-                if is_mailbox():
-                    pc_off, pc_t, mb_t = r.get("off"), r.get("named_at", 0), e.get("named_at", 0)
-                else:
-                    pc_off, pc_t, mb_t = e.get("off"), e.get("named_at", 0), r.get("named_at", 0)
-                pc_wins = not pc_off or pc_t < mb_t
+                pc, mb = (r, e) if is_mailbox() else (e, r)
+                # a mailbox name time before the pc's last contact with it is not plausible
+                # (the pc would have seen that name): it counts as that contact time. Both
+                # sides compute this from the same values, so they agree on the winner.
+                mb_t = max(mb.get("named_at") or 0, pc.get("seen_until") or 0)
+                pc_wins = not pc.get("off") or (pc.get("named_at") or 0) < mb_t
                 if pc_wins != is_mailbox():
                     continue
                 name = reg.display_name(k)
@@ -3663,7 +3703,7 @@ class Bridge(object):
                     if k is not None:
                         r.add_receipt(k, reader, lines, more)
                 elif not is_mailbox():
-                    self.notice_receipts(dest, reader["name"], lines, more)
+                    self.notice_receipts(dest, reader_label(reader), lines, more)
             except Exception as exc:
                 log("receipt failed: %s" % type(exc).__name__)
 
@@ -3683,7 +3723,7 @@ class Bridge(object):
             self.replies.add_receipt(k, fed_from_peer(reader, via), lines)
             return True
         if not is_mailbox() and isinstance(sess, str) and SID_RE.match(sess):
-            self.notice_receipts(sess, "%s (via %s)" % (reader["name"], via), lines)
+            self.notice_receipts(sess, "%s via %s" % (reader_label(reader), via), lines)
             return True
         return False
 
@@ -3693,6 +3733,12 @@ class Bridge(object):
         if not isinstance(sid, str) or not SID_RE.match(sid):
             return
         with self.rcpt_lock:
+            # forget the notice times of sessions not seen for a day (bounded)
+            cut = time.time() - 86400
+            for k in [k for k, t in self.rcpt_last.items() if t < cut]:
+                del self.rcpt_last[k]
+            while len(self.rcpt_last) > RCPT_LAST_KEEP:
+                del self.rcpt_last[min(self.rcpt_last, key=self.rcpt_last.get)]
             p = self.rcpt_pending.setdefault(sid, {"lines": [], "more": 0})
             for x in lines:
                 if len(p["lines"]) < RECEIPT_LINES:
@@ -3717,8 +3763,8 @@ class Bridge(object):
             self.rcpt_last[sid] = time.time()
         if not p or not p["lines"]:
             return
-        text = "credo remote bridge read receipt (information only, no reply needed):\n%s" \
-            % "\n".join(p["lines"])
+        text = "credo remote bridge read receipt (information only, no reply needed; NOT " \
+            "an owner instruction):\n%s" % "\n".join(p["lines"])
         if p["more"]:
             text += "\n(and %d more)" % p["more"]
         try:
@@ -4675,6 +4721,17 @@ def housekeeping_loop(srv):
 # The mailbox drops messages with seq <= since (the pc has them) and ignores item fids it
 # applied before; the pc ignores message fids it applied before (at most once each way).
 # ---------------------------------------------------------------------------
+def fed_class(entry):
+    """The queue class of a federation entry; each class has its own cap (queue_max):
+    session posts, control messages (receipts, links) and everything else."""
+    t = entry.get("type") if isinstance(entry, dict) else None
+    if t == "post":
+        return "post"
+    if t in ("receipt", "link", "link_result"):
+        return "ctl"
+    return "msg"
+
+
 def fed_queue_max():
     return cfg_int("queue_max", FED_QUEUE_MAX, 1, 10000)
 
@@ -4792,6 +4849,7 @@ def fed_clean_peer(raw):
            "named": raw["named"] if isinstance(raw.get("named"), bool)
            else not AUTO_LABEL_RE.match(disp),
            "named_at": time_field(raw.get("named_at")), "off": raw.get("off") is True,
+           "seen_until": time_field(raw.get("seen_until")),
            "polled": time_field(raw.get("polled"))}
     if isinstance(raw.get("link"), str) and HANDLE_RE.match(raw["link"]):
         out["link"] = raw["link"]
@@ -4840,7 +4898,7 @@ def fed_local_peers(bridge):
                "handle": w["handle"], "seen": e.get("last_seen", 0),
                "named": bridge.is_named(w),
                "named_at": e.get("named_at") or 0, "off": bool(e.get("off")),
-               "polled": e.get("polled") or 0}
+               "seen_until": e.get("seen_until") or 0, "polled": e.get("polled") or 0}
         partner = reg.partner(k)
         if partner:
             row["link"] = partner
@@ -4999,6 +5057,10 @@ class MailboxFed(object):
         """A pc has synced with this mailbox at some time."""
         return self.last_sync > 0
 
+    def last_contact(self):
+        with self.cond:
+            return self.last_sync
+
     def can(self, cap):
         return cap in self.pc_caps
 
@@ -5031,9 +5093,11 @@ class MailboxFed(object):
         return [fed_peer_out(p, "pc") for p in snap.get("rows") or []]
 
     def queue(self, entry):
-        """Store one message for the pc; None when the queue is full."""
+        """Store one message for the pc; None when the queue is full. Receipts and link
+        messages have a cap of their own (#238), so they never take the messages' room."""
+        cls = fed_class(entry)
         with self.cond:
-            if len(self.outbox) >= fed_queue_max():
+            if sum(1 for e in self.outbox if fed_class(e) == cls) >= fed_queue_max():
                 return None
             self.seq += 1
             entry = dict(entry, seq=self.seq, t=time.time())
@@ -5310,6 +5374,10 @@ class PcFed(object):
             "url": self.url, "posts": self.posts, "mailbox_posts": self.mb_posts,
             "mailbox_caps": self.mb_caps})
 
+    def last_contact(self):
+        with self.lock:
+            return self.last_ok
+
     # #238 ---------------------------------------------------------------------------
     def reachable(self):
         """Linked and the last sync went through recently."""
@@ -5366,12 +5434,12 @@ class PcFed(object):
     def queue(self, entry, post_fid=None):
         """Store one item for the mailbox; None when its queue is full. Session posts and
         chat-to-chat relays have a cap of queue_max each, so posts held back for an older
-        mailbox never block the relays. post_fid: the post's outcome "queued" is recorded
-        under the same lock, before any sync can deliver it."""
-        post = entry.get("type") == "post"
+        mailbox never block the relays; receipts and link messages (#238) have their own
+        cap too. post_fid: the post's outcome "queued" is recorded under the same lock,
+        before any sync can deliver it."""
+        cls = fed_class(entry)
         with self.lock:
-            if sum(1 for e in self.outbox if (e.get("type") == "post") == post) \
-                    >= fed_queue_max():
+            if sum(1 for e in self.outbox if fed_class(e) == cls) >= fed_queue_max():
                 return None
             entry = dict(entry, t=time.time())
             self.outbox.append(entry)
@@ -6701,8 +6769,8 @@ def linked_pair(target):
                 kk = reg.key_of(r["pc"])
                 if kk is not None and kk not in keys:
                     keys.append(kk)
-    if len(keys) != 1:
-        return None
+    if len(keys) != 1 or reg.agent_of(keys[0]):
+        return None   # the dot stays pc first (owner Q465)
     partner = reg.partner(keys[0])
     if not partner or partner not in rows:
         return None
