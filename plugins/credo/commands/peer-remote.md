@@ -484,16 +484,17 @@ steps and the paste text the script prints in English.
   only a tailnet address: then the probe would go over the tailnet and prove nothing).
 - `start` / `stop`: switch the bridge on (enabled marker, certificate, server, Funnel) or
   off. While on, every Claude Code session start keeps it running (SessionStart hook,
-  `ensure`), also after plugin updates. `start` (and `status`) also run the MTU check: the
+  `ensure`), also after plugin updates. `start` (and `status`) also run the MTU check. The
   default-route interface (from `/proc/net/route`, else `eth0`) must have room for the
   `tailscale0` MTU plus about 80 bytes of WireGuard/UDP overhead, or full-size packets over
   Funnel are lost (ChatGPT sees `-32603`, see "Troubleshooting"). When it is too small, one
-  `mtu: WARNING` line and the fix lines follow; under WSL2 (kernel release contains
+  `mtu: WARNING` line and the fix lines follow. Under WSL2 (kernel release contains
   "microsoft") the fix is `sudo ip link set dev eth0 mtu 1500` now and a `[boot]`
   `command="ip link set dev eth0 mtu 1500"` line in `/etc/wsl.conf` for good (the printed
-  command adds it to an existing `[boot]` section or appends a new one). The check only
-  warns: it never runs sudo and never edits a system file, and the bridge starts anyway.
-  Unknown MTUs (no `tailscale0`, for example Tailscale running on the Windows side) give no
+  command adds it to a plain single `[boot]` section or appends a new one; for an existing
+  `command=` it shows the extended line, for other spellings it asks for a manual edit).
+  The check only warns and the bridge starts anyway. It never runs sudo and never edits a
+  system file. Unknown MTUs (no `tailscale0`, for example Tailscale running on the Windows side) give no
   verdict and no line. Not in the mailbox role.
 - `pair`: NOT run by the agent. Tell the user to run it himself in his own terminal (in
   Claude Code: `! python3 "<plugin>/scripts/credo-remote-bridge.py" pair` with the real
@@ -938,8 +939,8 @@ Fixes (one is enough):
 - Raise the outer interface's MTU to the host adapter's (usually 1500), for example
   `sudo ip link set dev eth0 mtu 1500`. Under WSL2 this is reset on every WSL start; make
   it persistent with a `[boot]` section in `/etc/wsl.conf` holding
-  `command="ip link set dev eth0 mtu 1500"` (only one `command=` per section: extend an
-  existing one instead), effective after `wsl --shutdown`. 1500 assumes the Windows adapter
+  `command="ip link set dev eth0 mtu 1500"` (only one `command=` per section, so extend an
+  existing one inside its quotes instead), effective after `wsl --shutdown`. 1500 assumes the Windows adapter
   allows it (PowerShell: `Get-NetIPInterface -AddressFamily IPv4 | Select
   InterfaceAlias,NlMtu`); if a VPN breaks afterwards, remove that line again.
 - Lower the Tailscale MTU so the outer packet fits. Start `tailscaled` with

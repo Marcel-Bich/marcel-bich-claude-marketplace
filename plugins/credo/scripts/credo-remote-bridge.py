@@ -3017,35 +3017,61 @@ def is_wsl():
     try:
         with open(path) as fh:
             return "microsoft" in fh.read().lower()
-    except OSError:
+    except (OSError, UnicodeDecodeError, ValueError):
         return False
 
 
-def wsl_conf_state(ifc):
-    """How /etc/wsl.conf (CREDO_REMOTE_BRIDGE_WSL_CONF for tests) stands for the fix:
-    "fixed" (already sets the MTU of `ifc`), "command" ([boot] has a command= line),
-    "boot" ([boot] without command=) or "none" (no file or no [boot] section)."""
+WSL_BOOT_CANON = re.compile(r"\[boot\]\s*\Z")    # what the printed sed matches
+
+
+def wsl_conf_state(ifc, need):
+    """How /etc/wsl.conf (CREDO_REMOTE_BRIDGE_WSL_CONF for tests) stands for the fix, as
+    (state, command value): "fixed" (a [boot] line already sets the MTU of `ifc` to at
+    least `need`), "command" ([boot] has a command= line; its value is returned),
+    "boot" (exactly one [boot] section, written exactly `[boot]`, without command=: the
+    printed sed matches it and inserts once), "manual" (other spellings or more than one
+    [boot] section) or "none" (no file or no [boot] section)."""
     path = os.environ.get("CREDO_REMOTE_BRIDGE_WSL_CONF") or "/etc/wsl.conf"
     try:
         with open(path) as fh:
             text = fh.read()
-    except (OSError, UnicodeDecodeError):
-        return "none"
-    if re.search(r"^[^#;\n]*ip link set (dev )?%s mtu " % re.escape(ifc), text, re.M):
-        return "fixed"
-    section, state = "", "none"
+    except (OSError, UnicodeDecodeError, ValueError):
+        return "none", ""
+    mtu_re = re.compile(r"ip link set (?:dev )?%s mtu (\d+)" % re.escape(ifc))
+    section, boots, canon, command = "", 0, True, None
     for raw in text.splitlines():
         ln = raw.strip()
         if not ln or ln[0] in "#;":
             continue
         if ln.startswith("[") and "]" in ln:
             section = ln[1:ln.index("]")].strip().lower()
-            if section == "boot" and state == "none":
-                state = "boot"
+            if section == "boot":
+                boots += 1
+                canon = canon and bool(WSL_BOOT_CANON.match(raw))
             continue
-        if section == "boot" and ln.split("=", 1)[0].strip().lower() == "command":
-            state = "command"
-    return state
+        if section != "boot":
+            continue
+        if any(int(m) >= need for m in mtu_re.findall(ln)):
+            return "fixed", ""
+        if ln.split("=", 1)[0].strip().lower() == "command" and "=" in ln:
+            command = ln.split("=", 1)[1].strip()
+    if command is not None:
+        return "command", command
+    if not boots:
+        return "none", ""
+    return ("boot" if boots == 1 and canon else "manual"), ""
+
+
+def extended_command(value, ifc, target):
+    """The [boot] command= line with the MTU fix added inside its quotes (or an existing
+    `ip link set ... mtu N` for `ifc` raised to `target`)."""
+    v = value.strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+        v = v[1:-1].strip()
+    fix = "ip link set dev %s mtu %d" % (ifc, target)
+    mtu_re = re.compile(r"ip link set (?:dev )?%s mtu \d+" % re.escape(ifc))
+    v = mtu_re.sub(fix, v) if mtu_re.search(v) else ("%s; %s" % (v, fix) if v else fix)
+    return 'command="%s"' % v
 
 
 def mtu_check_lines():
@@ -3059,28 +3085,37 @@ def mtu_check_lines():
     out = ["mtu:       WARNING - %s MTU %d is below tailscale0 MTU %d + %d (WireGuard/UDP "
            "overhead): full-size packets over Funnel can be lost (ChatGPT sees -32603)"
            % (ifc, outer, inner, MTU_OVERHEAD)]
+    target = max(need, MTU_FIX)
     if not is_wsl():
-        out.append("  fix:      raise the MTU of %s to at least %d if the network allows it (test: "
-                   "sudo ip link set dev %s mtu %d; persist it in the network config); see "
-                   "peer-remote.md Troubleshooting (MTU)" % (ifc, need, ifc, max(need, MTU_FIX)))
+        out.append("  fix:      raise the MTU of %s to %d (at least %d) if the network allows it "
+                   "(test: sudo ip link set dev %s mtu %d; persist it in the network config); see "
+                   "peer-remote.md Troubleshooting (MTU)" % (ifc, target, need, ifc, target))
         return out
-    cmd = "ip link set dev %s mtu %d" % (ifc, MTU_FIX)
+    cmd = "ip link set dev %s mtu %d" % (ifc, target)
     out.append("  fix now:  sudo %s   (WSL2; lasts until WSL restarts)" % cmd)
-    state = wsl_conf_state(ifc)
+    state, value = wsl_conf_state(ifc, need)
     if state == "fixed":
         out.append("  persist:  /etc/wsl.conf already sets it; it applies after a WSL restart "
                    "(PowerShell: wsl --shutdown)")
     elif state == "command":
-        out.append("  persist:  the [boot] section of /etc/wsl.conf already has a command= line; "
-                   "extend it (sudo) so it also runs the fix, e.g. append \"; %s\"" % cmd)
+        has_fix = re.search(r"ip link set (?:dev )?%s mtu \d+" % re.escape(ifc), value)
+        how = ("raise the MTU it sets for %s to %d" % (ifc, target) if has_fix
+               else "add \"; %s\" inside its quotes" % cmd)
+        out.append("  persist:  the [boot] section of /etc/wsl.conf already has a command= line "
+                   "(only one is allowed); %s (sudoedit /etc/wsl.conf), so it reads %s"
+                   % (how, extended_command(value, ifc, target)))
     elif state == "boot":
-        out.append("  persist:  sudo sed -i '/^\\[boot\\]/a command=\"%s\"' /etc/wsl.conf" % cmd)
+        out.append("  persist:  sudo sed -i '/^\\[boot\\][[:space:]]*$/a command=\"%s\"' "
+                   "/etc/wsl.conf" % cmd)
+    elif state == "manual":
+        out.append("  persist:  add the line command=\"%s\" to the [boot] section of /etc/wsl.conf "
+                   "(sudoedit /etc/wsl.conf; keep one [boot] section)" % cmd)
     else:
         out.append("  persist:  printf '\\n[boot]\\ncommand=\"%s\"\\n' | sudo tee -a /etc/wsl.conf"
                    % cmd)
     out.append("  note:     %d assumes the Windows adapter allows it (PowerShell: "
                "Get-NetIPInterface -AddressFamily IPv4 | Select InterfaceAlias,NlMtu); if a VPN "
-               "breaks afterwards, remove that wsl.conf line again" % MTU_FIX)
+               "breaks afterwards, remove that wsl.conf line again" % target)
     return out
 
 

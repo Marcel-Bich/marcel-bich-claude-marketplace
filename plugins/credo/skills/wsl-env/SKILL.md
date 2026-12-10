@@ -153,13 +153,13 @@ reported (no delete risk) and goes to the user like any other.
 
 WSL2 often gives `eth0` a smaller MTU (for example 1280) than the Windows adapter behind it
 (1500). With Tailscale inside WSL (`tailscale0` 1280) the encrypted outer packet is about 80
-bytes larger than `eth0` allows: small packets pass, full-size ones are lost silently, so
+bytes larger than `eth0` allows. Small packets pass, full-size ones are lost silently, so
 TLS over Funnel stalls (ChatGPT sees `-32603`) while pings and the tailnet look fine. Check
 `cat /sys/class/net/eth0/mtu /sys/class/net/tailscale0/mtu` (the credo remote bridge does it
-at `start` and in `status` and prints an `mtu: WARNING` with the fix). Fix (the user runs it,
-it needs sudo): `sudo ip link set dev eth0 mtu 1500` now, and for good a `[boot]` section in
-`/etc/wsl.conf` with `command="ip link set dev eth0 mtu 1500"` (extend an existing
-`command=`), effective after `wsl --shutdown`. 1500 assumes the Windows adapter allows it
+at `start` and in `status` and prints an `mtu: WARNING` with the fix). The user runs the fix
+himself (it needs sudo), `sudo ip link set dev eth0 mtu 1500` now, and for good a `[boot]`
+section in `/etc/wsl.conf` with `command="ip link set dev eth0 mtu 1500"` (extend an
+existing `command=` inside its quotes), effective after `wsl --shutdown`. 1500 assumes the Windows adapter allows it
 (`Get-NetIPInterface -AddressFamily IPv4 | Select InterfaceAlias,NlMtu` via `powershell.exe`);
 if a VPN breaks afterwards, remove the line again.
 

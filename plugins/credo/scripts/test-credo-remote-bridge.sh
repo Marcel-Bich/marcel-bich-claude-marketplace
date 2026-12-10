@@ -735,7 +735,7 @@ BADMTU() { CREDO_REMOTE_BRIDGE_SYS_NET="$TMP/sysnet-bad" CREDO_REMOTE_BRIDGE_OSR
 ST244="$(BADMTU python3 "$BRIDGE" status)"
 has "244 status: MTU warning" "mtu:       WARNING - eth0 MTU 1280 is below tailscale0 MTU 1280 + 80" "$ST244"
 has "244 status: immediate fix" "  fix now:  sudo ip link set dev eth0 mtu 1500" "$ST244"
-has "244 status: persistent fix" "sudo sed -i '/^\[boot\]/a command=\"ip link set dev eth0 mtu 1500\"' /etc/wsl.conf" "$ST244"
+has "244 status: persistent fix" "sudo sed -i '/^\[boot\][[:space:]]*\$/a command=\"ip link set dev eth0 mtu 1500\"' /etc/wsl.conf" "$ST244"
 check "244 status: wsl.conf untouched" "$(printf '[boot]\nsystemd=true')" "$(cat "$TMP/wsl-boot.conf")"
 INFO="$(python3 "$BRIDGE" info)"
 has "info form values" "OIDC off" "$INFO"
@@ -1016,7 +1016,12 @@ ok("244 non-wsl warning line", G[0] == "mtu:       WARNING - eth0 MTU 1280 is be
    "1280 + 80 (WireGuard/UDP overhead): full-size packets over Funnel can be lost "
    "(ChatGPT sees -32603)")
 ok("244 non-wsl generic hint, no wsl.conf", "wsl.conf" not in "\n".join(G)
-   and any("raise the MTU of eth0" in x for x in G) and any("1360" in x for x in G))
+   and "  fix:      raise the MTU of eth0 to 1500 (at least 1360) if the network allows it "
+   "(test: sudo ip link set dev eth0 mtu 1500; " in G[1])
+open(os.path.join(d, "osr-junk"), "wb").write(b"\xff\xfe\x80")
+os.environ["CREDO_REMOTE_BRIDGE_OSRELEASE"] = os.path.join(d, "osr-junk")
+ok("244 undecodable osrelease is not wsl", rb.is_wsl() is False)
+os.environ["CREDO_REMOTE_BRIDGE_OSRELEASE"] = os.path.join(d, "osr-linux")
 os.environ["CREDO_REMOTE_BRIDGE_OSRELEASE"] = wfile("osr-wsl2", "5.15.0-microsoft-standard-WSL2\n")
 W = rb.mtu_check_lines()
 WS = "\n".join(W)
@@ -1029,16 +1034,50 @@ ok("244 wsl: honest note about a VPN", "VPN" in WS and "remove" in WS)
 ok("244 every line after the first is indented", all(x.startswith("  ") for x in W[1:]))
 os.environ["CREDO_REMOTE_BRIDGE_WSL_CONF"] = wfile("wsl-boot.conf", "[network]\nhostname = box-1\n\n[boot]\nsystemd=true\n")
 WS = "\n".join(rb.mtu_check_lines())
-ok("244 wsl: [boot] exists -> sed line", "sudo sed -i '/^\\[boot\\]/a command=\"ip link set dev eth0 "
-   "mtu 1500\"' /etc/wsl.conf" in WS and "tee -a" not in WS)
+SED244 = "sudo sed -i '/^\\[boot\\][[:space:]]*$/a command=\"ip link set dev eth0 mtu 1500\"' /etc/wsl.conf"
+ok("244 wsl: [boot] exists -> sed line", SED244 in WS and "tee -a" not in WS)
+import shlex, subprocess
+def run_fix(line, conf_text, name):
+    """Run a printed persist command on a scratch copy (sudo dropped, path swapped)."""
+    p = wfile(name, conf_text)
+    cmd = line.split("persist:  ", 1)[1].replace("sudo ", "").replace("/etc/wsl.conf", shlex.quote(p))
+    subprocess.run(["bash", "-c", cmd], check=True, stdout=subprocess.DEVNULL)
+    return open(p).read()
+PL = [x for x in rb.mtu_check_lines() if "persist:" in x][0]
+ok("244 sed on a scratch copy inserts once after [boot]", run_fix(PL, "[network]\nhostname = box-1\n\n[boot]\nsystemd=true\n",
+   "scratch-sed.conf") == "[network]\nhostname = box-1\n\n[boot]\ncommand=\"ip link set dev eth0 mtu 1500\"\nsystemd=true\n")
+os.environ["CREDO_REMOTE_BRIDGE_WSL_CONF"] = wfile("wsl-nonl.conf", "[network]\nhostname = box-1")
+PL = [x for x in rb.mtu_check_lines() if "persist:" in x][0]
+ok("244 printf|tee on a scratch copy appends a [boot] section", run_fix(PL, "[network]\nhostname = box-1",
+   "scratch-tee.conf") == "[network]\nhostname = box-1\n[boot]\ncommand=\"ip link set dev eth0 mtu 1500\"\n")
+for nm, txt in (("Boot", "[Boot]\nsystemd=true\n"), ("indented", "  [boot]\nsystemd=true\n"),
+                ("spaced", "[ boot ]\nsystemd=true\n"),
+                ("twice", "[boot]\nsystemd=true\n[network]\nx=1\n[boot]\ny=2\n")):
+    os.environ["CREDO_REMOTE_BRIDGE_WSL_CONF"] = wfile("wsl-%s.conf" % nm, txt)
+    WS = "\n".join(rb.mtu_check_lines())
+    ok("244 wsl: non-canonical [boot] (%s) -> manual edit" % nm, "sed -i" not in WS
+       and "tee -a" not in WS and "sudoedit /etc/wsl.conf" in WS
+       and "command=\"ip link set dev eth0 mtu 1500\"" in WS)
 os.environ["CREDO_REMOTE_BRIDGE_WSL_CONF"] = wfile("wsl-cmd.conf", "[boot]\nsystemd=true\ncommand = \"mount -a\"\n")
 WS = "\n".join(rb.mtu_check_lines())
-ok("244 wsl: [boot] command exists -> extend it", "already has a command= line" in WS
-   and "; ip link set dev eth0 mtu 1500" in WS and "sed -i" not in WS)
+ok("244 wsl: [boot] command exists -> extend it inside the quotes", "already has a command= line" in WS
+   and "inside its quotes" in WS and "command=\"mount -a; ip link set dev eth0 mtu 1500\"" in WS
+   and "sed -i" not in WS)
+os.environ["CREDO_REMOTE_BRIDGE_WSL_CONF"] = wfile("wsl-cmd-bare.conf", "[boot]\ncommand = mount -a\n")
+ok("244 wsl: unquoted command is extended too", "command=\"mount -a; ip link set dev eth0 mtu 1500\""
+   in "\n".join(rb.mtu_check_lines()))
 os.environ["CREDO_REMOTE_BRIDGE_WSL_CONF"] = wfile("wsl-fixed.conf", "[boot]\ncommand=\"ip link set dev eth0 mtu 1500\"\n")
 WS = "\n".join(rb.mtu_check_lines())
 ok("244 wsl: already persisted -> restart hint", "already sets it" in WS
    and "wsl --shutdown" in WS and "sed -i" not in WS)
+os.environ["CREDO_REMOTE_BRIDGE_WSL_CONF"] = wfile("wsl-small.conf", "[boot]\ncommand=\"ip link set dev eth0 mtu 1280\"\n")
+WS = "\n".join(rb.mtu_check_lines())
+ok("244 wsl: a too small persisted MTU is not fixed", "already sets it" not in WS
+   and "command=\"ip link set dev eth0 mtu 1500\"" in WS and "mtu 1280\"" not in WS.split("persist:")[1])
+os.environ["CREDO_REMOTE_BRIDGE_WSL_CONF"] = wfile("wsl-outside.conf", "[network]\n# ip link set dev eth0 mtu 1500\n"
+                                                   "command=\"ip link set dev eth0 mtu 1500\"\n")
+WS = "\n".join(rb.mtu_check_lines())
+ok("244 wsl: the line outside [boot] is not fixed", "already sets it" not in WS and "tee -a" in WS)
 os.environ["CREDO_REMOTE_BRIDGE_WSL_CONF"] = wfile("wsl-commented.conf", "# [boot]\n[network]\n")
 WS = "\n".join(rb.mtu_check_lines())
 ok("244 wsl: commented [boot] does not count", "tee -a /etc/wsl.conf" in WS)
@@ -1050,7 +1089,7 @@ ok("244 the default-route interface is named", "eth1 MTU 1280" in WS
 ok("244 funnel-check hint uses the default-route interface", "eth1 MTU 1280, tailscale0 MTU 1280"
    in rb.mtu_hint())
 os.environ["CREDO_REMOTE_BRIDGE_PROC_ROUTE"] = os.path.join(d, "no-route")
-del os.environ["CREDO_REMOTE_BRIDGE_SYS_NET"]
+os.environ["CREDO_REMOTE_BRIDGE_SYS_NET"] = mknet("net-ok", {"eth0": 1500, "tailscale0": 1280})
 na = rb.cert_not_after(cert)
 ok("cert notAfter", na is not None and 0 < na - time.time() < 3 * 86400)
 # m9: a revoke by another process is never undone
