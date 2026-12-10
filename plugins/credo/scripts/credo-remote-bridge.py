@@ -2734,6 +2734,7 @@ def read_proxy_header(sock):
 # ---------------------------------------------------------------------------
 TAILNET_NETS = (ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd7a:115c:a1e0::/48"))
 PUBLIC_PATH_FLUSH = 2        # seconds: the daemon writes public-path.json at most this often
+PUBLIC_PATH_MOVE = 60        # seconds a recorded time must move before it is written again
 PUBLIC_PATH_BROKEN = 2       # handshake timeouts in a row (no success since) = BROKEN
 PUBLIC_PATH_HINT = "see peer-remote.md Troubleshooting (MTU), run funnel-check"
 
@@ -2764,8 +2765,10 @@ class PublicPath(object):
     """public-path.json (0600): epoch seconds of the last public MCP request and the last
     public TLS handshake that worked, and the public handshakes that timed out after the
     ClientHello since that last working one (no addresses are kept). Changes are written
-    by the housekeeping loop at most every PUBLIC_PATH_FLUSH seconds, so a flood of broken
-    handshakes cannot turn into a flood of writes."""
+    by the housekeeping loop at most every PUBLIC_PATH_FLUSH seconds, and a change counts
+    only when the fail count changed or a time moved by more than PUBLIC_PATH_MOVE seconds
+    against the written state, so steady traffic or a flood of broken handshakes cannot
+    turn into a stream of writes."""
 
     KEYS = ("last_request", "last_hs_ok", "fails", "first_fail", "last_fail")
 
@@ -2775,19 +2778,26 @@ class PublicPath(object):
         d = read_json(self.path, {}) or {}
         self.d = dict((k, d[k]) for k in self.KEYS
                       if isinstance(d, dict) and isinstance(d.get(k), (int, float)))
+        self.saved = dict(self.d)             # what the file holds
         self.dirty = False
+
+    def _moved(self, key):
+        """(lock held) The time `key` moved far enough from the written one to be saved."""
+        return abs(float(self.d.get(key) or 0) - float(self.saved.get(key) or 0)) \
+            > PUBLIC_PATH_MOVE
 
     def request(self):
         with self.lock:
             self.d["last_request"] = time.time()
-            self.dirty = True
+            self.dirty = self.dirty or self._moved("last_request")
 
     def hs_ok(self):
         with self.lock:
             self.d["last_hs_ok"] = time.time()
+            reset = "fails" in self.d
             for k in ("fails", "first_fail", "last_fail"):
                 self.d.pop(k, None)
-            self.dirty = True
+            self.dirty = self.dirty or reset or self._moved("last_hs_ok")
 
     def hs_timeout(self):
         now = time.time()
@@ -2807,6 +2817,7 @@ class PublicPath(object):
             if not self.dirty:
                 return
             d, self.dirty = dict(self.d), False
+            self.saved = dict(d)
         try:
             write_json(self.path, d)
         except OSError as exc:
@@ -2827,8 +2838,11 @@ def public_path_line(d):
     fails = int(num("fails"))
     req, hs = num("last_request"), num("last_hs_ok")
     if fails:
+        # a public request (any POST /mcp over Funnel, before authentication) proves the
+        # path carried a full request; it is not necessarily a successful tool call
         good = when(req) if req else "none recorded"
-        return "public path: %s - %d TLS handshake%s timed out since %s, last good request %s; %s" % (
+        return "public path: %s - %d TLS handshake%s timed out since %s, last public MCP " \
+               "request %s; %s" % (
             "BROKEN" if fails >= PUBLIC_PATH_BROKEN else "WARNING", fails,
             "s" if fails != 1 else "", local_time(num("first_fail")), good, PUBLIC_PATH_HINT)
     if req:
@@ -2896,11 +2910,34 @@ def dns_parse_answers(data, qid, qtype):
         return []
 
 
+def resolver_addr(server):
+    """(host, port) of a resolver given as "host", "host:port", a bare IPv6 address or
+    "[ipv6]:port"; None when unusable."""
+    s = str(server or "").strip()
+    m = re.fullmatch(r"\[([0-9A-Fa-f:.]+)\](?::(\d{1,5}))?", s)
+    if m:
+        host, port = m.group(1), m.group(2)
+    elif s.startswith("["):
+        return None
+    elif s.count(":") == 1:
+        host, port = s.split(":")
+        if not port.isdigit():
+            return None
+    else:
+        host, port = s, None
+    port = int(port) if port else 53
+    if not host or not 0 < port < 65536:
+        return None
+    return host, port
+
+
 def dns_resolve(name, server, timeout=3.0):
-    """A (then AAAA) records of name from one resolver ("host" or "host:port"), [] on
-    any failure. Bounded: one UDP query per type, timeout seconds each."""
-    host, _, port = server.rpartition(":") if server.count(":") == 1 else (server, "", "")
-    host, port = (host or server), int(port or 53)
+    """A (then AAAA) records of name from one resolver (resolver_addr forms), [] on any
+    failure. Bounded: one UDP query per type, timeout seconds each."""
+    addr = resolver_addr(server)
+    if addr is None:
+        return []
+    host, port = addr
     for qtype in (1, 28):
         qid = secrets.randbelow(65536)
         try:
@@ -5179,12 +5216,16 @@ class Server(ThreadingHTTPServer):
             log("connection dropped: %s (%d since last report)" % (why, n))
 
     def _hello_arrived(self, sock):
-        """True once the client sent its first TLS bytes (peeked, nothing consumed); False
-        for a connection that closes or stays silent until the handshake deadline."""
+        """True once a complete TLS handshake record header (content type 0x16, version
+        0x03 xx, length) arrived - peeked, nothing consumed. False for a connection that
+        closes, sends something else, or stalls before those 5 bytes (a scanner, not the
+        MTU symptom, where the whole ClientHello arrives and the answer is lost)."""
+        flags = socket.MSG_PEEK | getattr(socket, "MSG_WAITALL", 0)
         try:
-            return bool(sock.recv(1, socket.MSG_PEEK))
+            head = sock.recv(5, flags)
         except OSError:
             return False
+        return len(head) == 5 and head[0] == 0x16 and head[1] == 0x03
 
     def _conn(self, sock, client_address):
         conn, held, pool = sock, [], None
@@ -5204,7 +5245,7 @@ class Server(ThreadingHTTPServer):
             held.append(("hs", key))
             verified = False
             # #243: only internet clients (Funnel) count for the public path; an idle
-            # connection without a ClientHello (a scanner) is not the MTU symptom
+            # connection without a TLS handshake record (a scanner) is not the MTU symptom
             public = self.proxy and is_public_source(ip)
             if self.ctx is not None:
                 if public and not self._hello_arrived(sock):
@@ -7578,7 +7619,7 @@ def run_post(args):
             print(note)
         return rc
     owner = owners_map().get(args.in_reply_to) if args.in_reply_to else None
-    polled, polled_known = None, True
+    polled, polled_known, mbx_polled = None, True, 0
     if peer:
         polled = Identities().get(peer[2]).get("polled")
     elif isinstance(owner, str) and owner.startswith(FED_OWNER):
@@ -7592,6 +7633,16 @@ def run_post(args):
         reg = Identities()
         h = reg.holder(agent["name"])
         polled = reg.get(h).get("polled") if h else None
+        if not args.in_reply_to:
+            # #243: the post waits on the pc (dot pc first, owner Q465); if the agent polled
+            # the mailbox more recently than the pc, the honest note says so
+            mbx_polled = agent_mailbox_polled(agent["name"], fed_peer_snapshot())
+            try:
+                pc_polled = float(polled or 0)
+            except (TypeError, ValueError):
+                pc_polled = 0.0
+            if mbx_polled <= pc_polled:
+                mbx_polled = 0
     if peer:
         target = to_name = peer[1]
         if fallback:
@@ -7611,9 +7662,13 @@ def run_post(args):
     line, woken = post_wake(item_id, kind, isinstance(owner, str)
                             and owner.startswith(FED_OWNER))
     print("post: %s" % line)
-    print("post: %s" % (post_polled_note(polled, woken) if polled_known else
-                        "when the chat last polled the mailbox is not known here (no recent "
-                        "mailbox snapshot)"))
+    if mbx_polled:
+        print("post: %s" % mailbox_poll_note(mbx_polled))
+    elif polled_known:
+        print("post: %s" % post_polled_note(polled, woken))
+    else:
+        print("post: when the chat last polled the mailbox is not known here (no recent "
+              "mailbox snapshot)")
     if masked_note:
         print(note)
     return 0
@@ -7664,6 +7719,31 @@ def post_polled_note(polled, woken=None):
     if tail:
         note = note.split("; it reads", 1)[0] + "; " + tail
     return "the chat %s" % note
+
+
+def agent_mailbox_polled(agent_name, rows):
+    """When the agent's conversation on the linked mailbox (its agent-bound row in the
+    mailbox snapshot) last polled there; 0 when unknown. With several agent rows the one
+    whose name is the agent's counts."""
+    hits = [r for r in rows if isinstance(r, dict) and r.get("agent")]
+    if len(hits) > 1:
+        f = str(agent_name or "").casefold()
+        hits = [r for r in hits if f and f in (str(r.get("name") or "").casefold(),
+                                               str(r.get("display_name") or "").casefold())]
+    if len(hits) != 1:
+        return 0
+    try:
+        return max(0.0, float(hits[0].get("polled") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def mailbox_poll_note(polled):
+    """#243: a post to the agent waits on the pc (the dot stays pc first, owner Q465), but
+    the agent polls the mailbox now: say so instead of "it reads this on its next
+    wait_replies"."""
+    return ("the chat polls through the mailbox (last %s, %s); this post waits on the pc "
+            "connector until it polls there" % (ago(time.time() - polled), local_time(polled)))
 
 
 def post_wake(item_id, kind, via_mailbox=False):

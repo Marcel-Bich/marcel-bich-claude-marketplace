@@ -895,16 +895,19 @@ wake: messages for the agent wait until it next looks by itself while the pc is 
 
 ### -32603 / TLS handshake timeout over Funnel
 
-Symptom: every tool call in ChatGPT fails with `-32603` (or the connector cannot be
+Symptom:
+Every tool call in ChatGPT fails with `-32603` (or the connector cannot be
 reached), `bridge.log` shows `connection dropped: TLS handshake failed: TimeoutError`, and
 `status` shows `public path: BROKEN - N TLS handshakes timed out since ...`. Over the
 tailnet the bridge answers at once, and a mailbox reached through DERP is not affected.
 
-Check: `funnel-check` (or `status --probe`). It connects through the public Funnel address
+Check:
+Run `funnel-check` (or `status --probe`). It connects through the public Funnel address
 like ChatGPT does; `TIMEOUT - TCP connected, but the TLS handshake got no answer` confirms
 it.
 
-Cause: the Funnel ingress reaches this machine over a DIRECT UDP (WireGuard) path, and that
+Cause:
+The Funnel ingress reaches this machine over a DIRECT UDP (WireGuard) path, and that
 path loses packets above a certain size. Small packets (the ClientHello, pings) pass; the
 full-size TLS segments with the certificate are lost, so the handshake stalls. A typical
 case is WSL2: its `eth0` has a smaller MTU (for example 1280) than the Windows adapter
@@ -919,7 +922,7 @@ Fixes (one is enough):
 - Raise the outer interface's MTU to the host adapter's (usually 1500), for example
   `sudo ip link set dev eth0 mtu 1500`. Under WSL2 this is reset on every WSL start; make
   it persistent (for example a `[boot] command` in `/etc/wsl.conf`).
-- Lower the Tailscale MTU so the outer packet fits: start `tailscaled` with
+- Lower the Tailscale MTU so the outer packet fits. Start `tailscaled` with
   `TS_DEBUG_MTU=<outer MTU minus 80>` (for example 1200 for an outer MTU of 1280; a debug
   setting of Tailscale, set in its service environment) and restart it.
 - Clamp the TCP MSS on `tailscale0` so full TCP segments fit into the inner packets (for
