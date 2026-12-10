@@ -770,5 +770,44 @@ for wcmd in 'powershell.exe -NoProfile -Command "Remove-Item C:\Users\Public\not
     esac
 done
 
+# --- #249: session_dirs knows the current Claude Code scratchpad layout <base>/s/<id>/scratchpad,
+# id = first 8 bytes of sha256(lowercased session id), big-endian, modulo 10**12, zero-padded to 12
+# digits (same derivation and pinned value as credo's scratchpad_id); the older
+# <base>/<project>/<session id>/scratchpad keeps working. Only a real directory of this user counts.
+SDB="$(cd "$T" && pwd -P)/ccscratch"                   # DOGMA_SESSION_SCRATCH_BASE fixture
+SDT="$T/cctmp"                       # DOGMA_SESSION_TMP_BASE fixture (empty: no session TMPDIR)
+S1="12345678-1234-4234-8234-123456789abc"   # pinned: pad id 482800571145
+S2="12345678-1234-4234-8234-123456789abd"   # another session
+S3="12345678-1234-4234-8234-123456789abe"   # a session whose pad is a symlink
+sd_call() { # <function> <arg> -> output of delete-guard.py's function, one result per line
+    DOGMA_SESSION_SCRATCH_BASE="$SDB" DOGMA_SESSION_TMP_BASE="$SDT" python3 -I -c \
+        'import runpy, sys; g = runpy.run_path(sys.argv[1]); r = g[sys.argv[2]](sys.argv[3]); print("\n".join(r) if isinstance(r, list) else r)' \
+        "$HERE/delete-guard.py" "$1" "$2" 2>&1
+}
+sd_expect() { # label want got
+    if [ "$2" = "$3" ]; then PASS=$((PASS + 1)); else FAIL=$((FAIL + 1)); printf 'FAIL %s: want [%s] got [%s]\n' "$1" "$2" "$3"; fi
+}
+ID1="$(sd_call scratchpad_id "$S1")"
+ID2="$(sd_call scratchpad_id "$S2")"
+ID3="$(sd_call scratchpad_id "$S3")"
+sd_expect "pad id pinned value (same as credo)" "482800571145" "$ID1"
+sd_expect "pad id is case-insensitive" "$ID1" "$(sd_call scratchpad_id "$(printf '%s' "$S1" | tr a-f A-F)")"
+sd_expect "pad id is 12 digits" "yes" "$(case "$ID2" in [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]) echo yes ;; *) echo "no: $ID2" ;; esac)"
+mkdir -p "$SDT" "$SDB/s/$ID1/scratchpad" "$SDB/s/$ID2/scratchpad" "$SDB/-home-u-proj/$S1/scratchpad" "$T/padtarget"
+mkdir -p "$SDB/s/$ID3"
+ln -s "$T/padtarget" "$SDB/s/$ID3/scratchpad"
+chmod 700 "$SDB" "$SDB/s" "$SDB/s/$ID1" "$SDB/s/$ID1/scratchpad"
+got="$(sd_call session_dirs "$S1")"
+sd_expect "new layout recognised" "yes" "$(printf '%s\n' "$got" | grep -qxF "$SDB/s/$ID1/scratchpad" && echo yes || echo "no: $got")"
+sd_expect "old layout still recognised" "yes" "$(printf '%s\n' "$got" | grep -qxF "$SDB/-home-u-proj/$S1/scratchpad" && echo yes || echo "no: $got")"
+sd_expect "another session's new-layout pad not recognised" "no" "$(printf '%s\n' "$got" | grep -qF "/s/$ID2/" && echo yes || echo no)"
+sd_expect "the other session gets only its own pad" "$SDB/s/$ID2/scratchpad" "$(sd_call session_dirs "$S2")"
+sd_expect "symlinked new-layout pad not recognised" "" "$(sd_call session_dirs "$S3")"
+# a symlinked id directory on the way does not count either
+mkdir -p "$T/idtarget/scratchpad"
+S4="12345678-1234-4234-8234-123456789abf"
+ln -s "$T/idtarget" "$SDB/s/$(sd_call scratchpad_id "$S4")"
+sd_expect "pad below a symlinked id dir not recognised" "" "$(sd_call session_dirs "$S4")"
+
 echo "passed: $PASS, failed: $FAIL"
 [ "$FAIL" -eq 0 ]

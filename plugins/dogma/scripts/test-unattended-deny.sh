@@ -142,6 +142,14 @@ expect deny  $FP "for f in a b; do cat \$f; done > $PAD/rc.txt"   # the link lea
 expect ask   $FP "for f in a b; do cat \$f; done > $PAD/../../sess-2/scratchpad/x.txt"
 expect ask   $FP "for f in a b; do cat \$f; done > $PAD/missing/x.txt"
 expect ask   $FP "for f in a b; do cat \$f; done > $PROJ/src/out.txt"
+# the current Claude Code layout <SB>/s/<12-digit id of the session id>/scratchpad (#249)
+padid() { python3 -I -c 'import hashlib, sys; print("%012d" % (int.from_bytes(hashlib.sha256(sys.argv[1].lower().encode()).digest()[:8], "big") % 10**12))' "$1"; }
+PADS="$SB/s/$(padid "$SID")/scratchpad"
+PADS2="$SB/s/$(padid sess-2)/scratchpad"
+mkdir -p "$PADS" "$PADS2"
+expect allow $FP "for f in a b; do cat \$f; done > $PADS/src2.txt"
+expect ask   $FP "for f in a b; do cat \$f; done > $PADS2/src2.txt"
+expect ask   $FP "for f in a b; do cat \$f; done > $PADS/src2.txt" "sess-2"
 # with autonomy active a remaining ask of this kind becomes a deny
 autonomy active
 expect deny  $FP "for f in a b; do cat \$f; done > \$OUT/src2.txt"
