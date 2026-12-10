@@ -52,6 +52,13 @@ export CREDO_REMOTE_BRIDGE_FED_STALE=3 CREDO_REMOTE_BRIDGE_FED_WAIT=1 \
     CREDO_REMOTE_BRIDGE_FED_BACKOFF_SCALE=0.1 CREDO_REMOTE_BRIDGE_FED_IDLE=0.5
 unset CREDO_REMOTE_BRIDGE_RATE CREDO_REMOTE_BRIDGE_PORT CREDO_REMOTE_BRIDGE_DIR \
     CREDO_REMOTE_BRIDGE_CONFIG_JSON CREDO_REMOTE_BRIDGE_ROLE CREDO_REMOTE_BRIDGE_TS_SOCKET
+# #244: a too small outer MTU on WSL2 (fixture); the mailbox role never prints the check
+export CREDO_REMOTE_BRIDGE_SYS_NET="$TMP/sysnet-bad" CREDO_REMOTE_BRIDGE_PROC_ROUTE="$TMP/no-route" \
+    CREDO_REMOTE_BRIDGE_OSRELEASE="$TMP/osrelease-wsl" CREDO_REMOTE_BRIDGE_WSL_CONF="$TMP/no-wsl.conf"
+mkdir -p "$TMP/sysnet-bad/eth0" "$TMP/sysnet-bad/tailscale0"
+echo 1280 > "$TMP/sysnet-bad/eth0/mtu"
+echo 1280 > "$TMP/sysnet-bad/tailscale0/mtu"
+echo "5.15.0-microsoft-standard-WSL2" > "$TMP/osrelease-wsl"
 mkdir -p "$CLAUDE_CONFIG_DIR/sessions" "$TMP/ca" "$TMP/fake"
 printf '{"this_machine": "box-1"}\n' > "$CREDO_PEER_LAN_CONFIG"
 : > "$NTFY_LOG"
@@ -170,6 +177,8 @@ has "pc federation off by default" "federation: off" "$OUT"
 OUT="$(mbb status 2>&1)"
 has "config role mailbox" "role:      mailbox" "$OUT"
 has "mailbox status without secret" "no shared secret" "$OUT"
+hasnt "244 mailbox status has no MTU check" "mtu:" "$OUT"
+has "244 pc status has the MTU check" "mtu:       WARNING" "$(pcb status 2>&1)"
 check "env role overrides config" mailbox "$(CREDO_REMOTE_BRIDGE_ROLE=mailbox pcb status 2>&1 | awk '/^role:/ {print $2}')"
 check "unknown role counts as pc" pc "$(CREDO_REMOTE_BRIDGE_ROLE=nas pcb status 2>&1 | awk '/^role:/ {print $2}')"
 OUT="$(mbb sign-setup 2>&1)"; RC=$?

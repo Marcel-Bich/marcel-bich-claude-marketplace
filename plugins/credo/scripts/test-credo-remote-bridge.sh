@@ -52,6 +52,15 @@ export CREDO_REMOTE_BRIDGE_GH="$TMP/no-gh"
 export CREDO_GLOBAL="$TMP/global-config"
 export CREDO_SKIP_ENSURE=1
 unset CREDO_REMOTE_BRIDGE_RATE CREDO_REMOTE_BRIDGE_PORT
+# #244: the MTU check reads fixture interfaces, never this machine's (healthy by default)
+export CREDO_REMOTE_BRIDGE_SYS_NET="$TMP/sysnet-ok"
+export CREDO_REMOTE_BRIDGE_PROC_ROUTE="$TMP/no-route"
+export CREDO_REMOTE_BRIDGE_OSRELEASE="$TMP/osrelease-linux"
+export CREDO_REMOTE_BRIDGE_WSL_CONF="$TMP/no-wsl.conf"
+mkdir -p "$TMP/sysnet-ok/eth0" "$TMP/sysnet-ok/tailscale0"
+echo 1500 > "$TMP/sysnet-ok/eth0/mtu"
+echo 1280 > "$TMP/sysnet-ok/tailscale0/mtu"
+echo "6.1.0-generic" > "$TMP/osrelease-linux"
 mkdir -p "$CLAUDE_CONFIG_DIR/sessions" "$TMP/ca"
 printf '{"this_machine": "box-1"}\n' > "$CREDO_PEER_LAN_CONFIG"
 : > "$NTFY_LOG"
@@ -715,6 +724,19 @@ ST="$(python3 "$BRIDGE" status)"
 has "status daemon" "pid $P1" "$ST"
 has "status url" "$BASE/mcp" "$ST"
 has "status pairing closed" "pairing:   closed" "$ST"
+hasnt "244 status: healthy MTU prints no mtu line" "mtu:" "$ST"
+mkdir -p "$TMP/sysnet-bad/eth0" "$TMP/sysnet-bad/tailscale0"
+echo 1280 > "$TMP/sysnet-bad/eth0/mtu"
+echo 1280 > "$TMP/sysnet-bad/tailscale0/mtu"
+echo "5.15.0-microsoft-standard-WSL2" > "$TMP/osrelease-wsl"
+printf '[boot]\nsystemd=true\n' > "$TMP/wsl-boot.conf"
+BADMTU() { CREDO_REMOTE_BRIDGE_SYS_NET="$TMP/sysnet-bad" CREDO_REMOTE_BRIDGE_OSRELEASE="$TMP/osrelease-wsl" \
+    CREDO_REMOTE_BRIDGE_WSL_CONF="$TMP/wsl-boot.conf" "$@"; }
+ST244="$(BADMTU python3 "$BRIDGE" status)"
+has "244 status: MTU warning" "mtu:       WARNING - eth0 MTU 1280 is below tailscale0 MTU 1280 + 80" "$ST244"
+has "244 status: immediate fix" "  fix now:  sudo ip link set dev eth0 mtu 1500" "$ST244"
+has "244 status: persistent fix" "sudo sed -i '/^\[boot\]/a command=\"ip link set dev eth0 mtu 1500\"' /etc/wsl.conf" "$ST244"
+check "244 status: wsl.conf untouched" "$(printf '[boot]\nsystemd=true')" "$(cat "$TMP/wsl-boot.conf")"
 INFO="$(python3 "$BRIDGE" info)"
 has "info form values" "OIDC off" "$INFO"
 has "info persistent instructions" "persistent instructions" "$INFO"
@@ -949,6 +971,85 @@ ok("243 mtu hint measured", "eth0 MTU 1280, tailscale0 MTU 1280" in H
    and "MTU blackhole on a direct UDP path" in H and "peer-remote.md Troubleshooting" in H)
 os.environ["CREDO_REMOTE_BRIDGE_SYS_NET"] = os.path.join(d, "no-sysnet")
 ok("243 mtu hint without interfaces", "eth0 MTU unknown, tailscale0 MTU unknown" in rb.mtu_hint())
+# #244: MTU check at start/status - fake /sys/class/net, /proc/net/route, osrelease, wsl.conf
+def mknet(name, mtus):
+    base = os.path.join(d, name)
+    for ifc, mtu in mtus.items():
+        os.makedirs(os.path.join(base, ifc), exist_ok=True)
+        open(os.path.join(base, ifc, "mtu"), "w").write("%s\n" % mtu)
+    return base
+def wfile(name, text):
+    p = os.path.join(d, name)
+    open(p, "w").write(text)
+    return p
+RT_HDR = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n"
+def rt(*rows):
+    return RT_HDR + "".join("%s\t%s\t0102A8C0\t0003\t0\t0\t%d\t%s\t0\t0\t0\n" % r for r in rows)
+os.environ["CREDO_REMOTE_BRIDGE_PROC_ROUTE"] = wfile("route-ens", rt(
+    ("ens5", "0000A8C0", 0, "00FFFFFF"), ("wlan0", "00000000", 600, "00000000"),
+    ("ens5", "00000000", 100, "00000000"), ("tailscale0", "00000000", 0, "00000000")))
+ok("244 default route: lowest metric, tailscale skipped", rb.default_route_iface() == "ens5")
+os.environ["CREDO_REMOTE_BRIDGE_PROC_ROUTE"] = wfile("route-none", RT_HDR)
+ok("244 default route: none -> eth0", rb.default_route_iface() == "eth0")
+os.environ["CREDO_REMOTE_BRIDGE_PROC_ROUTE"] = os.path.join(d, "no-route")
+ok("244 default route: no file -> eth0", rb.default_route_iface() == "eth0")
+os.environ["CREDO_REMOTE_BRIDGE_PROC_ROUTE"] = wfile("route-junk", rt(
+    ("e;rm -rf x", "00000000", 0, "00000000")))
+ok("244 default route: odd interface name refused", rb.default_route_iface() == "eth0")
+os.environ["CREDO_REMOTE_BRIDGE_PROC_ROUTE"] = os.path.join(d, "no-route")
+os.environ["CREDO_REMOTE_BRIDGE_OSRELEASE"] = wfile("osr-wsl", "6.6.0.1-microsoft-standard-WSL2\n")
+ok("244 wsl detected", rb.is_wsl())
+os.environ["CREDO_REMOTE_BRIDGE_OSRELEASE"] = wfile("osr-linux", "6.1.0-18-amd64\n")
+ok("244 plain linux is not wsl", not rb.is_wsl())
+os.environ["CREDO_REMOTE_BRIDGE_OSRELEASE"] = os.path.join(d, "no-osrelease")
+ok("244 no osrelease is not wsl", not rb.is_wsl())
+os.environ["CREDO_REMOTE_BRIDGE_SYS_NET"] = mknet("net-ok", {"eth0": 1500, "tailscale0": 1280})
+ok("244 healthy: no lines", rb.mtu_check_lines() == [])
+os.environ["CREDO_REMOTE_BRIDGE_SYS_NET"] = mknet("net-edge", {"eth0": 1360, "tailscale0": 1280})
+ok("244 exactly tailscale + 80 is fine", rb.mtu_check_lines() == [])
+os.environ["CREDO_REMOTE_BRIDGE_SYS_NET"] = mknet("net-nots", {"eth0": 1280})
+ok("244 no tailscale0: no verdict", rb.mtu_check_lines() == [])
+os.environ["CREDO_REMOTE_BRIDGE_SYS_NET"] = mknet("net-bad", {"eth0": 1280, "tailscale0": 1280})
+os.environ["CREDO_REMOTE_BRIDGE_WSL_CONF"] = os.path.join(d, "no-wsl.conf")
+G = rb.mtu_check_lines()
+ok("244 non-wsl warning line", G[0] == "mtu:       WARNING - eth0 MTU 1280 is below tailscale0 MTU "
+   "1280 + 80 (WireGuard/UDP overhead): full-size packets over Funnel can be lost "
+   "(ChatGPT sees -32603)")
+ok("244 non-wsl generic hint, no wsl.conf", "wsl.conf" not in "\n".join(G)
+   and any("raise the MTU of eth0" in x for x in G) and any("1360" in x for x in G))
+os.environ["CREDO_REMOTE_BRIDGE_OSRELEASE"] = wfile("osr-wsl2", "5.15.0-microsoft-standard-WSL2\n")
+W = rb.mtu_check_lines()
+WS = "\n".join(W)
+ok("244 wsl: immediate fix", "  fix now:  sudo ip link set dev eth0 mtu 1500" in WS)
+ok("244 wsl: no wsl.conf -> add a [boot] section", "printf '\\n[boot]\\ncommand=\"ip link set dev "
+   "eth0 mtu 1500\"\\n' | sudo tee -a /etc/wsl.conf" in WS)
+ok("244 wsl: honest note about the Windows adapter", "Get-NetIPInterface" in WS
+   and "assumes the Windows adapter" in WS)
+ok("244 wsl: honest note about a VPN", "VPN" in WS and "remove" in WS)
+ok("244 every line after the first is indented", all(x.startswith("  ") for x in W[1:]))
+os.environ["CREDO_REMOTE_BRIDGE_WSL_CONF"] = wfile("wsl-boot.conf", "[network]\nhostname = box-1\n\n[boot]\nsystemd=true\n")
+WS = "\n".join(rb.mtu_check_lines())
+ok("244 wsl: [boot] exists -> sed line", "sudo sed -i '/^\\[boot\\]/a command=\"ip link set dev eth0 "
+   "mtu 1500\"' /etc/wsl.conf" in WS and "tee -a" not in WS)
+os.environ["CREDO_REMOTE_BRIDGE_WSL_CONF"] = wfile("wsl-cmd.conf", "[boot]\nsystemd=true\ncommand = \"mount -a\"\n")
+WS = "\n".join(rb.mtu_check_lines())
+ok("244 wsl: [boot] command exists -> extend it", "already has a command= line" in WS
+   and "; ip link set dev eth0 mtu 1500" in WS and "sed -i" not in WS)
+os.environ["CREDO_REMOTE_BRIDGE_WSL_CONF"] = wfile("wsl-fixed.conf", "[boot]\ncommand=\"ip link set dev eth0 mtu 1500\"\n")
+WS = "\n".join(rb.mtu_check_lines())
+ok("244 wsl: already persisted -> restart hint", "already sets it" in WS
+   and "wsl --shutdown" in WS and "sed -i" not in WS)
+os.environ["CREDO_REMOTE_BRIDGE_WSL_CONF"] = wfile("wsl-commented.conf", "# [boot]\n[network]\n")
+WS = "\n".join(rb.mtu_check_lines())
+ok("244 wsl: commented [boot] does not count", "tee -a /etc/wsl.conf" in WS)
+os.environ["CREDO_REMOTE_BRIDGE_PROC_ROUTE"] = wfile("route-eth1", rt(("eth1", "00000000", 0, "00000000")))
+os.environ["CREDO_REMOTE_BRIDGE_SYS_NET"] = mknet("net-eth1", {"eth1": 1280, "tailscale0": 1280})
+WS = "\n".join(rb.mtu_check_lines())
+ok("244 the default-route interface is named", "eth1 MTU 1280" in WS
+   and "sudo ip link set dev eth1 mtu 1500" in WS)
+ok("244 funnel-check hint uses the default-route interface", "eth1 MTU 1280, tailscale0 MTU 1280"
+   in rb.mtu_hint())
+os.environ["CREDO_REMOTE_BRIDGE_PROC_ROUTE"] = os.path.join(d, "no-route")
 del os.environ["CREDO_REMOTE_BRIDGE_SYS_NET"]
 na = rb.cert_not_after(cert)
 ok("cert notAfter", na is not None and 0 < na - time.time() < 3 * 86400)
@@ -1251,6 +1352,7 @@ OUT4="$(CREDO_REMOTE_BRIDGE_DIR="$S4" CREDO_REMOTE_BRIDGE_PORT="$PORT4" CREDO_RE
     python3 "$BRIDGE" start)"
 has "start prints the URL" "https://box-1.example.ts.net/mcp" "$OUT4"
 has "start says all sessions are exposed" "ALL your Claude Code sessions are exposed" "$OUT4"
+hasnt "244 start: healthy MTU prints no warning" "mtu:" "$OUT4"
 for _ in $(seq 1 50); do [ -f "$S4/bridge.pid" ] && break; sleep 0.1; done
 DP="$(jq -r .pid "$S4/bridge.pid")"
 PIDS="$PIDS $DP"
@@ -1276,6 +1378,19 @@ jq -n --argjson p "$STUB" --arg s "$(cut -d' ' -f22 "/proc/$STUB/stat")" '{pid: 
 check "stop escalates to SIGKILL" 0 "$(CREDO_REMOTE_BRIDGE_DIR="$S4" CREDO_REMOTE_BRIDGE_STOP_TIMEOUT=1 python3 "$BRIDGE" stop >/dev/null; echo $?)"
 wait "$STUB" 2>/dev/null
 check "TERM-ignoring daemon killed" gone "$(kill -0 "$STUB" 2>/dev/null && echo alive || echo gone)"
+# #244: start warns about a too small outer MTU (WSL2, no [boot] yet) and still starts
+OUT244="$(BADMTU env CREDO_REMOTE_BRIDGE_WSL_CONF="$TMP/no-wsl.conf" CREDO_REMOTE_BRIDGE_DIR="$S4" \
+    CREDO_REMOTE_BRIDGE_PORT="$PORT4" CREDO_REMOTE_BRIDGE_SPAWN=setsid python3 "$BRIDGE" start)"; RC244=$?
+check "244 start with a small MTU still starts (rc)" 0 "$RC244"
+has "244 start: still on" "credo remote bridge: on (127.0.0.1:$PORT4" "$OUT244"
+has "244 start: MTU warning" "mtu:       WARNING - eth0 MTU 1280 is below tailscale0 MTU 1280 + 80" "$OUT244"
+has "244 start: immediate fix" "sudo ip link set dev eth0 mtu 1500" "$OUT244"
+has "244 start: new [boot] section" "| sudo tee -a /etc/wsl.conf" "$OUT244"
+has "244 start: Windows adapter note" "Get-NetIPInterface" "$OUT244"
+check "244 start never creates wsl.conf" 0 "$([ -e "$TMP/no-wsl.conf" ] && echo 1 || echo 0)"
+for _ in $(seq 1 50); do [ -f "$S4/bridge.pid" ] && break; sleep 0.1; done
+PIDS="$PIDS $(jq -r .pid "$S4/bridge.pid" 2>/dev/null)"
+check "244 stop after the MTU start" 0 "$(CREDO_REMOTE_BRIDGE_DIR="$S4" python3 "$BRIDGE" stop >/dev/null; echo $?)"
 
 # --- remote agents: name, kind, aliases ---------------------------------------------------------
 AGCFG='{"agents":[{"name":"dot","kind":"ChatGPT dot","aliases":["Nova","my dot"]}]}'

@@ -474,15 +474,27 @@ steps and the paste text the script prints in English.
   Its `public path:` line says whether the internet path through Funnel works: `ok` with
   the last public MCP request, or `WARNING` / `BROKEN` with the TLS handshakes from the
   internet that timed out after the ClientHello since the last one that worked (see
-  "Troubleshooting"). `status --probe` also runs `funnel-check`.
+  "Troubleshooting"). `status --probe` also runs `funnel-check`. Only when the MTU check
+  (see `start`) finds a problem, `status` adds an `mtu: WARNING` line with the fix lines.
 - `funnel-check [--host <name>]`: connect to the bridge through its PUBLIC Funnel address
   the way ChatGPT does (the name resolved by the public resolver `probe_resolver`, then TLS
   and one HTTP request) and print `ok` with the timings, or `TIMEOUT` with a hint and the
-  measured MTU of `eth0` and `tailscale0`. Exit 0 ok, 1 broken, 2 no verdict (no host, or
+  measured MTU of the default-route interface (usually `eth0`) and `tailscale0`, plus the
+  MTU check's fix lines when it finds a problem. Exit 0 ok, 1 broken, 2 no verdict (no host, or
   only a tailnet address: then the probe would go over the tailnet and prove nothing).
 - `start` / `stop`: switch the bridge on (enabled marker, certificate, server, Funnel) or
   off. While on, every Claude Code session start keeps it running (SessionStart hook,
-  `ensure`), also after plugin updates.
+  `ensure`), also after plugin updates. `start` (and `status`) also run the MTU check: the
+  default-route interface (from `/proc/net/route`, else `eth0`) must have room for the
+  `tailscale0` MTU plus about 80 bytes of WireGuard/UDP overhead, or full-size packets over
+  Funnel are lost (ChatGPT sees `-32603`, see "Troubleshooting"). When it is too small, one
+  `mtu: WARNING` line and the fix lines follow; under WSL2 (kernel release contains
+  "microsoft") the fix is `sudo ip link set dev eth0 mtu 1500` now and a `[boot]`
+  `command="ip link set dev eth0 mtu 1500"` line in `/etc/wsl.conf` for good (the printed
+  command adds it to an existing `[boot]` section or appends a new one). The check only
+  warns: it never runs sudo and never edits a system file, and the bridge starts anyway.
+  Unknown MTUs (no `tailscale0`, for example Tailscale running on the Windows side) give no
+  verdict and no line. Not in the mailbox role.
 - `pair`: NOT run by the agent. Tell the user to run it himself in his own terminal (in
   Claude Code: `! python3 "<plugin>/scripts/credo-remote-bridge.py" pair` with the real
   path) and to type the code on the consent page ChatGPT opens. Never ask for the code,
@@ -530,7 +542,10 @@ Never in autonomous mode. Steps:
    them as `remote.bridge.agents` (see "The agent's name and aliases") into the GLOBAL
    credo config with Read + Edit (create the `remote:` / `bridge:` keys if missing, keep
    everything else). Check with `credo-remote-bridge.py agent list`.
-4. Run `start`. On error show the printed hint (operator, Funnel, HTTPS certificates).
+4. Run `start`. On error show the printed hint (operator, Funnel, HTTPS certificates). When
+   it prints an `mtu: WARNING`, show the fix lines and the note (1500 assumes the Windows
+   adapter allows it; remove the wsl.conf line again if a VPN breaks) and let the user run
+   them himself - they need sudo. Never run them for him.
 5. Strongly recommend two-factor authentication on the ChatGPT account: whoever controls
    that account can talk to the sessions.
 6. Ask via AskUserQuestion whether to set up the wake channel (recommended for an agent
@@ -904,7 +919,8 @@ tailnet the bridge answers at once, and a mailbox reached through DERP is not af
 Check:
 Run `funnel-check` (or `status --probe`). It connects through the public Funnel address
 like ChatGPT does; `TIMEOUT - TCP connected, but the TLS handshake got no answer` confirms
-it.
+it. `start` and `status` already check the most common cause (an outer MTU below the
+tailscale MTU plus 80) and print an `mtu: WARNING` line with the exact fix commands.
 
 Cause:
 The Funnel ingress reaches this machine over a DIRECT UDP (WireGuard) path, and that
@@ -921,7 +937,11 @@ Fixes (one is enough):
 
 - Raise the outer interface's MTU to the host adapter's (usually 1500), for example
   `sudo ip link set dev eth0 mtu 1500`. Under WSL2 this is reset on every WSL start; make
-  it persistent (for example a `[boot] command` in `/etc/wsl.conf`).
+  it persistent with a `[boot]` section in `/etc/wsl.conf` holding
+  `command="ip link set dev eth0 mtu 1500"` (only one `command=` per section: extend an
+  existing one instead), effective after `wsl --shutdown`. 1500 assumes the Windows adapter
+  allows it (PowerShell: `Get-NetIPInterface -AddressFamily IPv4 | Select
+  InterfaceAlias,NlMtu`); if a VPN breaks afterwards, remove that line again.
 - Lower the Tailscale MTU so the outer packet fits. Start `tailscaled` with
   `TS_DEBUG_MTU=<outer MTU minus 80>` (for example 1200 for an outer MTU of 1280; a debug
   setting of Tailscale, set in its service environment) and restart it.

@@ -2861,7 +2861,6 @@ def public_path_line(d):
 # ---------------------------------------------------------------------------
 PROBE_RESOLVER = "1.1.1.1"
 PROBE_TIMEOUT = 8.0
-MTU_IFACES = ("eth0", "tailscale0")
 
 
 def dns_query_packet(name, qtype, qid):
@@ -2965,15 +2964,139 @@ def system_resolve(name):
     return list(dict.fromkeys(i[4][0] for i in infos))
 
 
-def mtu_hint():
+# ---------------------------------------------------------------------------
+# MTU check (item #244): the outer interface (default route) must carry the tailscale MTU
+# plus the WireGuard/UDP overhead, or full-size packets on a direct UDP path are lost (the
+# #243 symptom). WSL2 often gives eth0 a small MTU (1280). Warning only: the bridge never
+# runs sudo and never edits system files; it prints the fix.
+# ---------------------------------------------------------------------------
+MTU_OVERHEAD = 80            # WireGuard + UDP + IP headers, rounded up
+MTU_FIX = 1500
+IFACE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@-]{0,14}\Z")
+
+
+def read_mtu(ifc):
+    """The MTU of `ifc` from /sys/class/net (CREDO_REMOTE_BRIDGE_SYS_NET for tests), or None."""
     base = os.environ.get("CREDO_REMOTE_BRIDGE_SYS_NET") or "/sys/class/net"
-    parts = []
-    for ifc in MTU_IFACES:
+    try:
+        with open(os.path.join(base, ifc, "mtu")) as fh:
+            return int(fh.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def default_route_iface():
+    """The interface of the IPv4 default route with the lowest metric (/proc/net/route,
+    CREDO_REMOTE_BRIDGE_PROC_ROUTE for tests); tailscale interfaces and odd names are
+    skipped; "eth0" when nothing fits."""
+    path = os.environ.get("CREDO_REMOTE_BRIDGE_PROC_ROUTE") or "/proc/net/route"
+    best = None
+    try:
+        with open(path) as fh:
+            lines = fh.read().splitlines()[1:]
+    except OSError:
+        lines = []
+    for ln in lines:
+        f = ln.split("\t")
+        if len(f) < 8 or f[1].strip() != "00000000" or f[7].strip() != "00000000":
+            continue
+        ifc = f[0].strip()
+        if ifc.startswith("tailscale") or not IFACE_RE.match(ifc):
+            continue
         try:
-            with open(os.path.join(base, ifc, "mtu")) as fh:
-                parts.append("%s MTU %d" % (ifc, int(fh.read().strip())))
-        except (OSError, ValueError):
-            parts.append("%s MTU unknown" % ifc)
+            metric = int(f[6])
+        except ValueError:
+            continue
+        if best is None or metric < best[0]:
+            best = (metric, ifc)
+    return best[1] if best else "eth0"
+
+
+def is_wsl():
+    path = os.environ.get("CREDO_REMOTE_BRIDGE_OSRELEASE") or "/proc/sys/kernel/osrelease"
+    try:
+        with open(path) as fh:
+            return "microsoft" in fh.read().lower()
+    except OSError:
+        return False
+
+
+def wsl_conf_state(ifc):
+    """How /etc/wsl.conf (CREDO_REMOTE_BRIDGE_WSL_CONF for tests) stands for the fix:
+    "fixed" (already sets the MTU of `ifc`), "command" ([boot] has a command= line),
+    "boot" ([boot] without command=) or "none" (no file or no [boot] section)."""
+    path = os.environ.get("CREDO_REMOTE_BRIDGE_WSL_CONF") or "/etc/wsl.conf"
+    try:
+        with open(path) as fh:
+            text = fh.read()
+    except (OSError, UnicodeDecodeError):
+        return "none"
+    if re.search(r"^[^#;\n]*ip link set (dev )?%s mtu " % re.escape(ifc), text, re.M):
+        return "fixed"
+    section, state = "", "none"
+    for raw in text.splitlines():
+        ln = raw.strip()
+        if not ln or ln[0] in "#;":
+            continue
+        if ln.startswith("[") and "]" in ln:
+            section = ln[1:ln.index("]")].strip().lower()
+            if section == "boot" and state == "none":
+                state = "boot"
+            continue
+        if section == "boot" and ln.split("=", 1)[0].strip().lower() == "command":
+            state = "command"
+    return state
+
+
+def mtu_check_lines():
+    """The MTU warning for `start` and `status`: [] when the outer interface has room for
+    the tailscale MTU plus MTU_OVERHEAD, or when either MTU is unknown (no verdict)."""
+    ifc = default_route_iface()
+    outer, inner = read_mtu(ifc), read_mtu("tailscale0")
+    if outer is None or inner is None or outer >= inner + MTU_OVERHEAD:
+        return []
+    need = inner + MTU_OVERHEAD
+    out = ["mtu:       WARNING - %s MTU %d is below tailscale0 MTU %d + %d (WireGuard/UDP "
+           "overhead): full-size packets over Funnel can be lost (ChatGPT sees -32603)"
+           % (ifc, outer, inner, MTU_OVERHEAD)]
+    if not is_wsl():
+        out.append("  fix:      raise the MTU of %s to at least %d if the network allows it (test: "
+                   "sudo ip link set dev %s mtu %d; persist it in the network config); see "
+                   "peer-remote.md Troubleshooting (MTU)" % (ifc, need, ifc, max(need, MTU_FIX)))
+        return out
+    cmd = "ip link set dev %s mtu %d" % (ifc, MTU_FIX)
+    out.append("  fix now:  sudo %s   (WSL2; lasts until WSL restarts)" % cmd)
+    state = wsl_conf_state(ifc)
+    if state == "fixed":
+        out.append("  persist:  /etc/wsl.conf already sets it; it applies after a WSL restart "
+                   "(PowerShell: wsl --shutdown)")
+    elif state == "command":
+        out.append("  persist:  the [boot] section of /etc/wsl.conf already has a command= line; "
+                   "extend it (sudo) so it also runs the fix, e.g. append \"; %s\"" % cmd)
+    elif state == "boot":
+        out.append("  persist:  sudo sed -i '/^\\[boot\\]/a command=\"%s\"' /etc/wsl.conf" % cmd)
+    else:
+        out.append("  persist:  printf '\\n[boot]\\ncommand=\"%s\"\\n' | sudo tee -a /etc/wsl.conf"
+                   % cmd)
+    out.append("  note:     %d assumes the Windows adapter allows it (PowerShell: "
+               "Get-NetIPInterface -AddressFamily IPv4 | Select InterfaceAlias,NlMtu); if a VPN "
+               "breaks afterwards, remove that wsl.conf line again" % MTU_FIX)
+    return out
+
+
+def print_mtu_check():
+    """Print the MTU warning (nothing when fine). Not in the mailbox role: its container
+    is not the machine that carries the Funnel path of the pc bridge."""
+    if not is_mailbox():
+        for ln in mtu_check_lines():
+            print(ln)
+
+
+def mtu_hint():
+    parts = []
+    for ifc in (default_route_iface(), "tailscale0"):
+        m = read_mtu(ifc)
+        parts.append("%s MTU %s" % (ifc, m if m is not None else "unknown"))
     return ("likely an MTU blackhole on a direct UDP path between the Funnel ingress and this "
             "machine (small packets pass, full-size TLS packets are lost). Measured here: %s. "
             "Check `ip link` (the outer interface needs room for the tailscale MTU plus about "
@@ -3036,6 +3159,7 @@ def run_funnel_check(args):
         print("funnel-check: TIMEOUT - TCP connected, but the TLS handshake got no answer "
               "within %g s" % timeout)
         print("funnel-check: hint: %s" % mtu_hint())
+        print_mtu_check()
         return 1
     except (ssl.SSLError, OSError) as exc:
         raw.close()
@@ -3057,6 +3181,7 @@ def run_funnel_check(args):
         print("funnel-check: TIMEOUT - the TLS handshake worked (%.2f s), but the HTTP answer "
               "did not come within %g s" % (t2 - t1, timeout))
         print("funnel-check: hint: %s" % mtu_hint())
+        print_mtu_check()
         return 1
     except (ssl.SSLError, OSError) as exc:
         print("funnel-check: FAILED - HTTP error: %s" % type(exc).__name__)
@@ -7018,6 +7143,7 @@ def run_start(args):
         return 2
     audit("start", port=port)
     print("credo remote bridge: on (127.0.0.1:%d, public https://%s/mcp)" % (port, host))
+    print_mtu_check()
     print_info(host)
     return 0
 
@@ -7073,6 +7199,7 @@ def run_status(_args):
     print("funnel:    %s" % {True: "443 -> this bridge", False: "not routed here",
                              None: "unknown"}[routed])
     print(public_path_line(read_json(sp("public-path.json"), {})))
+    print_mtu_check()
     print("federation: %s" % fed_status_line())
     if not is_mailbox():
         items = read_receipts()["items"]
