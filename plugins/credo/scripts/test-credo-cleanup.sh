@@ -741,7 +741,9 @@ mkdir "$ST/extracted"; echo old > "$ST/extracted/f"; touch -d '3 days ago' "$ST/
 o="$(helper own-rm "$ST/extracted")"
 contains "mtime older than birth refused" "modification time older than its birth" "$o"
 mkdir -p "$ST/sockdir"
-python3 -c 'import socket,sys; s=socket.socket(socket.AF_UNIX); s.bind(sys.argv[1])' "$ST/sockdir/daemon.sock"
+# bind by a relative name inside the dir: a long TMPDIR would exceed the 108-byte socket path limit
+python3 -c 'import os,socket,sys; os.chdir(sys.argv[1]); s=socket.socket(socket.AF_UNIX); s.bind("daemon.sock")' "$ST/sockdir"
+check "socket fixture created" yes "$([ -S "$ST/sockdir/daemon.sock" ] && echo yes || echo no)"
 o="$(helper own-rm "$ST/sockdir")"
 contains "explicit own-rm: socket inside refused" "socket, fifo or device" "$o"
 mkdir -p "$ST/busy"
