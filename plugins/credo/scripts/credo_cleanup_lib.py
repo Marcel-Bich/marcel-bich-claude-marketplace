@@ -44,6 +44,7 @@ for deletion.
 import ctypes
 import ctypes.util
 import glob
+import hashlib
 import json
 import ntpath
 import os
@@ -1025,7 +1026,8 @@ def foreign_inode(st, bt, since):
 
 def inspect_tree(p, st, since, limit_s=30.0):
     """Walk p (no symlink follow) and return (reason, TreeInfo). reason is set when p or anything
-    below it is foreign (see foreign_inode), a mount point, a linked worktree, a repository outside
+    below it is foreign (see foreign_inode; on POSIX also when owned by another uid), a mount point, a
+    linked worktree, a repository outside
     the temp roots or with linked worktrees, or when the walk did not finish in time (an
     incomplete walk proves nothing: refuse)."""
     info = TreeInfo()
@@ -1048,6 +1050,8 @@ def inspect_tree(p, st, since, limit_s=30.0):
                 info.special = info.special or path
         if not (stat.S_ISDIR(pst.st_mode) or stat.S_ISREG(pst.st_mode) or stat.S_ISLNK(pst.st_mode)):
             info.special = info.special or path
+        if not NT and pst.st_uid != os.getuid():
+            return "%s is owned by another user (uid %d)" % (path, pst.st_uid), info
         why = foreign_inode(pst, birth_time(path), since)
         if why:
             return "%s: %s" % (path, why), info
@@ -1172,10 +1176,21 @@ def git_tracked(p):
     return bool(out.stdout.strip(b"\0"))
 
 
+def scratchpad_id(sid):
+    """Claude Code's short scratchpad dir name for a session id (#247). It is the first 8 bytes of
+    sha256(lowercased id) as a big-endian integer, modulo 10**12, zero-padded to 12 digits. The
+    scratchpad then is <scratch base>/s/<id>/scratchpad. Derived from the id alone (never from the
+    environment); a different session maps to that dir only by a 1 in 10**12 hash collision."""
+    d = hashlib.sha256(sid.lower().encode("ascii")).digest()
+    return "%012d" % (int.from_bytes(d[:8], "big") % 10 ** 12)
+
+
 def session_bound_roots(sid):
     """Directories bound to the session by their name: the session TMPDIR and the Claude Code
-    scratchpad of this session id. Their children are owned; the roots themselves are not deleted
-    by own-rm."""
+    scratchpad of this session id, in the older layout <base>/<project>/<sid>/scratchpad and the
+    current one <base>/s/<scratchpad_id(sid)>/scratchpad. Their children are owned; the roots
+    themselves are not deleted by own-rm. A pad counts only as a real directory of this user with
+    no symlink anywhere on the way (private_dir: realpath == path)."""
     if not valid_sid(sid):
         return []
     roots = []
@@ -1183,8 +1198,10 @@ def session_bound_roots(sid):
         roots.append(session_tmp(sid))
     sb = scratch_base()
     if private_dir(sb, mode_0700=False):
-        for pad in glob.glob(os.path.join(glob.escape(sb), "*", sid, "scratchpad")):
-            if private_dir(pad, mode_0700=False):  # no symlink anywhere on the way (realpath == path)
+        pads = glob.glob(os.path.join(glob.escape(sb), "*", sid, "scratchpad"))
+        pads.append(os.path.join(sb, "s", scratchpad_id(sid), "scratchpad"))
+        for pad in pads:
+            if pad not in roots and private_dir(pad, mode_0700=False):
                 roots.append(pad)
     return roots
 
@@ -1372,6 +1389,9 @@ def _rm_contents(fd, path, top_dev, since, errors):
             st = os.stat(name, dir_fd=fd, follow_symlinks=False)
         except OSError as exc:
             errors.append("%s: %s" % (cpath, exc.strerror or exc))
+            continue
+        if st.st_uid != os.getuid():
+            errors.append("%s: owned by another user (uid %d), left alone" % (cpath, st.st_uid))
             continue
         if since is not False:
             why = foreign_inode(st, birth_time(name, dir_fd=fd), since)

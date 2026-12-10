@@ -302,6 +302,11 @@ m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 os.environ.pop("CREDO_SCRATCHPAD_DIR", None)
 d = m.default_scratchpad("/home/x/proj", "sid1")
 print("default_path_ok", d.endswith("/-home-x-proj/sid1/scratchpad") and d.startswith("/tmp/claude-"))
+sb = os.path.join(sys.argv[4], "scratch-base")
+fsid = "12345678-1234-4234-8234-123456789abc"
+print("old_layout_ok", m.default_scratchpad("/home/x/proj", fsid, sb) == os.path.join(sb, "-home-x-proj", fsid, "scratchpad"))
+os.makedirs(os.path.join(sb, "s", "482800571145", "scratchpad"))
+print("new_layout_ok", m.default_scratchpad("/home/x/proj", fsid, sb) == os.path.join(sb, "s", "482800571145", "scratchpad"))
 os.environ["CREDO_SCRATCHPAD_DIR"] = "/fixture/override"
 print("override_ok", m.default_scratchpad("/home/x/proj", "sid1") == "/fixture/override")
 note = m.save_scratchpad({"session_id": sys.argv[3], "cwd": sys.argv[4]}, sys.argv[2])
@@ -310,6 +315,8 @@ PYEOF
 PROJSR="$TMP/proj-sr"; mkdir -p "$PROJSR/.credo"
 out="$("$PY" "$SRIN" "$SR" "$SCR" "$SID" "$PROJSR" 2>&1)"
 case "$out" in *"default_path_ok True"*) ok "self-restart: default scratchpad path" 0 ;; *) ok "self-restart: default scratchpad path" 1 ;; esac
+case "$out" in *"old_layout_ok True"*) ok "self-restart: older scratchpad layout without the new dir" 0 ;; *) ok "self-restart: older scratchpad layout without the new dir" 1 ;; esac
+case "$out" in *"new_layout_ok True"*) ok "self-restart: current scratchpad layout s/<id>/scratchpad (#247)" 0 ;; *) ok "self-restart: current scratchpad layout s/<id>/scratchpad (#247)" 1 ;; esac
 case "$out" in *"override_ok True"*) ok "self-restart: CREDO_SCRATCHPAD_DIR override" 0 ;; *) ok "self-restart: CREDO_SCRATCHPAD_DIR override" 1 ;; esac
 case "$out" in *"saved_ok True True"*) ok "self-restart: save_scratchpad writes the snapshot" 0 ;; *) ok "self-restart: save_scratchpad writes the snapshot" 1 ;; esac
 out="$(env -u CLAUDE_CODE_SESSION_ID -u CREDO_SELF_RESTART_SESSION_ID CREDO_SELF_RESTART_TARGET_PID=$$ \

@@ -267,6 +267,85 @@ contains "scratchpad child removed" "removed $PAD/rel-clone" "$o"
 o="$(helper own-rm "$ST")"
 contains "TMPDIR root itself refused" "refused $ST" "$o"
 
+# --- 3a. current Claude Code scratchpad layout <base>/s/<12-digit id>/scratchpad (#247) ---------
+# The id is derived from the session id (first 8 bytes of sha256(lowercased id), big-endian,
+# modulo 10**12, zero-padded); no ledger entry is needed inside it, like for the session TMPDIR.
+padid() { python3 -c 'import hashlib,sys; print("%012d" % (int.from_bytes(hashlib.sha256(sys.argv[1].lower().encode()).digest()[:8], "big") % 10**12))' "$1"; }
+PAD2="$TMP/scratch/s/$(padid "$SA")/scratchpad"
+mkdir -p "$PAD2"; chmod 700 "$TMP/scratch/s" "$(dirname "$PAD2")" "$PAD2"
+check "pad id derivation (pinned value)" "482800571145" "$(padid 12345678-1234-4234-8234-123456789abc)"
+check "library derives the same pad id" "$(padid "$SA")" \
+    "$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import credo_cleanup_lib as L; print(L.scratchpad_id(sys.argv[2]))' "$SCRIPT_DIR" "$SA" 2>&1)"
+check "pad id is case-insensitive" "$(padid "$SA")" "$(padid "$(printf '%s' "$SA" | tr a-f A-F)")"
+sleep 0.05
+# the item's repro: a subagent creates a dir and a file through python, nothing in the ledger
+python3 -c 'import os,sys; os.makedirs(sys.argv[1] + "/x"); open(sys.argv[1] + "/x/a", "w").write("1")' "$PAD2"
+mkdir "$PAD2/t15"; echo r > "$PAD2/r"; echo '{}' > "$PAD2/s.json"
+o="$(helper own-rm "$PAD2/x" "$PAD2/t15" "$PAD2/r" "$PAD2/s.json")"
+contains "repro: python-created dir in the new-layout scratchpad removed" "removed $PAD2/x" "$o"
+contains "mkdir-created dir removed" "removed $PAD2/t15" "$o"
+contains "redirect-created file removed" "removed $PAD2/r" "$o"
+contains "second redirect-created file removed" "removed $PAD2/s.json" "$o"
+check "repro dir gone" no "$(exists "$PAD2/x")"
+# a recorded file the session rewrites with a new inode stays eligible inside the scratchpad
+sub_write_pad() { # <file path>: a Write by a subagent, recorded in the parent's ledger
+    N=$((N + 1))
+    local hin
+    hin="$(printf '{"session_id":"%s","agent_id":"agent-sub247","tool_name":"Write","tool_use_id":"tu%s","cwd":"%s","tool_input":{"file_path":"%s"}}' \
+        "$SA" "$N" "$R" "$1")"
+    printf '%s' "$hin" | python3 -I "$SHIM" "$OVJ" "$LEDGER" pre >/dev/null
+    echo 'print(1)' > "$1"
+    printf '%s' "$hin" | python3 -I "$SHIM" "$OVJ" "$LEDGER" post
+}
+sub_write_pad "$PAD2/capture_all.py"
+rm "$PAD2/capture_all.py"; echo 'print(2)' > "$PAD2/capture_all.py.new"; mv "$PAD2/capture_all.py.new" "$PAD2/capture_all.py"
+o="$(helper own-rm "$PAD2/capture_all.py")"
+contains "rewritten (new inode) scratchpad file removed" "removed $PAD2/capture_all.py" "$o"
+# same rewrite outside the session roots: the ledger rule is unchanged
+write_call "$R/rewritten.txt"
+rm "$R/rewritten.txt"; echo again > "$R/rewritten.txt"
+o="$(helper own-rm "$R/rewritten.txt")"
+contains "rewritten file outside the session roots still refused" "replaced since it was recorded" "$o"
+check "rewritten file outside kept" yes "$(exists "$R/rewritten.txt")"
+# guards inside the new-layout scratchpad
+o="$(helper own-rm "$PAD2")"
+contains "new-layout scratchpad root itself refused" "refused $PAD2" "$o"
+check "new-layout scratchpad root kept" yes "$(exists "$PAD2")"
+mkdir -p "$TMP/precious247"; echo keep > "$TMP/precious247/data"
+ln -s "$TMP/precious247" "$PAD2/escape"
+o="$(helper own-rm "$PAD2/escape/data")"
+contains "symlink escape out of the scratchpad refused" "refused $TMP/precious247/data" "$o"
+o="$(helper own-rm "$PAD2/escape")"
+contains "scratchpad symlink unlinked, not followed" "removed $PAD2/escape" "$o"
+check "symlink escape target kept" yes "$(exists "$TMP/precious247/data")"
+mkdir "$PAD2/moved-in"; echo old > "$PAD2/moved-in/f"; touch -d '2001-01-01 00:00:00' "$PAD2/moved-in/f"
+o="$(helper own-rm "$PAD2/moved-in")"
+contains "pre-dated content in the scratchpad refused" "refused $PAD2/moved-in" "$o"
+check "pre-dated content kept" yes "$(exists "$PAD2/moved-in/f")"
+mkdir "$PAD2/kept247"
+cp "$CREDO_GLOBAL" "$TMP/cfg/config.bak247"
+printf 'cleanup:\n  keep_paths:\n    - %s\n    - %s\n' "$ST/keepme" "$PAD2/kept247" > "$CREDO_GLOBAL"
+o="$(helper own-rm "$PAD2/kept247")"
+cp "$TMP/cfg/config.bak247" "$CREDO_GLOBAL"
+contains "denylist (keep_paths) wins inside the scratchpad" "owner's keep list" "$o"
+check "keep_paths entry in the scratchpad kept" yes "$(exists "$PAD2/kept247")"
+# another session's new-layout scratchpad and a foreign 12-digit dir are no own roots
+PADB="$TMP/scratch/s/$(padid "$SB")/scratchpad"
+mkdir -p "$PADB/theirs"; chmod 700 "$(dirname "$PADB")" "$PADB"
+mkdir -p "$TMP/scratch/s/000000000000/scratchpad/other"
+o="$(helper own-rm "$PADB/theirs" "$TMP/scratch/s/000000000000/scratchpad/other")"
+contains "other session's scratchpad refused" "refused $PADB/theirs" "$o"
+contains "unrelated 12-digit scratchpad refused" "refused $TMP/scratch/s/000000000000/scratchpad/other" "$o"
+check "other session's scratchpad content kept" yes "$(exists "$PADB/theirs")"
+# a symlinked scratchpad (the session's pad path points elsewhere) is never a root
+mkdir -p "$TMP/scratch247/s/$(padid "$SA")" "$TMP/elsewhere247/inner"
+ln -s "$TMP/elsewhere247" "$TMP/scratch247/s/$(padid "$SA")/scratchpad"
+o="$(CREDO_TEST_OV_EXTRA="{\"scratch_base\": \"$TMP/scratch247\"}" helper own-rm "$TMP/scratch247/s/$(padid "$SA")/scratchpad/inner")"
+contains "symlinked scratchpad is no session root" "refused $TMP/elsewhere247/inner" "$o"
+check "symlinked scratchpad target kept" yes "$(exists "$TMP/elsewhere247/inner")"
+# the ledger records a subagent's Write under the parent session id (one ledger per session)
+contains "subagent Write lands in the parent's ledger" '"agent_id": "agent-sub247"' "$(grep 'capture_all.py' "$LEDGER_FILE")"
+
 # --- 3b. throwaway scripts of the main agent and of a subagent (#200) ------------------------
 # A subagent shares the session id (hook input session_id, $CLAUDE_CODE_SESSION_ID) and the
 # session TMPDIR; its Write calls land in its own transcript under <session>/subagents/. own-rm
