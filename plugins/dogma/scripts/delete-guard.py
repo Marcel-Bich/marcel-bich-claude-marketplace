@@ -32,6 +32,7 @@ import json
 import os
 import re
 import copy
+import hashlib
 import shlex
 import sys
 import time
@@ -212,10 +213,20 @@ def _own_plain_dir(path):
         return False
 
 
+def scratchpad_id(session_id):
+    """Claude Code's short scratchpad dir name for a session id: the first 8 bytes of
+    sha256(lowercased id) as a big-endian integer, modulo 10**12, zero-padded to 12 digits.
+    Same derivation as credo's scratchpad_id (credo_cleanup_lib.py); kept in sync by a pinned test."""
+    digest = hashlib.sha256(session_id.lower().encode("ascii")).digest()
+    return "%012d" % (int.from_bytes(digest[:8], "big") % 10 ** 12)
+
+
 def session_dirs(session_id):
     """The directories bound to this session by name: the credo session TMPDIR
-    /tmp/credo-tmp-<uid>/<session_id> and the Claude Code scratchpads /tmp/claude-<uid>/<project>/<session_id>/
-    scratchpad. Only real directories owned by this user count (no symlink on the way); POSIX only.
+    /tmp/credo-tmp-<uid>/<session_id> and the Claude Code scratchpads, in the older layout
+    /tmp/claude-<uid>/<project>/<session_id>/scratchpad and the current one
+    /tmp/claude-<uid>/s/<scratchpad_id(session_id)>/scratchpad. Only real directories owned by this user
+    count (no symlink on the way); POSIX only.
     DOGMA_SESSION_TMP_BASE and DOGMA_SESSION_SCRATCH_BASE replace the two bases (tests)."""
     if not session_id or not SESSION_ID_RE.match(session_id) or session_id.strip(".") == "" or ".." in session_id:
         return []
@@ -233,9 +244,11 @@ def session_dirs(session_id):
             projects = os.listdir(base)
         except OSError:
             projects = []
-        for project in projects:
-            pad = os.path.join(base, project, session_id, "scratchpad")
-            if _own_plain_dir(pad):
+        # "s" holds the current layout, keyed by pad id: never treat it as an older-layout project folder
+        pads = [os.path.join(base, project, session_id, "scratchpad") for project in projects if project != "s"]
+        pads.append(os.path.join(base, "s", scratchpad_id(session_id), "scratchpad"))
+        for pad in pads:
+            if pad not in roots and _own_plain_dir(pad):
                 roots.append(pad)
     return roots
 
