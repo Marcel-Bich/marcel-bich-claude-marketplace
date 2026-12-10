@@ -159,8 +159,8 @@ worktrees, repositories outside the temp roots, git-tracked files, `cleanup.keep
 LOCAL config, any tree with an entry owned by another user, any tree with content born before
 the entry or with a modification time older than its birth (moved in, extracted, copied with
 preserved times; on the Windows side, without birth time, any file whose NTFS file id changed),
-a socket or fifo, a process with its cwd or an open file inside, and a change within the last 2 minutes. Symlinks are unlinked,
-never followed. A refusal or failure is a report line, never a blocker: note the path for the
+a socket or fifo, a process with its cwd or an open file inside, and a change within the last
+2 minutes. Symlinks are unlinked, never followed. A refusal or failure is a report line, never a blocker: note the path for the
 owner and carry on. `credo-cleanup.py report` lists what the ledger recorded. The ledger guard
 (tool calls that write the ledger or the keep list are denied) protects against mistakes, not
 against the same user on purpose (string building or a script gets past a text check); the

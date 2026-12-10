@@ -288,7 +288,7 @@ contains "redirect-created file removed" "removed $PAD2/r" "$o"
 contains "second redirect-created file removed" "removed $PAD2/s.json" "$o"
 check "repro dir gone" no "$(exists "$PAD2/x")"
 # a recorded file the session rewrites with a new inode stays eligible inside the scratchpad
-sub_write_pad() { # <file path>: a Write by a subagent, recorded in the parent's ledger
+sub_write_pad() { # <file path> - a Write by a subagent, recorded in the parent's ledger
     N=$((N + 1))
     local hin
     hin="$(printf '{"session_id":"%s","agent_id":"agent-sub247","tool_name":"Write","tool_use_id":"tu%s","cwd":"%s","tool_input":{"file_path":"%s"}}' \
@@ -301,7 +301,7 @@ sub_write_pad "$PAD2/capture_all.py"
 rm "$PAD2/capture_all.py"; echo 'print(2)' > "$PAD2/capture_all.py.new"; mv "$PAD2/capture_all.py.new" "$PAD2/capture_all.py"
 o="$(helper own-rm "$PAD2/capture_all.py")"
 contains "rewritten (new inode) scratchpad file removed" "removed $PAD2/capture_all.py" "$o"
-# same rewrite outside the session roots: the ledger rule is unchanged
+# same rewrite outside the session roots - the ledger rule is unchanged
 write_call "$R/rewritten.txt"
 rm "$R/rewritten.txt"; echo again > "$R/rewritten.txt"
 o="$(helper own-rm "$R/rewritten.txt")"
