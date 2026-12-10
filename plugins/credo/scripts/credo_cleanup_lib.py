@@ -1026,7 +1026,7 @@ def foreign_inode(st, bt, since):
 
 def inspect_tree(p, st, since, limit_s=30.0):
     """Walk p (no symlink follow) and return (reason, TreeInfo). reason is set when p or anything
-    below it is foreign (see foreign_inode; on POSIX also: owned by another uid), a mount point, a
+    below it is foreign (see foreign_inode; on POSIX also when owned by another uid), a mount point, a
     linked worktree, a repository outside
     the temp roots or with linked worktrees, or when the walk did not finish in time (an
     incomplete walk proves nothing: refuse)."""
@@ -1177,10 +1177,10 @@ def git_tracked(p):
 
 
 def scratchpad_id(sid):
-    """Claude Code's short scratchpad dir name for a session id (#247): the first 8 bytes of
+    """Claude Code's short scratchpad dir name for a session id (#247). It is the first 8 bytes of
     sha256(lowercased id) as a big-endian integer, modulo 10**12, zero-padded to 12 digits. The
     scratchpad then is <scratch base>/s/<id>/scratchpad. Derived from the id alone (never from the
-    environment); a different session maps to that dir only by a 1:10**12 hash collision."""
+    environment); a different session maps to that dir only by a 1 in 10**12 hash collision."""
     d = hashlib.sha256(sid.lower().encode("ascii")).digest()
     return "%012d" % (int.from_bytes(d[:8], "big") % 10 ** 12)
 
@@ -1389,6 +1389,9 @@ def _rm_contents(fd, path, top_dev, since, errors):
             st = os.stat(name, dir_fd=fd, follow_symlinks=False)
         except OSError as exc:
             errors.append("%s: %s" % (cpath, exc.strerror or exc))
+            continue
+        if st.st_uid != os.getuid():
+            errors.append("%s: owned by another user (uid %d), left alone" % (cpath, st.st_uid))
             continue
         if since is not False:
             why = foreign_inode(st, birth_time(name, dir_fd=fd), since)
