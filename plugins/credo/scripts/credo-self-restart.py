@@ -1907,13 +1907,23 @@ def pending_worker(marker):
     return None
 
 
-def default_scratchpad(cwd, sid):
-    """Claude Code session scratchpad: /tmp/claude-<uid>/<slug(cwd)>/<session>/scratchpad.
-    CREDO_SCRATCHPAD_DIR overrides it (tests, unusual layouts)."""
+def default_scratchpad(cwd, sid, base=None):
+    """Claude Code session scratchpad: the current layout /tmp/claude-<uid>/s/<12-digit id derived
+    from the session id>/scratchpad when that dir exists (#247), else the older
+    /tmp/claude-<uid>/<slug(cwd)>/<session>/scratchpad. CREDO_SCRATCHPAD_DIR overrides it (tests,
+    unusual layouts); base replaces /tmp/claude-<uid> (tests)."""
     env = os.environ.get("CREDO_SCRATCHPAD_DIR")
     if env:
         return env
-    return os.path.join("/tmp", "claude-%d" % os.getuid(), slug(cwd), sid, "scratchpad")
+    base = base or os.path.join("/tmp", "claude-%d" % os.getuid())
+    try:
+        import credo_cleanup_lib
+        pad = os.path.join(base, "s", credo_cleanup_lib.scratchpad_id(sid), "scratchpad")
+        if os.path.isdir(pad):
+            return pad
+    except Exception:  # noqa: BLE001 - no lib or an odd id: the older layout
+        pass
+    return os.path.join(base, slug(cwd), sid, "scratchpad")
 
 
 def save_scratchpad(plan, scratchpad=None):

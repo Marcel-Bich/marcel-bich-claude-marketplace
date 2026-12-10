@@ -102,7 +102,12 @@ this), and the helper deletes only in these places:
 
 - inside the session TMPDIR (`/tmp/credo-tmp-<uid>/<session id>/`, a private 0700 dir) and the
   Claude Code scratchpad of the session (path derived from the session id, never from an
-  environment variable);
+  environment variable: `/tmp/claude-<uid>/s/<12-digit hash of the id>/scratchpad`, or the older
+  `/tmp/claude-<uid>/<project>/<session id>/scratchpad`). Inside these two roots no ledger entry
+  is needed: whatever the session or its subagents made there (Write, a script, `mkdir`, a
+  redirect), also a file rewritten with a new inode, may go, as long as it was born after the root,
+  has no older modification time, belongs to this user, does not lie behind a symlink and is not
+  on the denylist; the root itself never goes;
 - a single FILE the Write/Edit tool created in a temp dir (`/tmp`, `/var/tmp`, `/dev/shm`), born
   after that call started, when the hook ledger recorded it AND the session's own transcript holds
   a successful Write/Edit call for exactly that path (a directory the Write created on the way,
@@ -151,7 +156,7 @@ quote>"` moves a result to `~/.local/share/credo/keep/<project>/<name>/`; only t
 a kept result, by hand). Even inside these places the helper refuses `/`, the home and its
 parents, `~/.claude*/**` and `$CLAUDE_CONFIG_DIR`, mount points (bind mounts included), linked
 worktrees, repositories outside the temp roots, git-tracked files, `cleanup.keep_paths` of the
-LOCAL config, any tree with content born before the entry or with a modification time older than
+LOCAL config, any tree with an entry owned by another user, any tree with content born before the entry or with a modification time older than
 its birth (moved in, extracted, copied with preserved times; on the Windows side, without birth
 time, any file whose NTFS file id changed), a socket or fifo, a process with
 its cwd or an open file inside, and a change within the last 2 minutes. Symlinks are unlinked,
