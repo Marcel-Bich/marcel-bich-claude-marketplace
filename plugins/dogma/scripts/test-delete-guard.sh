@@ -803,6 +803,9 @@ sd_expect "old layout still recognised" "yes" "$(printf '%s\n' "$got" | grep -qx
 sd_expect "another session's new-layout pad not recognised" "no" "$(printf '%s\n' "$got" | grep -qF "/s/$ID2/" && echo yes || echo no)"
 sd_expect "the other session gets only its own pad" "$SDB/s/$ID2/scratchpad" "$(sd_call session_dirs "$S2")"
 sd_expect "symlinked new-layout pad not recognised" "" "$(sd_call session_dirs "$S3")"
+# a session id that equals another session's 12-digit pad id must not get that pad through the
+# old-layout scan (the "s" folder is no project)
+sd_expect "pad id as session id does not get the other session's pad" "" "$(sd_call session_dirs "$ID1")"
 # a symlinked id directory on the way does not count either
 mkdir -p "$T/idtarget/scratchpad"
 S4="12345678-1234-4234-8234-123456789abf"

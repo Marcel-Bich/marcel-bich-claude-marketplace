@@ -244,7 +244,8 @@ def session_dirs(session_id):
             projects = os.listdir(base)
         except OSError:
             projects = []
-        pads = [os.path.join(base, project, session_id, "scratchpad") for project in projects]
+        # "s" holds the current layout, keyed by pad id: never treat it as an older-layout project folder
+        pads = [os.path.join(base, project, session_id, "scratchpad") for project in projects if project != "s"]
         pads.append(os.path.join(base, "s", scratchpad_id(session_id), "scratchpad"))
         for pad in pads:
             if pad not in roots and _own_plain_dir(pad):
