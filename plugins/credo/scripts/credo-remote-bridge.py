@@ -63,13 +63,14 @@ the message. Each identity has its own read position, so the agent needs no curs
 State (machine-wide, all profiles): $CREDO_REMOTE_BRIDGE_DIR, default
 ~/.claude/credo/remote-bridge (0700): oauth-state.json, pair.json, replies.json,
 cursors.json, inbox/, pending/, audit.log, bridge.log, bridge.pid, enabled, wake.json,
-wakes.json, tls/.
+wakes.json, public-path.json, tls/.
 
 Config (credo config, builtin < global < profile; the project layer is never read):
 remote.bridge.* - see templates/config.default.yaml.
 
 Usage: credo-remote-bridge.py <command>
-  start | stop | status | ensure | serve | pair | revoke | info | sign-setup | sign-rotate
+  start | stop | status [--probe] | funnel-check [--host <name>] | ensure | serve | pair
+  revoke | info | sign-setup | sign-rotate
   import-state <file> | post --session <id> <text> | wake setup|off|status|test
   mailbox-setup <folder> [--name <node>] | mailbox-link <url> | mailbox-link --off
 
@@ -2726,6 +2727,350 @@ def read_proxy_header(sock):
 
 
 # ---------------------------------------------------------------------------
+# public (Funnel) path health (item #243). A Funnel connection carries the internet
+# client's address in its PROXY header; a tailnet source or loopback is not the public
+# path. A public TLS handshake that stalls after the ClientHello is the symptom of a path
+# that drops full-size packets (MTU blackhole): ChatGPT only sees -32603.
+# ---------------------------------------------------------------------------
+TAILNET_NETS = (ipaddress.ip_network("100.64.0.0/10"), ipaddress.ip_network("fd7a:115c:a1e0::/48"))
+PUBLIC_PATH_FLUSH = 2        # seconds: the daemon writes public-path.json at most this often
+PUBLIC_PATH_MOVE = 60        # seconds a recorded time must move before it is written again
+PUBLIC_PATH_BROKEN = 2       # handshake timeouts in a row (no success since) = BROKEN
+PUBLIC_PATH_HINT = "see peer-remote.md Troubleshooting (MTU), run funnel-check"
+
+
+def is_tailnet(ip):
+    try:
+        a = ipaddress.ip_address(str(ip))
+    except ValueError:
+        return False
+    if getattr(a, "ipv4_mapped", None):
+        a = a.ipv4_mapped
+    return any(a.version == n.version and a in n for n in TAILNET_NETS)
+
+
+def is_public_source(ip):
+    """True for a client address that came over the internet (Funnel), not the tailnet
+    or this machine."""
+    try:
+        a = ipaddress.ip_address(str(ip))
+    except ValueError:
+        return False
+    if getattr(a, "ipv4_mapped", None):
+        a = a.ipv4_mapped
+    return not (a.is_loopback or a.is_unspecified or is_tailnet(a))
+
+
+class PublicPath(object):
+    """public-path.json (0600): epoch seconds of the last public MCP request and the last
+    public TLS handshake that worked, and the public handshakes that timed out after the
+    ClientHello since that last working one (no addresses are kept). Changes are written
+    by the housekeeping loop at most every PUBLIC_PATH_FLUSH seconds, and a change counts
+    only when the fail count changed or a time moved by more than PUBLIC_PATH_MOVE seconds
+    against the written state, so steady traffic or a flood of broken handshakes cannot
+    turn into a stream of writes."""
+
+    KEYS = ("last_request", "last_hs_ok", "fails", "first_fail", "last_fail")
+
+    def __init__(self, path=None):
+        self.path = path or sp("public-path.json")
+        self.lock = threading.Lock()
+        d = read_json(self.path, {}) or {}
+        self.d = dict((k, d[k]) for k in self.KEYS
+                      if isinstance(d, dict) and isinstance(d.get(k), (int, float)))
+        self.saved = dict(self.d)             # what the file holds
+        self.dirty = False
+
+    def _moved(self, key):
+        """(lock held) The time `key` moved far enough from the written one to be saved."""
+        return abs(float(self.d.get(key) or 0) - float(self.saved.get(key) or 0)) \
+            > PUBLIC_PATH_MOVE
+
+    def request(self):
+        with self.lock:
+            self.d["last_request"] = time.time()
+            self.dirty = self.dirty or self._moved("last_request")
+
+    def hs_ok(self):
+        with self.lock:
+            self.d["last_hs_ok"] = time.time()
+            reset = "fails" in self.d
+            for k in ("fails", "first_fail", "last_fail"):
+                self.d.pop(k, None)
+            self.dirty = self.dirty or reset or self._moved("last_hs_ok")
+
+    def hs_timeout(self):
+        now = time.time()
+        with self.lock:
+            first = not self.d.get("fails")
+            self.d["fails"] = int(self.d.get("fails") or 0) + 1
+            if first:
+                self.d["first_fail"] = now
+            self.d["last_fail"] = now
+            self.dirty = True
+        if first:
+            log("public path: a TLS handshake from the internet timed out after the "
+                "ClientHello (likely an MTU blackhole on the Funnel path; %s)" % PUBLIC_PATH_HINT)
+
+    def flush(self):
+        with self.lock:
+            if not self.dirty:
+                return
+            d, self.dirty = dict(self.d), False
+            self.saved = dict(d)
+        try:
+            write_json(self.path, d)
+        except OSError as exc:
+            log("public path state not written: %s" % type(exc).__name__)
+
+
+def public_path_line(d):
+    """The `status` line for the public path (public-path.json)."""
+    d = d if isinstance(d, dict) else {}
+
+    def num(k):
+        v = d.get(k)
+        return float(v) if isinstance(v, (int, float)) and v > 0 else 0.0
+
+    def when(t):
+        return "%s (%s)" % (ago(time.time() - t), local_time(t))
+
+    fails = int(num("fails"))
+    req, hs = num("last_request"), num("last_hs_ok")
+    if fails:
+        # a public request (any POST /mcp over Funnel, before authentication) proves the
+        # path carried a full request; it is not necessarily a successful tool call
+        good = when(req) if req else "none recorded"
+        return "public path: %s - %d TLS handshake%s timed out since %s, last public MCP " \
+               "request %s; %s" % (
+            "BROKEN" if fails >= PUBLIC_PATH_BROKEN else "WARNING", fails,
+            "s" if fails != 1 else "", local_time(num("first_fail")), good, PUBLIC_PATH_HINT)
+    if req:
+        return "public path: ok - last public MCP request %s" % when(req)
+    if hs:
+        return ("public path: ok - TLS handshakes from the internet succeed (last %s); no "
+                "public MCP request recorded yet" % when(hs))
+    return "public path: no public connection recorded yet (funnel-check tests it)"
+
+
+# ---------------------------------------------------------------------------
+# funnel-check (item #243): connect to the bridge through its PUBLIC Funnel address, the
+# way ChatGPT does. The name is resolved by a public resolver (one plain DNS query over
+# UDP), because the tailnet's MagicDNS answers with the tailnet address and the probe
+# would then never touch the public path.
+# ---------------------------------------------------------------------------
+PROBE_RESOLVER = "1.1.1.1"
+PROBE_TIMEOUT = 8.0
+MTU_IFACES = ("eth0", "tailscale0")
+
+
+def dns_query_packet(name, qtype, qid):
+    q = b"".join(bytes([len(p)]) + p.encode("ascii") for p in name.rstrip(".").split(".")) + b"\0"
+    return qid.to_bytes(2, "big") + b"\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00" + q \
+        + qtype.to_bytes(2, "big") + b"\x00\x01"
+
+
+def _dns_skip_name(data, i):
+    while True:
+        n = data[i]
+        if n == 0:
+            return i + 1
+        if n & 0xC0 == 0xC0:
+            return i + 2
+        i += 1 + n
+
+
+def dns_parse_answers(data, qid, qtype):
+    """The addresses of type qtype (1 = A, 28 = AAAA) in a DNS response, [] for anything
+    else (wrong id, error code, truncated)."""
+    try:
+        if len(data) < 12 or int.from_bytes(data[:2], "big") != qid:
+            return []
+        if not data[2] & 0x80 or data[3] & 0x0F:
+            return []
+        qd, an = int.from_bytes(data[4:6], "big"), int.from_bytes(data[6:8], "big")
+        i = 12
+        for _ in range(qd):
+            i = _dns_skip_name(data, i) + 4
+        out = []
+        for _ in range(an):
+            i = _dns_skip_name(data, i)
+            t, cls = int.from_bytes(data[i:i + 2], "big"), int.from_bytes(data[i + 2:i + 4], "big")
+            ln = int.from_bytes(data[i + 8:i + 10], "big")
+            rd = data[i + 10:i + 10 + ln]
+            if len(rd) != ln:
+                return []
+            i += 10 + ln
+            if t == qtype and cls == 1 and t == 1 and ln == 4:
+                out.append(str(ipaddress.IPv4Address(rd)))
+            elif t == qtype and cls == 1 and t == 28 and ln == 16:
+                out.append(str(ipaddress.IPv6Address(rd)))
+        return out
+    except (IndexError, ValueError):
+        return []
+
+
+def resolver_addr(server):
+    """(host, port) of a resolver given as "host", "host:port", a bare IPv6 address or
+    "[ipv6]:port"; None when unusable."""
+    s = str(server or "").strip()
+    m = re.fullmatch(r"\[([0-9A-Fa-f:.]+)\](?::(\d{1,5}))?", s)
+    if m:
+        host, port = m.group(1), m.group(2)
+    elif s.startswith("["):
+        return None
+    elif s.count(":") == 1:
+        host, port = s.split(":")
+        if not port.isdigit():
+            return None
+    else:
+        host, port = s, None
+    port = int(port) if port else 53
+    if not host or not 0 < port < 65536:
+        return None
+    return host, port
+
+
+def dns_resolve(name, server, timeout=3.0):
+    """A (then AAAA) records of name from one resolver (resolver_addr forms), [] on any
+    failure. Bounded: one UDP query per type, timeout seconds each."""
+    addr = resolver_addr(server)
+    if addr is None:
+        return []
+    host, port = addr
+    for qtype in (1, 28):
+        qid = secrets.randbelow(65536)
+        try:
+            fam = socket.AF_INET6 if ":" in host else socket.AF_INET
+            with socket.socket(fam, socket.SOCK_DGRAM) as s:
+                s.settimeout(timeout)
+                s.sendto(dns_query_packet(name, qtype, qid), (host, port))
+                data, _ = s.recvfrom(4096)
+        except (OSError, ValueError, UnicodeError):
+            continue
+        got = dns_parse_answers(data, qid, qtype)
+        if got:
+            return got
+    return []
+
+
+def system_resolve(name):
+    over = os.environ.get("CREDO_REMOTE_BRIDGE_PROBE_SYSTEM_ADDR")   # test knob
+    if over:
+        return [over]
+    try:
+        infos = socket.getaddrinfo(name, 443, proto=socket.IPPROTO_TCP)
+    except (OSError, UnicodeError):
+        return []
+    return list(dict.fromkeys(i[4][0] for i in infos))
+
+
+def mtu_hint():
+    base = os.environ.get("CREDO_REMOTE_BRIDGE_SYS_NET") or "/sys/class/net"
+    parts = []
+    for ifc in MTU_IFACES:
+        try:
+            with open(os.path.join(base, ifc, "mtu")) as fh:
+                parts.append("%s MTU %d" % (ifc, int(fh.read().strip())))
+        except (OSError, ValueError):
+            parts.append("%s MTU unknown" % ifc)
+    return ("likely an MTU blackhole on a direct UDP path between the Funnel ingress and this "
+            "machine (small packets pass, full-size TLS packets are lost). Measured here: %s. "
+            "Check `ip link` (the outer interface needs room for the tailscale MTU plus about "
+            "80 bytes of WireGuard/UDP overhead) and see peer-remote.md Troubleshooting "
+            "(\"-32603 / TLS handshake timeout over Funnel\")." % ", ".join(parts))
+
+
+def probe_host():
+    rec = daemon_record()
+    base = rec.get("base") if rec else ""
+    host = urllib.parse.urlsplit(base).hostname if base else ""
+    if host and host != "localhost":
+        return host
+    return public_host()
+
+
+def run_funnel_check(args):
+    """Exit 0: the public path works; 1: it does not (timeout or error); 2: no verdict
+    (no host, no public address, or only a tailnet address)."""
+    host = getattr(args, "host", None) or probe_host()
+    if not host:
+        print("funnel-check: no public host (is Tailscale up? or set remote.bridge.host)")
+        return 2
+    env = os.environ.get("CREDO_REMOTE_BRIDGE_PROBE_RESOLVER")
+    resolver = env if env is not None else str(config().get("probe_resolver", PROBE_RESOLVER) or "")
+    port = int(envnum("CREDO_REMOTE_BRIDGE_PROBE_PORT", 443))
+    timeout = envnum("CREDO_REMOTE_BRIDGE_PROBE_TIMEOUT", PROBE_TIMEOUT)
+    addrs, via = [], ""
+    if resolver:
+        addrs, via = dns_resolve(host, resolver), "public resolver %s" % resolver
+    if not addrs:
+        addrs = system_resolve(host)
+        via = "system resolver" + (" (the public resolver %s gave no answer)" % resolver
+                                   if resolver else "")
+    public = [a for a in addrs if not is_tailnet(a)]
+    if not public:
+        if addrs:
+            print("funnel-check: %s -> %s (%s): a tailnet address (MagicDNS). A probe there "
+                  "goes over the tailnet, not the public Funnel path, so it proves nothing "
+                  "about what ChatGPT sees; set remote.bridge.probe_resolver to a public "
+                  "resolver this machine can reach." % (host, addrs[0], via))
+        else:
+            print("funnel-check: %s does not resolve (%s)" % (host, via))
+        return 2
+    ip = public[0]
+    print("funnel-check: %s -> %s (%s), port %d" % (host, ip, via, port))
+    ctx = ssl.create_default_context(cafile=os.environ.get("CREDO_REMOTE_BRIDGE_PROBE_CA") or None)
+    t0 = time.monotonic()
+    try:
+        raw = socket.create_connection((ip, port), timeout=timeout)
+    except OSError as exc:
+        print("funnel-check: FAILED - no TCP connection (%s)" % type(exc).__name__)
+        return 1
+    t1 = time.monotonic()
+    try:
+        raw.settimeout(timeout)
+        conn = ctx.wrap_socket(raw, server_hostname=host)
+    except (socket.timeout, TimeoutError):
+        raw.close()
+        print("funnel-check: TIMEOUT - TCP connected, but the TLS handshake got no answer "
+              "within %g s" % timeout)
+        print("funnel-check: hint: %s" % mtu_hint())
+        return 1
+    except (ssl.SSLError, OSError) as exc:
+        raw.close()
+        print("funnel-check: FAILED - TLS error after %.2f s: %s" % (
+            time.monotonic() - t1, getattr(exc, "reason", None) or type(exc).__name__))
+        return 1
+    t2 = time.monotonic()
+    try:
+        with conn:
+            conn.sendall(("GET /.well-known/oauth-protected-resource HTTP/1.1\r\nHost: %s\r\n"
+                          "Connection: close\r\n\r\n" % host).encode("ascii"))
+            data = b""
+            while len(data) < 65536 and b"\r\n" not in data:
+                c = conn.recv(4096)
+                if not c:
+                    break
+                data += c
+    except (socket.timeout, TimeoutError):
+        print("funnel-check: TIMEOUT - the TLS handshake worked (%.2f s), but the HTTP answer "
+              "did not come within %g s" % (t2 - t1, timeout))
+        print("funnel-check: hint: %s" % mtu_hint())
+        return 1
+    except (ssl.SSLError, OSError) as exc:
+        print("funnel-check: FAILED - HTTP error: %s" % type(exc).__name__)
+        return 1
+    m = re.match(rb"HTTP/1\.[01] (\d{3})", data)
+    if not m:
+        print("funnel-check: FAILED - no HTTP answer after the TLS handshake")
+        return 1
+    print("funnel-check: ok - TLS handshake %.2f s, HTTP %s after %.2f s over the public "
+          "Funnel path" % (t2 - t1, m.group(1).decode(), time.monotonic() - t0))
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # MCP tools
 # ---------------------------------------------------------------------------
 # #238 D: chats fetch what waits for them first, without the user naming a sender
@@ -4493,6 +4838,8 @@ class Handler(BaseHTTPRequestHandler):
             return self._authorize_post(raw)
         if u.path == "/token":
             return self._token(raw)
+        if self.server.proxy and is_public_source(self.client_address[0]):
+            self.server.public.request()   # #243: a complete MCP request over Funnel
         return self._mcp(raw)
 
     # OAuth -------------------------------------------------------------------
@@ -4791,6 +5138,7 @@ class Server(ThreadingHTTPServer):
         self.drops = {}                       # reason -> (count since report, last report)
         self.dl_lock = threading.Lock()
         self.deadlines = {}
+        self.public = PublicPath()            # #243: health of the public (Funnel) path
         ThreadingHTTPServer.__init__(self, addr, Handler)
         threading.Thread(target=self._reaper, daemon=True).start()
 
@@ -4867,8 +5215,21 @@ class Server(ThreadingHTTPServer):
         if show:
             log("connection dropped: %s (%d since last report)" % (why, n))
 
+    def _hello_arrived(self, sock):
+        """True once a complete TLS handshake record header (content type 0x16, version
+        0x03 xx, length) arrived - peeked, nothing consumed. False for a connection that
+        closes, sends something else, or stalls before those 5 bytes (a scanner, not the
+        MTU symptom, where the whole ClientHello arrives and the answer is lost)."""
+        flags = socket.MSG_PEEK | getattr(socket, "MSG_WAITALL", 0)
+        try:
+            head = sock.recv(5, flags)
+        except OSError:
+            return False
+        return len(head) == 5 and head[0] == 0x16 and head[1] == 0x03
+
     def _conn(self, sock, client_address):
         conn, held, pool = sock, [], None
+        t0 = time.monotonic()
         try:
             self.watch(sock, self.hs_deadline)
             sock.settimeout(self.hs_deadline)
@@ -4883,11 +5244,21 @@ class Server(ThreadingHTTPServer):
                 return self._drop("per-address handshake cap")
             held.append(("hs", key))
             verified = False
+            # #243: only internet clients (Funnel) count for the public path; an idle
+            # connection without a TLS handshake record (a scanner) is not the MTU symptom
+            public = self.proxy and is_public_source(ip)
             if self.ctx is not None:
+                if public and not self._hello_arrived(sock):
+                    return self._drop("no TLS ClientHello")
                 try:
                     conn = self.ctx.wrap_socket(sock, server_side=True)
                 except (ssl.SSLError, OSError, ValueError) as exc:
+                    if public and (isinstance(exc, socket.timeout)
+                                   or time.monotonic() - t0 >= self.hs_deadline - 0.25):
+                        self.public.hs_timeout()
                     return self._drop("TLS handshake failed: %s" % type(exc).__name__)
+                if public:
+                    self.public.hs_ok()
                 verified = self.cert_ok(conn)
             self.unwatch(sock)
             self._hs_done(sock)
@@ -5149,6 +5520,7 @@ def housekeeping_loop(srv):
             sweep_pairing(srv.bridge.store)
             if is_mailbox():
                 srv.bridge.fed.expire()
+            srv.public.flush()
             n += 1
             if n % 300 == 0:
                 rotate_log(sp("bridge.log"))
@@ -6700,6 +7072,7 @@ def run_status(_args):
     routed = funnel_routed(rec.get("port") if rec else bridge_port())
     print("funnel:    %s" % {True: "443 -> this bridge", False: "not routed here",
                              None: "unknown"}[routed])
+    print(public_path_line(read_json(sp("public-path.json"), {})))
     print("federation: %s" % fed_status_line())
     if not is_mailbox():
         items = read_receipts()["items"]
@@ -6712,6 +7085,9 @@ def run_status(_args):
                 print(ln)
         except Exception:
             pass
+    if getattr(_args, "probe", False):
+        sys.stdout.flush()
+        return run_funnel_check(_args)
     return 0
 
 
@@ -7243,15 +7619,30 @@ def run_post(args):
             print(note)
         return rc
     owner = owners_map().get(args.in_reply_to) if args.in_reply_to else None
-    polled = None
+    polled, polled_known, mbx_polled = None, True, 0
     if peer:
         polled = Identities().get(peer[2]).get("polled")
+    elif isinstance(owner, str) and owner.startswith(FED_OWNER):
+        # #243: the reply goes to the mailbox chat, so its poll on the mailbox counts (not
+        # the pc identity of the agent named with --to or picked by default)
+        fp = fpeer or fed_post_peer(owner[len(FED_OWNER):])
+        polled, polled_known = (fp.get("polled"), True) if fp else (None, False)
     elif fpeer:
         polled = fpeer.get("polled")
     elif agent is not None:
         reg = Identities()
         h = reg.holder(agent["name"])
         polled = reg.get(h).get("polled") if h else None
+        if not args.in_reply_to:
+            # #243: the post waits on the pc (dot pc first, owner Q465); if the agent polled
+            # the mailbox more recently than the pc, the honest note says so
+            mbx_polled = agent_mailbox_polled(agent["name"], fed_peer_snapshot())
+            try:
+                pc_polled = float(polled or 0)
+            except (TypeError, ValueError):
+                pc_polled = 0.0
+            if mbx_polled <= pc_polled:
+                mbx_polled = 0
     if peer:
         target = to_name = peer[1]
         if fallback:
@@ -7271,7 +7662,13 @@ def run_post(args):
     line, woken = post_wake(item_id, kind, isinstance(owner, str)
                             and owner.startswith(FED_OWNER))
     print("post: %s" % line)
-    print("post: %s" % post_polled_note(polled, woken))
+    if mbx_polled:
+        print("post: %s" % mailbox_poll_note(mbx_polled))
+    elif polled_known:
+        print("post: %s" % post_polled_note(polled, woken))
+    else:
+        print("post: when the chat last polled the mailbox is not known here (no recent "
+              "mailbox snapshot)")
     if masked_note:
         print(note)
     return 0
@@ -7322,6 +7719,31 @@ def post_polled_note(polled, woken=None):
     if tail:
         note = note.split("; it reads", 1)[0] + "; " + tail
     return "the chat %s" % note
+
+
+def agent_mailbox_polled(agent_name, rows):
+    """When the agent's conversation on the linked mailbox (its agent-bound row in the
+    mailbox snapshot) last polled there; 0 when unknown. With several agent rows the one
+    whose name is the agent's counts."""
+    hits = [r for r in rows if isinstance(r, dict) and r.get("agent")]
+    if len(hits) > 1:
+        f = str(agent_name or "").casefold()
+        hits = [r for r in hits if f and f in (str(r.get("name") or "").casefold(),
+                                               str(r.get("display_name") or "").casefold())]
+    if len(hits) != 1:
+        return 0
+    try:
+        return max(0.0, float(hits[0].get("polled") or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def mailbox_poll_note(polled):
+    """#243: a post to the agent waits on the pc (the dot stays pc first, owner Q465), but
+    the agent polls the mailbox now: say so instead of "it reads this on its next
+    wait_replies"."""
+    return ("the chat polls through the mailbox (last %s, %s); this post waits on the pc "
+            "connector until it polls there" % (ago(time.time() - polled), local_time(polled)))
 
 
 def post_wake(item_id, kind, via_mailbox=False):
@@ -8162,7 +8584,11 @@ def main(argv=None):
     s = sub.add_parser("start")
     s.add_argument("--no-funnel", action="store_true")
     sub.add_parser("stop")
-    sub.add_parser("status")
+    s = sub.add_parser("status")
+    s.add_argument("--probe", action="store_true", help="also run funnel-check")
+    s = sub.add_parser("funnel-check", help="connect to the bridge through its public Funnel "
+                       "address (public DNS) and report ok or timeout (#243)")
+    s.add_argument("--host", help="the public name (default: the running bridge's name)")
     sub.add_parser("ensure")
     s = sub.add_parser("pair")
     s.add_argument("--seconds", type=int, default=PAIR_TTL)
@@ -8212,7 +8638,8 @@ def main(argv=None):
           "import-state": run_import_state, "post": run_post, "wake": run_wake,
           "agent": run_agent, "context": run_context, "sign-setup": run_sign,
           "sign-rotate": run_sign, "mailbox-setup": run_mailbox_setup,
-          "mailbox-link": run_mailbox_link, "receipts": run_receipts}.get(a.cmd)
+          "mailbox-link": run_mailbox_link, "receipts": run_receipts,
+          "funnel-check": run_funnel_check}.get(a.cmd)
     if fn is None:
         return run_status(a)
     if a.cmd == "pair":

@@ -431,9 +431,16 @@ has "reply in inbox" "pong" "$INBOX"
 hasnt "reply masked" "hunter2xyz" "$INBOX"
 hasnt "pending cleared" "$MID" "$(cat "$CREDO_REMOTE_BRIDGE_DIR/pending/$SID")"
 hook_stop "pong again" >/dev/null
-# counted in the inbox and in the queue: the daemon's housekeeping may ingest the file meanwhile
-check "captured once" 1 "$( { cat "$CREDO_REMOTE_BRIDGE_DIR"/inbox/*.json 2>/dev/null; echo; \
-    jq -c '.items[]?' "$CREDO_REMOTE_BRIDGE_DIR/replies.json" 2>/dev/null; } | grep -c 'pong')"
+# counted once the daemon's housekeeping (every 2 s) has moved the inbox into the queue;
+# reading the inbox and then the queue could count one file twice while it is ingested
+# (ingest unlinks a file before it saves the queue, so wait for both, then let a running
+# ingest finish)
+inbox_empty() { ! ls "$CREDO_REMOTE_BRIDGE_DIR"/inbox/*.json >/dev/null 2>&1; }
+queued_pongs() { jq -c '.items[]?' "$CREDO_REMOTE_BRIDGE_DIR/replies.json" 2>/dev/null | grep -c 'pong'; }
+for _ in $(seq 1 60); do inbox_empty && [ "$(queued_pongs)" -ge 1 ] && break; sleep 0.1; done
+sleep 0.3
+check "inbox ingested" 0 "$(inbox_empty; echo $?)"
+check "captured once" 1 "$(queued_pongs)"
 
 W="$(call "$ACC1" wait_replies '{"timeout": 5}')"
 check "wait_replies gets reply" "pong password=***" "$(printf '%s' "$W" | jq -r '[.replies[] | select(.kind == "result")][0].text')"
@@ -855,6 +862,94 @@ a, b = socket.socketpair()
 a.sendall(rb.PROXY_V2_SIG + bytes([0x20, 0x00]) + (0).to_bytes(2, "big"))
 ok("proxy LOCAL refused", rb.read_proxy_header(b) is None)
 ok("ipv6 per 64", rb.addr_key("2001:db8::1") == rb.addr_key("2001:db8::ffff") == "2001:db8::/64")
+# #243: public (Funnel) path - tailnet vs public sources, the status line, DNS, MTU hint
+ok("243 tailnet v4", rb.is_tailnet("100.101.102.103") and rb.is_tailnet("100.64.0.1"))
+ok("243 tailnet v6", rb.is_tailnet("fd7a:115c:a1e0::1"))
+ok("243 public source", rb.is_public_source("203.0.113.5") and not rb.is_tailnet("203.0.113.5"))
+ok("243 not public: loopback, tailnet, junk", not rb.is_public_source("127.0.0.1")
+   and not rb.is_public_source("::1") and not rb.is_public_source("100.64.0.1")
+   and not rb.is_public_source("fd7a:115c:a1e0::9") and not rb.is_public_source("x"))
+L = rb.public_path_line
+now = time.time()
+ok("243 line: nothing recorded", L({}) == "public path: no public connection recorded yet "
+   "(funnel-check tests it)")
+ok("243 line: ok with a request", L({"last_request": now - 120}).startswith(
+   "public path: ok - last public MCP request 2m ago ("))
+ok("243 line: ok with a handshake only", L({"last_hs_ok": now - 60}).startswith(
+   "public path: ok - TLS handshakes from the internet succeed (last 1m ago"))
+ok("243 line: one timeout is a warning", L({"fails": 1, "first_fail": now - 30,
+                                             "last_request": now - 7200}).startswith(
+   "public path: WARNING - 1 TLS handshake timed out since "))
+LB = L({"fails": 7, "first_fail": now - 300, "last_request": now - 7200})
+ok("243 line: broken", LB.startswith("public path: BROKEN - 7 TLS handshakes timed out since ")
+   and ", last public MCP request 2h ago (" in LB and "good request" not in LB
+   and LB.endswith("; see peer-remote.md Troubleshooting (MTU), run funnel-check"))
+ok("243 line: broken, never a request", "last public MCP request none recorded" in
+   L({"fails": 2, "first_fail": now - 300}))
+# audit 6: the state is written only when a time moved by more than a minute or the count changed
+log_keep, logged = rb.log, []
+rb.log = logged.append   # the first timeout is logged once (stderr would mix into this output)
+pp = rb.PublicPath(os.path.join(d, "unit-public-path.json"))
+pp.request()
+ok("243 first request marks the state", pp.dirty)
+pp.hs_ok()
+pp.flush()
+pp.request()
+pp.hs_ok()
+ok("243 a request and handshake within a minute do not mark it again", not pp.dirty)
+pp.hs_timeout()
+ok("243 a timeout marks it", pp.dirty)
+pp.flush()
+pp.hs_timeout()
+ok("243 every count change marks it", pp.dirty)
+pp.flush()
+pp.hs_ok()
+ok("243 the reset marks it", pp.dirty and "fails" not in pp.d)
+pp.flush()
+ok("243 written state", rb.read_json(pp.path).get("last_request", 0) > now - 5
+   and "fails" not in rb.read_json(pp.path))
+ok("243 the first timeout logged once", len(logged) == 1 and "timed out after the ClientHello" in logged[0])
+rb.log = log_keep
+# audit 7: resolver addresses, IPv6 too
+R = rb.resolver_addr
+ok("243 resolver v4", R("1.1.1.1") == ("1.1.1.1", 53) and R("127.0.0.1:5353") == ("127.0.0.1", 5353))
+ok("243 resolver v6", R("::1") == ("::1", 53) and R("[::1]:5353") == ("::1", 5353)
+   and R("2001:db8::53") == ("2001:db8::53", 53))
+ok("243 resolver name", R("dns.example.net") == ("dns.example.net", 53))
+ok("243 resolver junk", R("[::1]:x") is None and R("1.1.1.1:99999") is None and R("") is None)
+# audit 2: a post to the dot that waits on the pc while the dot polls the mailbox says so
+rows = [{"name": "x", "display_name": "Research", "agent": False, "polled": now - 5},
+        {"name": "y", "display_name": "dot", "agent": True, "polled": now - 180}]
+ok("243 dot's mailbox poll", rb.agent_mailbox_polled("dot", rows) == now - 180)
+ok("243 no agent row", rb.agent_mailbox_polled("dot", rows[:1]) == 0)
+ok("243 two agent rows: by name", rb.agent_mailbox_polled("nova", rows + [
+    {"name": "z", "display_name": "Nova", "agent": True, "polled": now - 60}]) == now - 60)
+ok("243 two agent rows, no name match", rb.agent_mailbox_polled("other", rows + [
+    {"name": "z", "display_name": "Nova", "agent": True, "polled": now - 60}]) == 0)
+MN = rb.mailbox_poll_note(now - 180)
+ok("243 mailbox poll note", MN.startswith("the chat polls through the mailbox (last 3m ago, ")
+   and MN.endswith("); this post waits on the pc connector until it polls there"))
+ok("243 line: junk state", L({"fails": "x", "last_request": "y"}).startswith("public path: "))
+pk = rb.dns_query_packet("box-1.example.ts.net", 1, 0x1234)
+ok("243 dns query", pk[:2] == b"\x12\x34" and b"\x05box-1\x07example\x02ts\x03net\x00" in pk)
+ans = (b"\x12\x34\x81\x80\x00\x01\x00\x02\x00\x00\x00\x00" + pk[12:]
+       + b"\xc0\x0c\x00\x05\x00\x01\x00\x00\x00\x3c\x00\x02\xc0\x0c"      # CNAME (skipped)
+       + b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\xc0\x00\x02\x0a")
+ok("243 dns answer", rb.dns_parse_answers(ans, 0x1234, 1) == ["192.0.2.10"])
+ok("243 dns wrong id", rb.dns_parse_answers(ans, 0x9999, 1) == [])
+ok("243 dns truncated", rb.dns_parse_answers(ans[:-3], 0x1234, 1) == [])
+ok("243 dns error code", rb.dns_parse_answers(ans[:3] + b"\x83" + ans[4:], 0x1234, 1) == [])
+net = os.path.join(d, "sysnet")
+for ifc, mtu in (("eth0", "1280"), ("tailscale0", "1280")):
+    os.makedirs(os.path.join(net, ifc), exist_ok=True)
+    open(os.path.join(net, ifc, "mtu"), "w").write(mtu + "\n")
+os.environ["CREDO_REMOTE_BRIDGE_SYS_NET"] = net
+H = rb.mtu_hint()
+ok("243 mtu hint measured", "eth0 MTU 1280, tailscale0 MTU 1280" in H
+   and "MTU blackhole on a direct UDP path" in H and "peer-remote.md Troubleshooting" in H)
+os.environ["CREDO_REMOTE_BRIDGE_SYS_NET"] = os.path.join(d, "no-sysnet")
+ok("243 mtu hint without interfaces", "eth0 MTU unknown, tailscale0 MTU unknown" in rb.mtu_hint())
+del os.environ["CREDO_REMOTE_BRIDGE_SYS_NET"]
 na = rb.cert_not_after(cert)
 ok("cert notAfter", na is not None and 0 < na - time.time() < 3 * 86400)
 # m9: a revoke by another process is never undone
@@ -979,6 +1074,30 @@ elif cmd == "slow":   # send a request one byte at a time; print seconds until c
         print("not cut off")
     except (OSError, ssl.SSLError):
         print(int(time.time() - t0))
+elif cmd == "stall":   # secs: send a real ClientHello, then never answer (the MTU symptom)
+    s = socket.create_connection(("127.0.0.1", port), timeout=10)
+    s.sendall(v2(ip))
+    ctx = ssl.create_default_context(cafile=ca)
+    ctx.check_hostname = False
+    inc, outb = ssl.MemoryBIO(), ssl.MemoryBIO()
+    o = ctx.wrap_bio(inc, outb)
+    try:
+        o.do_handshake()
+    except ssl.SSLWantReadError:
+        pass
+    s.sendall(outb.read())
+    time.sleep(float(sys.argv[5]))
+    print("done")
+elif cmd == "idle":    # secs: PROXY header only, no ClientHello (a scanner, not the MTU case)
+    s = socket.create_connection(("127.0.0.1", port), timeout=10)
+    s.sendall(v2(ip))
+    time.sleep(float(sys.argv[5]))
+    print("done")
+elif cmd == "onebyte":  # secs: one byte of a TLS record, then nothing (a scanner, not the MTU case)
+    s = socket.create_connection(("127.0.0.1", port), timeout=10)
+    s.sendall(v2(ip) + b"\x16")
+    time.sleep(float(sys.argv[5]))
+    print("done")
 elif cmd == "noproxy":
     s = socket.create_connection(("127.0.0.1", port), timeout=10)
     ctx = ssl.create_default_context(cafile=ca)
@@ -1023,6 +1142,107 @@ check "unverified pool cap" 4 "$(( $(cat "$TMP/h1") + $(cat "$TMP/h2") + $(cat "
 sleep 2.5
 SL="$(python3 "$P" slow "$PORT3" 198.51.100.12 "$CA")"
 check "slow sender cut off by the deadline" 1 "$([ "$SL" != "not cut off" ] && [ "$SL" -le 5 ] && echo 1)"
+
+# --- #243: public (Funnel) path health on server 3 ------------------------------------------------
+# the verified ping above was a public MCP request; now two public handshakes stall after the
+# ClientHello (counted), one from a tailnet address and one idle connection do not count
+ST243() { CREDO_REMOTE_BRIDGE_DIR="$TMP/state3" python3 "$BRIDGE" status 2>&1 | grep '^public path:'; }
+has "243 status: ok after a public request" "public path: ok - last public MCP request" "$(ST243)"
+python3 "$P" stall "$PORT3" 198.51.100.20 "$CA" 4 >/dev/null &
+S1=$!
+python3 "$P" stall "$PORT3" 198.51.100.21 "$CA" 4 >/dev/null &
+S2=$!
+python3 "$P" stall "$PORT3" 100.64.0.7 "$CA" 4 >/dev/null &
+S3=$!
+python3 "$P" idle "$PORT3" 198.51.100.22 "$CA" 4 >/dev/null &
+S4P=$!
+python3 "$P" onebyte "$PORT3" 198.51.100.23 "$CA" 4 >/dev/null &
+S5P=$!
+wait "$S1" "$S2" "$S3" "$S4P" "$S5P"
+sleep 2.5   # the daemon writes the state at most every 2 s
+L243="$(ST243)"
+has "243 status: broken after public handshake timeouts" "public path: BROKEN - 2 TLS handshakes timed out since " "$L243"
+has "243 status: names the last public request" ", last public MCP request " "$L243"
+has "243 status: points at the MTU troubleshooting" "see peer-remote.md Troubleshooting (MTU), run funnel-check" "$L243"
+check "243 state file 0600" 600 "$(stat -c %a "$TMP/state3/public-path.json")"
+check "243 state file holds no address" 0 "$(grep -c '198\.51\.100\|100\.64\.0' "$TMP/state3/public-path.json")"
+has "243 the first timeout is logged once" "public path: a TLS handshake from the internet timed out" "$(cat "$TMP/server3.log" "$TMP/state3/bridge.log" 2>/dev/null)"
+check "243 a public handshake that works clears it" 200 "$(python3 "$P" get "$PORT3" 203.0.113.30 "$CA" /.well-known/oauth-protected-resource)"
+sleep 2.5
+has "243 status: ok again" "public path: ok - last public MCP request" "$(ST243)"
+
+# --- #243: funnel-check (public path self-test) ---------------------------------------------------
+mkleaf funnel test-ca "DNS:box-1.example.ts.net,IP:127.0.0.1"
+PORT5="$(free_port)"
+mkdir -p "$TMP/state5"
+CREDO_REMOTE_BRIDGE_DIR="$TMP/state5" CREDO_REMOTE_BRIDGE_CERT="$C/funnel.crt" \
+CREDO_REMOTE_BRIDGE_KEY="$C/funnel.key" CREDO_REMOTE_BRIDGE_CLIENT_CA="$C/test-ca.crt" \
+CREDO_REMOTE_BRIDGE_PROXY=0 \
+    python3 "$BRIDGE" serve --port "$PORT5" --base-url "https://box-1.example.ts.net" 2>"$TMP/server5.log" &
+PIDS="$PIDS $!"
+for _ in $(seq 1 50); do [ -f "$TMP/state5/bridge.pid" ] && break; sleep 0.1; done
+cat > "$TMP/dns243.py" <<'EOF'
+import socket, sys
+# a stub public resolver: every A query gets 127.0.0.1, AAAA gets no answer
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("127.0.0.1", 0))
+open(sys.argv[1], "w").write(str(s.getsockname()[1]))
+while True:
+    q, a = s.recvfrom(512)
+    qtype = q[-4:-2]
+    hdr = q[:2] + b"\x81\x80" + q[4:6] + (b"\x00\x01" if qtype == b"\x00\x01" else b"\x00\x00") + b"\x00\x00\x00\x00"
+    body = q[12:]
+    if qtype == b"\x00\x01":
+        body += b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x7f\x00\x00\x01"
+    s.sendto(hdr + body, a)
+EOF
+python3 "$TMP/dns243.py" "$TMP/dns243.port" &
+PIDS="$PIDS $!"
+for _ in $(seq 1 50); do [ -s "$TMP/dns243.port" ] && break; sleep 0.1; done
+FC() { CREDO_REMOTE_BRIDGE_DIR="$TMP/state5" CREDO_REMOTE_BRIDGE_PROBE_CA="$C/test-ca.crt" \
+    CREDO_REMOTE_BRIDGE_PROBE_RESOLVER="127.0.0.1:$(cat "$TMP/dns243.port")" \
+    CREDO_REMOTE_BRIDGE_SYS_NET="$TMP/no-sysnet" "$@"; }
+OUT243="$(FC env CREDO_REMOTE_BRIDGE_PROBE_PORT="$PORT5" python3 "$BRIDGE" funnel-check 2>&1)"; RC243=$?
+check "243 funnel-check ok (rc)" 0 "$RC243"
+has "243 funnel-check names host and public resolver" "funnel-check: box-1.example.ts.net -> 127.0.0.1 (public resolver 127.0.0.1:" "$OUT243"
+has "243 funnel-check ok line" "funnel-check: ok - TLS handshake" "$OUT243"
+has "243 funnel-check got the HTTP answer" "HTTP 200" "$OUT243"
+hasnt "243 funnel-check ok has no MTU hint" "MTU blackhole" "$OUT243"
+# a listener that accepts and never answers: the TLS handshake times out (the MTU symptom)
+cat > "$TMP/mute243.py" <<'EOF'
+import socket, sys, time
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+s.listen(8)
+open(sys.argv[1], "w").write(str(s.getsockname()[1]))
+held = []
+while True:
+    c, _ = s.accept()
+    held.append(c)
+EOF
+python3 "$TMP/mute243.py" "$TMP/mute243.port" &
+PIDS="$PIDS $!"
+for _ in $(seq 1 50); do [ -s "$TMP/mute243.port" ] && break; sleep 0.1; done
+mkdir -p "$TMP/sysnet243/eth0" "$TMP/sysnet243/tailscale0"
+echo 1280 > "$TMP/sysnet243/eth0/mtu"
+echo 1280 > "$TMP/sysnet243/tailscale0/mtu"
+OUT243="$(FC env CREDO_REMOTE_BRIDGE_PROBE_PORT="$(cat "$TMP/mute243.port")" CREDO_REMOTE_BRIDGE_PROBE_TIMEOUT=1 \
+    CREDO_REMOTE_BRIDGE_SYS_NET="$TMP/sysnet243" python3 "$BRIDGE" funnel-check 2>&1)"; RC243=$?
+check "243 funnel-check timeout (rc)" 1 "$RC243"
+has "243 funnel-check timeout line" "funnel-check: TIMEOUT - TCP connected, but the TLS handshake got no answer within 1 s" "$OUT243"
+has "243 funnel-check hint with measured MTU" "eth0 MTU 1280, tailscale0 MTU 1280" "$OUT243"
+has "243 funnel-check hint names the cause" "MTU blackhole on a direct UDP path" "$OUT243"
+# status --probe runs the same check after the status lines
+OUT243="$(FC env CREDO_REMOTE_BRIDGE_PROBE_PORT="$PORT5" python3 "$BRIDGE" status --probe 2>&1)"
+has "243 status --probe prints the public path line" "public path: " "$OUT243"
+has "243 status --probe runs funnel-check" "funnel-check: ok - TLS handshake" "$OUT243"
+# a name the public resolver does not know and MagicDNS answers with a tailnet address: no
+# false "ok" over the tailnet
+OUT243="$(CREDO_REMOTE_BRIDGE_DIR="$TMP/state5" CREDO_REMOTE_BRIDGE_PROBE_RESOLVER="" \
+    CREDO_REMOTE_BRIDGE_PROBE_SYSTEM_ADDR=100.101.102.103 python3 "$BRIDGE" funnel-check 2>&1)"; RC243=$?
+check "243 funnel-check over the tailnet is inconclusive (rc)" 2 "$RC243"
+has "243 funnel-check says the tailnet short-circuits" "a tailnet address (MagicDNS)" "$OUT243"
+hasnt "243 funnel-check never claims ok over the tailnet" "funnel-check: ok" "$OUT243"
 
 # --- start / stop / kill switch (fake tailscale, detached daemon) --------------------------------
 S4="$TMP/state4"
@@ -2559,6 +2779,18 @@ ok("post while outstanding: skipped", "post: wake: skipped (a wake signal is alr
 channel(False)
 rc, txt = post("--session", sid, "no channel")
 ok("post no channel: none", "post: wake: none (no wake channel set up)\n" in txt)
+# #243 audit 2: the dot polls only the mailbox: the post waits on the pc and says so
+snap_keep = rb.fed_peer_snapshot
+rb.fed_peer_snapshot = lambda: [{"name": "m", "display_name": "Nova", "agent": True,
+                                 "polled": time.time() - 180, "handle": "abcd1234"}]
+rc, txt = post("--session", sid, "dot on the mailbox")
+ok("243 post to the dot polling the mailbox: honest note", rc == 0
+   and "post: the chat polls through the mailbox (last 3m ago, " in txt
+   and txt.rstrip().endswith("this post waits on the pc connector until it polls there")
+   and "it reads this on" not in txt)
+rc, txt = post("--session", sid, "--in-reply-to", "242b000000000002", "a reply")
+ok("243 a reply keeps the normal note", "polls through the mailbox" not in txt)
+rb.fed_peer_snapshot = snap_keep
 channel()
 br.replies.own("242b000000000003", rb.FED_OWNER + "abcd1234")
 rc, txt = post("--session", sid, "--in-reply-to", "242b000000000003", "to the mailbox chat")
@@ -2578,7 +2810,7 @@ U242="$(CREDO_REMOTE_BRIDGE_DIR="$TMP/state-u242" python3 "$TMP/unit242.py" "$BR
 for ln in $U242; do
     case "$ln" in ok_*) pass=$((pass + 1)) ;; *) fail=$((fail + 1)); echo "FAIL: unit242 $ln" ;; esac
 done
-check "unit242 count" 53 "$(printf '%s\n' $U242 | grep -c '^ok_')"
+check "unit242 count" 55 "$(printf '%s\n' $U242 | grep -c '^ok_')"
 grep -q Traceback "$TMP/u242.err" && { echo "unit242 stderr:"; head -n 20 "$TMP/u242.err"; }
 
 # HTTP level: _meta / header / clientInfo reach the identity, labels in the frames
