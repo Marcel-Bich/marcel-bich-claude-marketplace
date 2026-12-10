@@ -558,6 +558,10 @@ has "reply to another chat's message: says so" "was not sent by" "$OUT"
 OUT="$(pcb post --session "$SID" --in-reply-to "$MID" "late follow up 2" 2>&1)"
 has "reply without --to names the mailbox chat" "Alpha" "$OUT"
 has "reply without --to says through the mailbox" "mailbox" "$OUT"
+# #243: the last-polled note is the mailbox chat's own poll (alpha just polled the mailbox),
+# never the poll of the pc's agent identity the reply does not go to
+has "243 reply through the mailbox: alpha's poll time" "post: the chat last polled " "$OUT"
+hasnt "243 reply through the mailbox: not the pc identity's state" "has not fetched messages yet" "$OUT"
 W="$(call mb "$TM" conv-a wait_replies "{\"in_reply_to\":\"$MID\",\"timeout\":10}")"
 check "alpha gets the reply without --to" "late follow up 2" "$(printf '%s' "$W" | jq -r '.replies[0].text')"
 

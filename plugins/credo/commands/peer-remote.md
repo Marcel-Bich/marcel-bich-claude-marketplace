@@ -470,7 +470,16 @@ Run the script with the action and relay its output. Explain everything to the u
 THEIR language (the language of the conversation; English if unsure) - also the setup
 steps and the paste text the script prints in English.
 
-- `status` (default): `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/credo-remote-bridge.py" status`
+- `status` (default): `python3 "${CLAUDE_PLUGIN_ROOT}/scripts/credo-remote-bridge.py" status`.
+  Its `public path:` line says whether the internet path through Funnel works: `ok` with
+  the last public MCP request, or `WARNING` / `BROKEN` with the TLS handshakes from the
+  internet that timed out after the ClientHello since the last one that worked (see
+  "Troubleshooting"). `status --probe` also runs `funnel-check`.
+- `funnel-check [--host <name>]`: connect to the bridge through its PUBLIC Funnel address
+  the way ChatGPT does (the name resolved by the public resolver `probe_resolver`, then TLS
+  and one HTTP request) and print `ok` with the timings, or `TIMEOUT` with a hint and the
+  measured MTU of `eth0` and `tailscale0`. Exit 0 ok, 1 broken, 2 no verdict (no host, or
+  only a tailnet address: then the probe would go over the tailnet and prove nothing).
 - `start` / `stop`: switch the bridge on (enabled marker, certificate, server, Funnel) or
   off. While on, every Claude Code session start keeps it running (SessionStart hook,
   `ensure`), also after plugin updates.
@@ -882,6 +891,44 @@ then posts and deletes the `wake` comments through the GitHub REST API (no `gh` 
 `wake test` checks it, `wake setup` stays a pc command. Without a token the mailbox does not
 wake: messages for the agent wait until it next looks by itself while the pc is off.
 
+## Troubleshooting
+
+### -32603 / TLS handshake timeout over Funnel
+
+Symptom: every tool call in ChatGPT fails with `-32603` (or the connector cannot be
+reached), `bridge.log` shows `connection dropped: TLS handshake failed: TimeoutError`, and
+`status` shows `public path: BROKEN - N TLS handshakes timed out since ...`. Over the
+tailnet the bridge answers at once, and a mailbox reached through DERP is not affected.
+
+Check: `funnel-check` (or `status --probe`). It connects through the public Funnel address
+like ChatGPT does; `TIMEOUT - TCP connected, but the TLS handshake got no answer` confirms
+it.
+
+Cause: the Funnel ingress reaches this machine over a DIRECT UDP (WireGuard) path, and that
+path loses packets above a certain size. Small packets (the ClientHello, pings) pass; the
+full-size TLS segments with the certificate are lost, so the handshake stalls. A typical
+case is WSL2: its `eth0` has a smaller MTU (for example 1280) than the Windows adapter
+behind it (1500), and `tailscale0` uses 1280 too. The encrypted outer packet is then about
+80 bytes larger than `eth0` allows and is dropped without an error. Compare `ip link` (the
+MTU of `eth0` and `tailscale0`; `funnel-check` prints both). Measure the largest inner packet
+that passes with `ping -M do -s <size>` (`ping -6` for IPv6) to a tailnet peer on the
+direct path.
+
+Fixes (one is enough):
+
+- Raise the outer interface's MTU to the host adapter's (usually 1500), for example
+  `sudo ip link set dev eth0 mtu 1500`. Under WSL2 this is reset on every WSL start; make
+  it persistent (for example a `[boot] command` in `/etc/wsl.conf`).
+- Lower the Tailscale MTU so the outer packet fits: start `tailscaled` with
+  `TS_DEBUG_MTU=<outer MTU minus 80>` (for example 1200 for an outer MTU of 1280; a debug
+  setting of Tailscale, set in its service environment) and restart it.
+- Clamp the TCP MSS on `tailscale0` so full TCP segments fit into the inner packets (for
+  example an iptables / ip6tables `TCPMSS --set-mss` rule on SYN packets leaving
+  `tailscale0`, with the inner limit minus 40 bytes of headers for IPv4 and 60 for IPv6).
+
+Afterwards `funnel-check` should print `ok`, and `status` turns back to `public path: ok`
+with the next successful public handshake.
+
 ## Config (`remote.bridge.*`, global or profile config; a project config is ignored)
 
 `port` (48620), `host` (empty = the Tailscale name), `sessions` (`all` = every session,
@@ -889,7 +936,8 @@ the default; or a list of session ids or full names - captions are not accepted,
 not unique), `name_fields` (`[harness, network, device, user, profile]`), `network` (empty
 = the LAN relay's network label), `rate_per_minute` (120, per client address),
 `idle_off_minutes` (0 = never switch off when idle), `proxy_protocol` (true; Funnel sends
-the PROXY v2 header), `redirect_patterns` (empty = the ChatGPT callbacks), `mtls_token`
+the PROXY v2 header), `probe_resolver` (`1.1.1.1`; the public DNS resolver `funnel-check`
+asks, empty = the system resolver only), `redirect_patterns` (empty = the ChatGPT callbacks), `mtls_token`
 (false; true requires the OpenAI client certificate on `/token`), `sign` (`all` = stamp
 every message once a stamp key exists, the default; `off`), `sign_ttl_hours` (2, 1..24),
 `agent_messages_as_owner` (true), `own_request_prefixes` (`["[eigene Anfrage", "[own
