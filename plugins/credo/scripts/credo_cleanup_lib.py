@@ -7,7 +7,11 @@ and a file or topmost new directory a Write/Edit call created). Subagents share 
 The ledger is a report: the helper deletes without a prompt only inside the session TMPDIR and
 scratchpad (named by a session id bound to the caller's process tree), single files a successful
 Write/Edit call of the session created in a temp dir (exact transcript match), and known
-build-output dirs of a hydra worktree the session created; every delete re-checks
+build-output dirs of a hydra worktree the session created. An explicit own-rm (#248) also takes
+such own files and literal Bash write targets anywhere else, and a directory the Write tool
+created when every inode in it is ledger-proven; a moved or renamed entry is found again by its
+identity (dev+inode+birth). The ledger cleans itself: removed entries are dropped by a rewrite,
+a boyscout pass prunes dead entries in small batches. Every delete re-checks
 the whole tree (birth times, modification times, mounts, repositories, processes, idle time) and
 refuses a hard denylist. No path or switch of this code comes from the environment (the home is
 read from the password database); tests set OVERRIDES through their own shim.
@@ -513,6 +517,11 @@ class Locked:
             self.fh.close()
 
 
+BOYSCOUT_BATCH = 32          # ledger entries checked per boyscout pass (#248)
+BOYSCOUT_INTERVAL_S = 30.0   # a hook's ledger write runs a pass at most this often per session
+STALE_GRACE_S = 86400.0      # a dead entry is dropped one day after it was first seen dead
+
+
 def append_ledger(sid, records):
     if not records:
         return
@@ -522,48 +531,311 @@ def append_ledger(sid, records):
         with open(path, "a", encoding="utf-8") as fh:
             for r in records:
                 fh.write(json.dumps(r, sort_keys=True) + "\n")
+        _boyscout_locked(sid, ov("boyscout_interval_s", BOYSCOUT_INTERVAL_S))
     try:
         os.chmod(path, 0o600)
     except OSError:
         pass
 
 
+def _replay(lines):
+    """{path: entry} from ledger lines (insertion order = file order of the first record)."""
+    entries = {}
+    for line in lines:
+        try:
+            r = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(r, dict):
+            continue
+        ev = r.get("event", "record")
+        p = r.get("path")
+        if not isinstance(p, str):
+            continue
+        if ev == "record":
+            old = entries.get(p)
+            # keep the first record of a path while its inode is unchanged (evidence may grow)
+            if old and old.get("ino") == r.get("ino") and old.get("dev") == r.get("dev"):
+                if old.get("evidence") == "window" and r.get("evidence") != "window":
+                    old["evidence"] = r.get("evidence")
+                continue
+            entries[p] = r
+        elif ev == "removed":
+            entries.pop(p, None)
+        elif ev == "moved":
+            old = entries.pop(p, None)
+            to = r.get("to")
+            if old is not None and isinstance(to, str):
+                new = dict(old)
+                new.update({"path": to, "dev": r.get("dev"), "ino": r.get("ino"), "kept": True})
+                entries[to] = new
+    return entries
+
+
 def load_ledger(sid):
     """Replay the ledger: {path: entry} of the entries that are still owned (not removed)."""
-    entries = {}
-    path = ledger_path(sid)
     try:
-        fh = open(path, encoding="utf-8")
+        fh = open(ledger_path(sid), encoding="utf-8")
     except OSError:
-        return entries
+        return {}
     with fh:
-        for line in fh:
-            try:
-                r = json.loads(line)
-            except ValueError:
-                continue
-            ev = r.get("event", "record")
-            p = r.get("path")
-            if not isinstance(p, str):
-                continue
-            if ev == "record":
-                old = entries.get(p)
-                # keep the first record of a path while its inode is unchanged (evidence may grow)
-                if old and old.get("ino") == r.get("ino") and old.get("dev") == r.get("dev"):
-                    if old.get("evidence") == "window" and r.get("evidence") != "window":
-                        old["evidence"] = r.get("evidence")
-                    continue
-                entries[p] = r
-            elif ev == "removed":
-                entries.pop(p, None)
-            elif ev == "moved":
-                old = entries.pop(p, None)
-                to = r.get("to")
-                if old is not None and isinstance(to, str):
-                    new = dict(old)
-                    new.update({"path": to, "dev": r.get("dev"), "ino": r.get("ino"), "kept": True})
-                    entries[to] = new
-    return entries
+        return _replay(fh)
+
+
+# --------------------------------------------------------------------------- ledger upkeep (#248)
+# The ledger cleans itself: what own-rm removed is dropped (the file is rewritten, not only a
+# "removed" line appended), and a boyscout pass checks a small batch of entries on each ledger
+# write (rate-limited) or own-rm and drops those whose path is gone or holds another inode for
+# longer than STALE_GRACE_S (the grace keeps a moved entry findable by its identity for a while).
+# Every rewrite happens under the ledger lock that every writer takes, through a temp file and an
+# atomic rename, so an append is never lost. Errors leave the ledger as it is (fail soft).
+
+
+def _write_entries_locked(sid, entries):
+    """Rewrite the ledger with one record per entry (caller holds the lock). False on error."""
+    path = ledger_path(sid)
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            for e in entries.values():
+                r = dict(e)
+                r["event"] = "record"
+                fh.write(json.dumps(r, sort_keys=True) + "\n")
+        try:
+            os.chmod(tmp, 0o600)
+        except OSError:
+            pass
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        return False
+
+
+def _read_locked(sid):
+    try:
+        with open(ledger_path(sid), encoding="utf-8") as fh:
+            return _replay(fh)
+    except OSError:
+        return None
+
+
+def rewrite_ledger(sid, change):
+    """Apply change(entries) -> bool (True = rewrite) to the replayed ledger under its lock."""
+    path = ledger_path(sid)
+    if not os.path.exists(path):
+        return False
+    try:
+        with Locked(path):
+            entries = _read_locked(sid)
+            if entries is None or not change(entries):
+                return False
+            return _write_entries_locked(sid, entries)
+    except OSError:
+        return False
+
+
+def drop_from_ledger(sid, paths=(), idents=()):
+    """Drop the entries of the given paths, and the entries of the given (dev, ino) identities whose
+    recorded path no longer holds them (a removed tree's children, a moved entry). A hard-linked twin
+    whose own path is still alive keeps its entry."""
+    paths, idents = set(paths), set(idents)
+
+    def change(entries):
+        gone = [p for p, e in entries.items() if p in paths or
+                ((e.get("dev"), e.get("ino")) in idents and not entry_alive(p, e))]
+        for p in gone:
+            entries.pop(p, None)
+        return bool(gone)
+    return rewrite_ledger(sid, change)
+
+
+# --------------------------------------------------------------------------- caller tickets (#248)
+# Which agent of the session calls the helper matters. The main agent may remove the material of the
+# whole session (its own and its subagents'), a subagent only what it created itself. The agent id comes
+# from Claude Code's hook input (agent_id, present only for a subagent's tool calls), never from the
+# environment: the PreToolUse(Bash) hook writes a one-time ticket {agent} for every credo-cleanup.py
+# own-rm / purge / keep call the command runs (literal helper path or $CREDO_CLEANUP; a ticket
+# lives TICKET_TTL_S), keyed by the session and the exact argument
+# list; the helper consumes the ticket that matches its own arguments. No ticket (helper path from a
+# variable, a call inside a script, the hook off) means the caller is unknown, and then only the
+# session-bound dirs (TMPDIR, scratchpad) are open, never ledger entries. Two different agents with
+# the same pending argument list make the ticket ambiguous (unknown caller). Like the ledger itself,
+# the ticket dir is guarded against tool calls that name it (mistakes), not against the same user
+# writing it on purpose.
+
+TICKET_TTL_S = 10.0  # the helper runs right after the PreToolUse hook; a stale ticket must not linger
+
+
+def ticket_ttl():
+    return float(ov("ticket_ttl_s", TICKET_TTL_S))
+
+
+def _ticket_path(sid, args):
+    key = hashlib.sha256(json.dumps(list(args), separators=(",", ":")).encode("utf-8")).hexdigest()
+    return os.path.join(state_dir(), "tickets", sid, key + ".json")
+
+
+def write_ticket(sid, args, agent):
+    """Record that agent ("" = the main agent) is about to call the helper with args."""
+    path = _ticket_path(sid, args)
+    ensure_dir(os.path.dirname(path))
+    t = now()
+    with Locked(path):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                items = [i for i in json.load(fh) if isinstance(i, dict) and t - float(i.get("t", 0)) < ticket_ttl()]
+        except (OSError, ValueError, TypeError):
+            items = []
+        items.append({"agent": agent or "", "t": round(t, 3)})
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(items, fh)
+    try:
+        for name in os.listdir(os.path.dirname(path)):
+            f = os.path.join(os.path.dirname(path), name)
+            if t - os.lstat(f).st_mtime > 3600:
+                os.unlink(f)  # tickets nobody consumed (the call failed before the helper ran)
+    except OSError:
+        pass
+
+
+def take_ticket(sid, args):
+    """The calling agent for args: "" (main agent), an agent id, or None (no fresh ticket, or tickets
+    of different agents pending for the same arguments). The ticket is consumed."""
+    if "caller" in OVERRIDES and OVERRIDES["caller"] is not None:
+        return OVERRIDES["caller"]  # test suites only
+    path = _ticket_path(sid, args)
+    if not os.path.exists(path):
+        return None
+    t = now()
+    try:
+        with Locked(path):
+            with open(path, encoding="utf-8") as fh:
+                items = json.load(fh)
+            os.unlink(path)
+    except (OSError, ValueError):
+        return None
+    agents = {str(i.get("agent") or "") for i in items if isinstance(i, dict)
+              and t - float(i.get("t", 0) or 0) < ticket_ttl()}
+    return agents.pop() if len(agents) == 1 else None
+
+
+def agent_refusal(e, caller):
+    """Reason when the calling agent may not remove the ledger entry e, else None."""
+    if caller is None:
+        return ("report only: the calling agent is unknown (no hook ticket - call credo-cleanup.py by its "
+                "literal path or $CREDO_CLEANUP with literal arguments in a Bash command), so no ledger entry goes")
+    if caller == "":
+        return None  # the main agent: its own material and that of its subagents
+    if (e.get("agent_id") or "") != caller:
+        return ("report only: created by another agent of this session (%s); a subagent removes only "
+                "what it created itself, the main agent may remove it" % (e.get("agent_id") or "the main agent"))
+    return None
+
+
+def move_tree_entries(sid, src, dst):
+    """A literal mv / git mv of the session moved src to dst (#248). Every entry at src or below it
+    whose identity now lives at the matching path below dst follows it (one rewrite under the lock).
+    A cross-file-system move gives new inodes, so nothing matches and nothing follows."""
+    def change(entries):
+        moved = False
+        for p in [q for q in entries if is_under(q, src)]:
+            new = dst + p[len(src):]
+            e = entries[p]
+            if not entry_alive(new, e):
+                continue  # not this identity there (cross-file-system move, or moved on again)
+            e = dict(entries.pop(p))
+            e.setdefault("origin", p)
+            e["path"] = new
+            e.pop("stale_since", None)
+            entries[new] = e
+            moved = True
+        return moved
+    return rewrite_ledger(sid, change)
+
+
+def entry_alive(p, e):
+    """True when the path still holds the recorded dev+inode (and birth when recorded)."""
+    try:
+        st = os.lstat(p)
+    except OSError:
+        return False
+    return st.st_dev == e.get("dev") and st.st_ino == e.get("ino") and same_birth(e, p)
+
+
+def _cursor_path(sid):
+    return ledger_path(sid)[:-len(".jsonl")] + ".cursor"
+
+
+def _boyscout_locked(sid, min_interval):
+    """One boyscout pass (caller holds the ledger lock): check BOYSCOUT_BATCH entries from the
+    stored cursor on (wrapping), mark dead ones stale, drop those stale longer than the grace,
+    clear the mark of revived ones. Rate-limited through the cursor file's mtime."""
+    cur = _cursor_path(sid)
+    t = now()
+    try:
+        if min_interval and t - os.stat(cur).st_mtime < min_interval:
+            return
+    except OSError:
+        pass
+    entries = _read_locked(sid)
+    if not entries:
+        return
+    try:
+        with open(cur, encoding="utf-8") as fh:
+            pos = int(fh.read().strip() or 0)
+    except (OSError, ValueError):
+        pos = 0
+    keys = list(entries)
+    n = len(keys)
+    batch = int(ov("boyscout_batch", BOYSCOUT_BATCH))
+    pos = pos % n if n else 0
+    picked = [keys[(pos + i) % n] for i in range(min(batch, n))]
+    grace = float(ov("stale_grace_s", STALE_GRACE_S))
+    changed = False
+    for k in picked:
+        e = entries[k]
+        if entry_alive(k, e):
+            if "stale_since" in e:
+                e.pop("stale_since", None)
+                changed = True
+            continue
+        since = e.get("stale_since")
+        if not isinstance(since, (int, float)):
+            e["stale_since"] = round(t, 3)
+            changed = True
+        elif t - since >= grace:
+            entries.pop(k, None)
+            changed = True
+    if changed and not _write_entries_locked(sid, entries):
+        return
+    # the next pass starts at the first surviving entry after this batch
+    nxt = 0
+    for i in range(n):
+        k = keys[(pos + len(picked) + i) % n]
+        if k in entries:
+            nxt = list(entries).index(k)
+            break
+    try:
+        with open(cur, "w", encoding="utf-8") as fh:
+            fh.write("%d\n" % nxt)
+    except OSError:
+        pass
+
+
+def boyscout(sid, min_interval=0.0):
+    """A boyscout pass under the ledger lock (own-rm, purge: min_interval 0)."""
+    path = ledger_path(sid)
+    if not os.path.exists(path):
+        return
+    try:
+        with Locked(path):
+            _boyscout_locked(sid, min_interval)
+    except OSError:
+        pass
 
 
 def make_record(path, st, tool, evidence, kind, agent_id=None, ambiguous=None, btime=None):
@@ -958,6 +1230,14 @@ def win_temp_root_of(p):
     return top if not same_path(p, top) else None
 
 
+def win_drive_path(p):
+    """WSL only: True for a path on a Windows drive (/mnt/<letter>/...), from kernel facts."""
+    if NT or not on_wsl():
+        return False
+    root = strip_sep(ov("drvfs_root") or "/mnt")
+    return is_under(p, root) and re.match(r"^/[A-Za-z](/|$)", p[len(root):]) is not None
+
+
 def win_public(p):
     """True below a drive's Users\\Public (people leave results for the owner there, Public\\Desktop
     and Public\\Documents included): only an explicit own-rm of the path removes such a file, the
@@ -1301,7 +1581,7 @@ def transcript_wrote(sid, path, kind="write"):
     return False
 
 
-def not_deletable_entry(p, e, sid=None):
+def not_deletable_entry(p, e, sid=None, anywhere=False):
     """Report-only reason for a ledger entry that may never be deleted without a prompt. Deletable
     are, inside a temp root (not in the home, not in a worktrees dir): a file the Write/Edit tool
     created, and (#212) a file a Bash command of this session provably wrote - the scan found it
@@ -1309,48 +1589,164 @@ def not_deletable_entry(p, e, sid=None):
     ("write_target"), no other credo session had a tool call open at its birth (not
     "ambiguous"), and a transcript of this session holds a successful Bash call naming exactly
     this path as a write target. Anything else the birth-time scan of a Bash call found may have
-    been created by the owner or another program during the call, so it is only reported."""
+    been created by the owner or another program during the call, so it is only reported.
+
+    With anywhere=True (an explicit own-rm, #248) the location rule is lifted: such an entry may go
+    wherever it lies (the caller applies the hard denylist, the repository rules and the tree
+    proof), and a directory the Write tool created on the way ("write-parent", recorded with the
+    file it was created for) counts as own as well. The done-gate purge keeps anywhere=False:
+    it never removes anything outside the temp roots on its own. A moved entry is checked against
+    the path it was recorded at ("origin")."""
+    origin = e.get("origin") or e.get("path") or p
     bash_target = (e.get("evidence") == "command" and e.get("write_target") is True
-                   and e.get("tool") == "Bash" and e.get("root_kind") == "temp"
+                   and e.get("tool") == "Bash" and e.get("root_kind") in ("temp", "target")
                    and e.get("btime") is not None and not e.get("ambiguous"))
-    if e.get("evidence") != "write" and not bash_target:
+    parent = anywhere and e.get("evidence") == "write-parent"
+    if e.get("evidence") != "write" and not bash_target and not parent:
         return ("report only: not a file the Write/Edit tool created nor a literal write target "
                 "of a Bash command that was missing before the call (%s evidence); another "
                 "process may have created it - the owner decides" % e.get("evidence"))
+    if parent:
+        if e.get("type") != "dir":
+            return "report only: a write-parent entry that is no directory"
+        if win_drive_path(p):
+            return "report only: on a Windows drive only single Write-created files go (#208)"
+        via = e.get("via")
+        if not isinstance(via, str) or not via:
+            return ("report only: a directory created as a side effect of a Write, recorded without "
+                    "the file it was created for (recorded before #248)")
+        if e.get("btime") is None:
+            return "report only: a Write-created directory without a recorded birth time"
+        if not is_under(via, origin) or same_path(via, origin):
+            return "report only: the recorded file of this Write-created directory does not lie inside it"
+        if sid is not None and not transcript_wrote(sid, via):
+            return ("report only: no successful Write/Edit call for the file this directory was "
+                    "created for in this session's transcript")
+        return None
     if e.get("type") != "file":
         return "report only: a directory created as a side effect of a Write"
-    if not in_temp_root(p) and not win_temp_root_of(p):
+    if not anywhere and not in_temp_root(p) and not win_temp_root_of(p):
         return ("report only: outside the temp roots (home, worktrees dir or elsewhere; on the "
                 "Windows side only %TEMP%, C:\\Users\\Public and C:\\tmp)")
-    if sid is not None and bash_target and not transcript_wrote(sid, p, "bash"):
+    if sid is not None and bash_target and not transcript_wrote(sid, origin, "bash"):
         return ("report only: no successful Bash call naming exactly this file as a write target "
                 "in this session's transcript")
-    if sid is not None and not bash_target and not transcript_wrote(sid, p):
+    if sid is not None and not bash_target and not transcript_wrote(sid, origin):
         return "report only: no successful Write/Edit call for exactly this file in this session's transcript"
     return None
 
 
-def owned_entry(p, st, entries, sid):
-    """(ok, entry_or_None, reason, since). p is a real target path, st its lstat. Own is only:
-    something inside the session TMPDIR or scratchpad (since = the root's birth), or exactly one
-    regular FILE the Write/Edit tool created (since = its own recorded birth). A directory that a
-    Write created as a side effect, and everything that later lands in it, is never own."""
+def lookup_entry(p, st, entries):
+    """(entry, moved_from) for the real path p with lstat st. By path first; else by identity
+    (#248): an entry with the same dev+inode and a recorded birth time equal to p's whose recorded
+    path no longer holds that identity - the entry was moved or renamed on the same file system
+    (a rename keeps dev, inode and birth). Without a recorded birth time there is no identity
+    lookup (inode numbers are reused). (None, None) when nothing matches."""
+    e = entries.get(p)
+    if e is not None:
+        return e, None
+    bt = None
+    for q, cand in entries.items():
+        if cand.get("dev") != st.st_dev or cand.get("ino") != st.st_ino or cand.get("btime") is None:
+            continue
+        if bt is None:
+            bt = birth_time(p)
+            if bt is None:
+                return None, None
+        if abs(bt - cand["btime"]) >= 0.01:
+            continue
+        if entry_alive(q, cand):
+            continue  # the recorded path still holds it (a hard link): p is no move of it
+        return cand, q
+    return None, None
+
+
+def owned_entry(p, st, entries, sid, anywhere=False):
+    """(ok, entry_or_None, reason, since, moved_from). p is a real target path, st its lstat. Own
+    is only: something inside the session TMPDIR or scratchpad (since = the root's birth), exactly
+    one regular FILE the Write/Edit tool or a proven Bash write target created (since = its own
+    recorded birth), and with anywhere=True (explicit own-rm, #248) also a directory the Write tool
+    created on the way - whose whole tree the caller must then prove (ledger_tree_refusal).
+    moved_from: the recorded path when the entry was found by its identity (moved or renamed)."""
     for root in session_bound_roots(sid):
         if p != root and is_under(p, root):
-            return True, None, "session-bound (%s)" % root, birth_time(root)
-    e = entries.get(p)
+            return True, None, "session-bound (%s)" % root, birth_time(root), None
+    e, moved_from = lookup_entry(p, st, entries) if anywhere else (entries.get(p), None)
     if e is None:
-        return False, None, "not created by this session (not in its ledger)", None
+        return False, None, "not created by this session (not in its ledger)", None, None
     if e.get("dev") != st.st_dev or e.get("ino") != st.st_ino or not same_birth(e, p):
-        return False, e, "replaced since it was recorded (dev/inode/birth differ)", None
-    if not stat.S_ISREG(st.st_mode):
+        return False, e, "replaced since it was recorded (dev/inode/birth differ)", None, None
+    if not stat.S_ISREG(st.st_mode) and not (anywhere and stat.S_ISDIR(st.st_mode)):
         return False, e, ("report only: outside the session TMPDIR and scratchpad only a single "
                           "regular file is deletable (Write/Edit-created or a proven Bash write "
-                          "target)"), None
-    why = not_deletable_entry(p, e, sid)
+                          "target)"), None, None
+    why = not_deletable_entry(p, e, sid, anywhere)
     if why:
-        return False, e, why, None
-    return True, e, "ledger entry", e.get("btime")
+        return False, e, why, None, None
+    return True, e, "ledger entry", e.get("btime"), moved_from
+
+
+def strong_entry_index(entries):
+    """{(dev, ino): entry} of the entries that carry a recorded birth time (identity proof)."""
+    return {(e.get("dev"), e.get("ino")): e for e in entries.values() if e.get("btime") is not None}
+
+
+def ledger_tree_refusal(p, st, entries, sid, caller="", limit_s=30.0):
+    """(reason, idents) for a directory outside the session-bound roots (#248): every inode in the
+    tree (p included) must be an entry of this session's ledger by identity (dev+inode+birth) that
+    passes not_deletable_entry(anywhere=True) - a Write-created file, a proven Bash write target or
+    a directory the Write tool created. Anything else inside (a file the owner or another agent
+    put there, a python-created file the ledger never saw, a symlink) refuses the whole tree:
+    nothing of it is deleted. idents: the (dev, ino) set the delete re-checks every inode against."""
+    index = strong_entry_index(entries)
+    idents = set()
+    t_end = now() + limit_s
+    stack = [(p, st)]
+    while stack:
+        if now() > t_end:
+            return "tree too large to check in %.0fs (refused, nothing deleted)" % limit_s, idents
+        path, pst = stack.pop()
+        e = index.get((pst.st_dev, pst.st_ino))
+        if e is None or not same_birth(e, path):
+            return ("report only: %s is not provably this session's (not in its ledger; only "
+                    "Write/Edit-created files and directories and proven Bash write targets are)" % path), idents
+        why = not_deletable_entry(path, e, sid, anywhere=True) or agent_refusal(e, caller)
+        if why:
+            return "%s: %s" % (path, why), idents
+        idents.add((pst.st_dev, pst.st_ino))
+        if not stat.S_ISDIR(pst.st_mode):
+            continue
+        try:
+            kids = list(os.scandir(path))
+        except OSError as exc:
+            return "%s cannot be read (%s)" % (path, exc.strerror or exc), idents
+        for de in kids:
+            try:
+                stack.append((de.path, lstat_entry(de)))
+            except OSError as exc:
+                return "%s cannot be read (%s)" % (de.path, exc.strerror or exc), idents
+    return None, idents
+
+
+def outside_refusal(p, cwd=None):
+    """Extra refusals for a target outside the session-bound roots and the temp roots (#248): a
+    path inside a .git directory, a repository or worktree root, the caller's working directory or
+    one of its parents, and any absolute path of depth <= 3 (/a/b/c)."""
+    parts = [c for c in re.split(r"[\\/]", p) if c]
+    if ".git" in parts:
+        return "inside a .git directory (never deleted by the helper)"
+    top, _ = git_top(p)
+    if top and same_path(top, p):
+        return "a repository or worktree root (never deleted by the helper)"
+    cwd = cwd or os.getcwd()
+    if is_under(os.path.realpath(cwd), p):
+        return "the working directory or one of its parents"
+    if win_drive_path(p) and not win_temp_root_of(p):
+        return ("on a Windows drive outside %TEMP%, C:\\Users\\Public and C:\\tmp (drvfs has no birth "
+                "time, so ownership cannot be proven there)")
+    if not in_temp_root(p) and not win_temp_root_of(p) and len(parts) - (1 if NT else 0) <= 3:
+        return "a top-level path (depth <= 3 outside the temp roots)"
+    return None
 
 
 # --------------------------------------------------------------------------- delete
@@ -1375,9 +1771,10 @@ def open_dir_nofollow(path):
     return fd
 
 
-def _rm_contents(fd, path, top_dev, since, errors):
+def _rm_contents(fd, path, top_dev, since, errors, allowed=None):
     """Delete everything inside the open directory fd (path is only for messages and the mount
-    check). Every inode is checked again right before its removal; a foreign one stays."""
+    check). Every inode is checked again right before its removal; a foreign one stays. allowed:
+    when set, only inodes whose (dev, ino) is in it go (the ledger-proven tree, #248)."""
     try:
         names = [de.name for de in os.scandir(fd)]
     except OSError as exc:
@@ -1398,6 +1795,9 @@ def _rm_contents(fd, path, top_dev, since, errors):
             if why:
                 errors.append("%s: %s, left alone" % (cpath, why))
                 continue
+        if allowed is not None and (st.st_dev, st.st_ino) not in allowed:
+            errors.append("%s: not provably this session's (appeared after the check), left alone" % cpath)
+            continue
         if stat.S_ISDIR(st.st_mode):
             if st.st_dev != top_dev or cpath in mount_points():
                 errors.append("%s: other file system inside, left alone" % cpath)
@@ -1412,7 +1812,7 @@ def _rm_contents(fd, path, top_dev, since, errors):
                 if (cst.st_dev, cst.st_ino) != (st.st_dev, st.st_ino):
                     errors.append("%s: changed during the delete, left alone" % cpath)
                     continue
-                _rm_contents(cfd, cpath, top_dev, since, errors)
+                _rm_contents(cfd, cpath, top_dev, since, errors, allowed)
             finally:
                 os.close(cfd)
             try:
@@ -1426,12 +1826,13 @@ def _rm_contents(fd, path, top_dev, since, errors):
                 errors.append("%s: %s" % (cpath, exc.strerror or exc))
 
 
-def delete_path(p, st, since=False):
+def delete_path(p, st, since=False, allowed=None):
     """Remove p, which must still be the inode st (dev+ino) that was checked. Works on file
     descriptors opened without following symlinks, so a path component swapped for a symlink
     after the check fails instead of redirecting the delete. since: the provenance start that
     every inode is checked against again right before its removal (False = no birth check,
-    for owner-approved keep entries). Returns error strings (empty = removed). Windows: see
+    for owner-approved keep entries). allowed: see _rm_contents (the top inode p itself was
+    checked by the caller). Returns error strings (empty = removed). Windows: see
     delete_path_nt (handles, no reparse point is ever followed or deleted)."""
     if NT:
         return delete_path_nt(p, st, since)
@@ -1457,7 +1858,7 @@ def delete_path(p, st, since=False):
                 fst = os.fstat(fd)
                 if (fst.st_dev, fst.st_ino) != (st.st_dev, st.st_ino):
                     return ["%s: replaced since the check, left alone" % p]
-                _rm_contents(fd, p, st.st_dev, since, errors)
+                _rm_contents(fd, p, st.st_dev, since, errors, allowed)
             finally:
                 os.close(fd)
             if not errors:

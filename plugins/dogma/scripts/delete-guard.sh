@@ -25,7 +25,10 @@
 # deletes without a prompt only inside the TMPDIR and scratchpad of a session bound to the
 # caller's process tree, single files a successful Write/Edit call of that session created in a
 # temp dir (transcript-confirmed), and known build-output dirs (node_modules, dist, ...) ignored by
-# a tracked .gitignore in a hydra worktree that session created; everything else it only reports.
+# a tracked .gitignore in a hydra worktree that session created; an explicit own-rm also takes the
+# session's ledger-proven own material elsewhere (credo #248: Write-created files and dirs, literal
+# Bash write targets, also in another repository); everything else it only reports. A plain rm
+# blocked by the delete setting names this helper in its message (file-protection.sh).
 # It keeps its own hard denylist (/, the home, ~/.claude*, mounts, repositories, the owner keep
 # list) and reads none of its paths or switches from the environment. The session id it uses
 # comes from the environment, which is why it must be bound to the calling process tree.

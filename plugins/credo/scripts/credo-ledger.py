@@ -8,12 +8,21 @@ Modes (hook input JSON on stdin):
                   - denies writes into a real .credo/ of a linked worktree (.credo belongs to
                     the main checkout; a worktree only has a symlink to it)
                   - sets the time mark of this call (one small file)
+                  - Bash, #248: writes a one-time caller ticket (Claude Code's agent_id, none
+                    for the main agent) for each credo-cleanup.py own-rm / purge / keep call
+                    the command runs (literal path or $CREDO_CLEANUP), and notes literal mv / git mv sources that hold
+                    ledger entries, which post moves to the destination
   post            PostToolUse (same matcher)
-                  - Write/Edit: records the file (or the topmost new directory) when it did
-                    not exist before the call
+                  - Write/Edit: records the file when it did not exist before the call, and
+                    every directory the call created on the way ("write-parent", with the file
+                    it was created for as "via", #248)
                   - Bash: records every entry born during the call at depth <= 2 of the temp
                     roots (/tmp, /dev/shm, the repo's .credo/sandbox-tmp, <main>-worktrees);
-                    $HOME (depth 2) is scanned by a detached background job
+                    $HOME (depth 2) is scanned by a detached background job; a literal write
+                    target outside those roots (> / tee / cp ... DEST / dd of=, missing before,
+                    a regular file born during the call) is recorded as root_kind "target" (#248)
+                  - every ledger write runs a rate-limited boyscout pass over a small batch of
+                    entries (credo_cleanup_lib, #248)
   session-start   SessionStart: creates the session TMPDIR, exports TMPDIR and CREDO_CLEANUP
                   through $CLAUDE_ENV_FILE (when Claude Code provides it), starts the detached
                   maintenance (sweep, merged worktrees, Playwright prune once a day)
@@ -98,11 +107,12 @@ def msys_form(p):
 
 
 def protected_forms():
-    """Text forms of the hook-only paths as they may appear in a command: the ledger dir and the
-    keep list (the cleanup log beside the ledger stays readable)."""
+    """Text forms of the hook-only paths as they may appear in a command: the ledger dir, the
+    caller tickets (#248) and the keep list (the cleanup log beside the ledger stays readable)."""
     h = L.home()
     forms = set()
-    for p in (os.path.join(L.state_dir(), "ledger"), L.keep_list_path()):
+    for p in (os.path.join(L.state_dir(), "ledger"), os.path.join(L.state_dir(), "tickets"),
+              L.keep_list_path()):
         forms.add(p)
         if L.is_under(p, h):
             rest = p[len(h):]
@@ -181,14 +191,14 @@ def guard(data):
         # command that names the ledger / keep list AND writes or deletes is denied.
         hit = protected_hit(cmd, protected_forms())
         # cd into the state tree plus a relative path (best effort)
-        if not hit and ".local/state" in cmd and re.search(r"(^|[\s/'\"])cleanup/ledger", cmd):
-            hit = [".local/state ... cleanup/ledger"]
+        if not hit and ".local/state" in cmd and re.search(r"(^|[\s/'\"])cleanup/(ledger|tickets)", cmd):
+            hit = [".local/state ... cleanup/ledger or cleanup/tickets"]
         if not hit and ".local/share" in cmd and "keep-list.json" in cmd:
             hit = [".local/share ... keep-list.json"]
         if hit and not WRITE_CMD_RE.search(cmd):
             hit = []
         for f in hit:
-            return ("the command names the provenance ledger or the keep list (%s), which only "
+            return ("the command names the provenance ledger, its caller tickets or the keep list (%s), which only "
                     "credo hooks and credo-cleanup.py write; use credo-cleanup.py report to read "
                     "it" % f)
         for m in REDIR_RE.finditer(cmd):
@@ -302,14 +312,42 @@ def pre(data):
             os.makedirs(st, mode=0o700, exist_ok=True)  # TMPDIR of this session vanished: recreate
         # #212: the literal write targets that do not exist before the call (own-rm evidence;
         # mv destinations never count, a cross-filesystem mv births the only copy of the source)
-        absent = [p for p in W.evidence_targets((data.get("tool_input") or {}).get("command"))
-                  if not os.path.lexists(p)]
+        command = (data.get("tool_input") or {}).get("command")
+        absent = [p for p in W.evidence_targets(command) if not os.path.lexists(p)]
         if absent:
             info["absent"] = absent[:64]
+        # #248, who calls the cleanup helper (Claude Code's agent_id, absent for the main agent)
+        for args in W.helper_calls(command):
+            L.write_ticket(sid, args, data.get("agent_id") or "")
+        moves = own_moves(sid, command, data.get("cwd") or "")
+        if moves:
+            info["moves"] = moves[:64]
     d = marks_dir(sid)
     L.ensure_dir(d)
     with open(os.path.join(d, "%.6f_%s" % (time.time(), tuid)), "w", encoding="utf-8") as fh:
         json.dump(info, fh)
+
+
+def own_moves(sid, command, cwd):
+    """[[src, new path]] of the literal mv / git mv sources that are (or hold) entries of this
+    session's ledger (#248); post lets those entries follow the move. The ledger is read only when
+    the command moves something."""
+    calls = W.literal_moves(command, cwd)
+    if not calls:
+        return []
+    entries = L.load_ledger(sid)
+    if not entries:
+        return []
+    out = []
+    for sources, dest, into in calls:
+        dest_real = L.real_target(dest) or dest
+        into = into if into is not None else (len(sources) > 1 or os.path.isdir(dest_real))
+        for src in sources:
+            src_real = L.real_target(src) or src
+            if not any(L.is_under(p, src_real) for p in entries):
+                continue
+            out.append([src_real, os.path.join(dest_real, os.path.basename(src_real)) if into else dest_real])
+    return out
 
 
 def take_mark(sid, tuid):
@@ -571,11 +609,37 @@ def ambiguous_for(btime, windows):
     return sorted({s for s, a, b in windows if a <= btime <= b})
 
 
+def target_files(absent, roots, t0, t1):
+    """[(path, lstat, btime)] of the literal write targets (#212 parser: > / >> / tee / cp|install
+    ... DEST / dd of=; never mv) that pre saw missing and that lie outside the scanned roots (#248):
+    each a regular file of this user, born during the call. No directory, no scan: only the exact
+    paths the command names, so this stays cheap. Never anything below ~/.claude* or the state dir."""
+    found = []
+    uid = None if L.NT else os.getuid()
+    for literal in sorted(absent):
+        if not os.path.isabs(literal):
+            continue
+        path = L.real_target(literal) or literal  # through a symlinked parent dir the real path is recorded
+        if any(L.is_under(path, r) for r in roots) or excluded(path):
+            continue
+        try:
+            st = os.lstat(path)
+        except OSError:
+            continue
+        if not stat.S_ISREG(st.st_mode) or (uid is not None and st.st_uid != uid):
+            continue
+        bt = L.birth_time(path)
+        if bt is None or not t0 <= bt <= t1 + 1:
+            continue
+        found.append((path, st, bt))
+    return found
+
+
 def build_records(found, sid, tool, cmd, kind, agent_id, windows, cwd="", absent=()):
     recs = []
     for path, st, bt in found:
         ev = "command" if path in absent else evidence_for(path, cmd, cwd)  # absent: dd of=PATH too
-        target = ev == "command" and kind == "temp" and path in absent and stat.S_ISREG(st.st_mode)
+        target = ev == "command" and kind in ("temp", "target") and path in absent and stat.S_ISREG(st.st_mode)
         # a write target is checked too: another session may have created the file during the call
         amb = ambiguous_for(bt, windows) if ev == "window" or target else []
         rec = L.make_record(path, st, tool, ev, kind, agent_id, amb, bt)
@@ -605,8 +669,19 @@ def post(data):
         # Write created on the way is recorded as report-only "write-parent". Nothing born
         # before t0 is ever recorded.
         recs = []
-        for key, ev in (("file", "write"), ("new", "write-parent")):
-            path = (info or {}).get(key)
+        info = info or {}
+        jobs = [(info.get("file"), "write")]
+        if info.get("new") and info.get("file") and info.get("new") != info.get("file"):
+            # #248: every directory the Write created on the way (from the topmost missing one
+            # down to the file's parent), each with the file it was created for ("via")
+            d, chain = os.path.dirname(info["file"]), []
+            while L.is_under(d, info["new"]):
+                chain.append(d)
+                if d == info["new"]:
+                    break
+                d = os.path.dirname(d)
+            jobs += [(d, "write-parent") for d in reversed(chain)]
+        for path, ev in jobs:
             if not path or not os.path.lexists(path):
                 continue
             p = L.real_target(path) or path
@@ -623,9 +698,16 @@ def post(data):
                 continue
             if ev == "write" and not stat.S_ISREG(st.st_mode):
                 continue
-            if ev == "write-parent" and (key == "new" and info.get("new") == info.get("file")):
+            if ev == "write-parent" and not stat.S_ISDIR(st.st_mode):
                 continue
-            recs.append(L.make_record(p, st, tool, ev, "write", agent_id, None, bt))
+            # No cross-session ambiguity mark for a write-parent. Pre saw the directory missing and
+            # the Write call lasts milliseconds, while parallel sessions keep tool calls open almost
+            # all the time - the mark would refuse nearly every Write-created directory. The tree
+            # proof still refuses a directory with anything unproven inside (#248 audit NIT, noted).
+            rec = L.make_record(p, st, tool, ev, "write", agent_id, None, bt)
+            if ev == "write-parent":
+                rec["via"] = L.real_target(info["file"]) or info["file"]
+            recs.append(rec)
         L.append_ledger(sid, recs)
         return
     if tool != "Bash":
@@ -634,9 +716,15 @@ def post(data):
     windows = other_windows(sid, t1, t0)
     recs = []
     absent = set((info or {}).get("absent") or [])
-    for root in temp_scan_roots(cwd):
+    absent |= {L.real_target(a) for a in absent if os.path.isabs(a)} - {None}
+    for src, dst in (info or {}).get("moves") or []:
+        L.move_tree_entries(sid, src, dst)  # #248, own entries follow a literal mv / git mv
+    roots = temp_scan_roots(cwd)
+    for root in roots:
         recs += build_records(scan_root(root, t0, t1), sid, tool, cmd, "temp", agent_id, windows, cwd,
                               absent)
+    recs += build_records(target_files(absent, roots, t0, t1), sid, tool, cmd, "target", agent_id,
+                          windows, cwd, absent)
     L.append_ledger(sid, recs)
     home_root = L.ov("home_root", L.home())
     if home_root == "none" or not home_root:
@@ -740,10 +828,12 @@ def session_start(data):
         sys.stdout.write(
             "[credo-cleanup] Own temp dir of this session: %s%s. Put throwaway output there. Delete "
             "own leftovers without a prompt only through: %s %s own-rm <path>... (only inside "
-            "this TMPDIR or the session scratchpad, single files the Write tool or a Bash command (literal "
-            "> / tee / cp target, missing before) of this session created in a temp dir, or "
+            "this TMPDIR or the session scratchpad, files the Write tool or a Bash command (literal "
+            "> / tee / cp target, missing before) of this session created - also in another repo - "
+            "and directories whose every entry the ledger proves as this session's, or "
             "build-output dirs such as node_modules of a worktree this session created; everything else "
-            "is report-only; never rm -rf "
+            "is report-only (python/shell-created output outside the temp dirs is not provable); only "
+            "what is surely no longer needed, never another agent's; never rm -rf "
             "outside the cwd). What the session left: %s %s report%s\n"
             % (stmp_env, " (exported as $TMPDIR)" if wrote else "", py, helper, py, helper,
                WIN_NOTE if L.NT else ""))

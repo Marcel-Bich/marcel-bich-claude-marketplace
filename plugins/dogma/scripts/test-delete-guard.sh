@@ -620,6 +620,28 @@ setting_rows "rm -rf /home/alice" deny-hard deny-hard deny-hard
 setting_rows "python3 /opt/plugins/credo/scripts/credo-cleanup.py own-rm $FH/proj/sub/build /tmp/x" allow allow allow
 # ... but only under its literal path: a command word read from a variable is a run-time command word
 setting_rows "\"\$CREDO_CLEANUP\" own-rm /tmp/acme-task/out" allow ask deny
+# #248: own material in another repository outside the session folder goes through own-rm too
+# (literal path, also after a cd into that repository); a plain rm there keeps the setting
+setting_rows "python3 /opt/plugins/credo/scripts/credo-cleanup.py own-rm $FH/other-repo/work/task-a/runs-a" allow allow allow
+setting_rows "cd $FH/proj/sub && python3 /opt/plugins/credo/scripts/credo-cleanup.py own-rm runs-a reports" allow allow allow
+setting_rows "cd $FH/proj/sub && rm -r runs-a reports" allow ask deny
+# the block message of a plain rm names own-rm for own material when credo is installed (and only then)
+FAKE_CREDO="$T/fake-credo/scripts"
+mkdir -p "$FAKE_CREDO"
+printf '#!/bin/bash\nexit 1\n' > "$FAKE_CREDO/credo-config.sh"; : > "$FAKE_CREDO/credo-cleanup.py"
+fp_reason() { # <folder> <credo config or none> <command> : the file-protection.sh output
+    jq -n --arg c "$3" --arg d "$1" '{tool_name: "Bash", tool_input: {command: $c}, cwd: $d}' \
+        | (cd "$1" && HOME="$FH" CLAUDE_MB_DOGMA_ENABLED=true CLAUDE_MB_DOGMA_FILE_PROTECTION=true \
+            DOGMA_CREDO_CONFIG="$2" DOGMA_SESSION_DIR="$1" bash "$HERE/file-protection.sh" 2>/dev/null)
+}
+o="$(fp_reason "$PERM/q" "$FAKE_CREDO/credo-config.sh" "rm -r $FH/proj/sub/runs-a")"
+case "$o" in *'"ask"'*"$FAKE_CREDO/credo-cleanup.py own-rm <literal path>"*) PASS=$((PASS + 1)) ;;
+    *) FAIL=$((FAIL + 1)); echo "FAIL ask message names own-rm: $o" ;; esac
+o="$(fp_reason "$PERM/d" "$FAKE_CREDO/credo-config.sh" "rm -r $FH/proj/sub/runs-a")"
+case "$o" in *'"deny"'*"credo-cleanup.py own-rm"*) PASS=$((PASS + 1)) ;;
+    *) FAIL=$((FAIL + 1)); echo "FAIL deny message names own-rm: $o" ;; esac
+o="$(fp_reason "$PERM/q" none "rm -r $FH/proj/sub/runs-a")"
+case "$o" in *own-rm*) FAIL=$((FAIL + 1)); echo "FAIL no own-rm hint without credo: $o" ;; *) PASS=$((PASS + 1)) ;; esac
 [ -s "$PERM/d/TO-DELETE.md" ] && [ ! -e "$PERM/x/TO-DELETE.md" ] && [ ! -e "$PERM/q/TO-DELETE.md" ] \
     && PASS=$((PASS + 1)) || { FAIL=$((FAIL + 1)); echo "FAIL TO-DELETE.md only in the [ ] folder"; }
 

@@ -82,7 +82,7 @@ import json, sys
 json.dump({"home": "$FH", "state": "$TMP/state", "keep_root": "$TMP/keep", "tmp_base": "$CTMP",
            "scratch_base": "$TMP/scratch", "profiles": ["$PROF"], "roots": ["$R"],
            "home_root": "$FH", "sync": True, "no_maintenance": True,
-           "explicit_idle_s": 0, "idle_minutes": 0, "mountinfo": "$TMP/no-mountinfo",
+           "explicit_idle_s": 0, "caller": "", "idle_minutes": 0, "mountinfo": "$TMP/no-mountinfo",
            "shared_tmp": ["$TMP/sharedtmp"]},
           open(sys.argv[1], "w"))
 EOF
@@ -176,11 +176,16 @@ contains "home scan recorded the new home dir (reported)" '"root_kind": "home"' 
 # --- 2. Write-created temp files: only that single file, only with the transcript ------------
 write_call "$R/wrote/out.txt"
 contains "the written file is recorded with write evidence" '"evidence": "write"' "$(grep "\"$R/wrote/out.txt\"" "$LEDGER_FILE")"
-contains "its new parent dir is only write-parent (report only)" '"evidence": "write-parent"' "$(grep "\"$R/wrote\"" "$LEDGER_FILE")"
-o="$(helper own-rm "$R/wrote")"
-contains "dir created on the way by a Write is report-only" "refused $R/wrote" "$o"
+contains "its new parent dir is recorded as write-parent" '"evidence": "write-parent"' "$(grep "\"$R/wrote\"" "$LEDGER_FILE")"
+contains "the write-parent names the file it was created for (#248)" "\"via\": \"$R/wrote/out.txt\"" "$(grep "\"$R/wrote\"" "$LEDGER_FILE")"
+o="$(helper purge --dry-run)"
+contains "purge never takes a Write-created dir" "listed $R/wrote: report only" "$o"
 o="$(helper own-rm "$R/wrote/out.txt")"
 contains "the Write-created file (transcript-confirmed) removed" "removed $R/wrote/out.txt" "$o"
+check "the removed file left the ledger (compacted, #248)" 0 "$(grep -c "\"path\": \"$R/wrote/out.txt\"" "$LEDGER_FILE")"
+check "no removed-event lines are appended any more" 0 "$(grep -c '"event": "removed"' "$LEDGER_FILE")"
+o="$(helper own-rm "$R/wrote")"
+contains "an explicit own-rm takes the empty Write-created dir (#248)" "removed $R/wrote" "$o"
 # B1: a dir that a Write created owns nothing that lands in it later
 write_call "$R/verify/a.txt"
 echo other > "$R/verify/from-session-b.txt"; mkdir "$R/verify/owner"; echo o > "$R/verify/owner/notes"
@@ -218,9 +223,11 @@ tx_call Edit "$R/notx.txt" ok
 o="$(helper own-rm "$R/notx.txt")"
 contains "a successful Edit of exactly the file counts" "removed $R/notx.txt" "$o"
 write_call "$FH/made-by-write/a.txt"
+o="$(helper purge --dry-run)"
+contains "purge only lists a Write entry in the home" "listed $FH/made-by-write/a.txt: report only: outside the temp roots" "$o"
+check "home Write entry kept by purge" yes "$(exists "$FH/made-by-write/a.txt")"
 o="$(helper own-rm "$FH/made-by-write/a.txt")"
-contains "Write entry in the home is report-only" "outside the temp roots" "$o"
-check "home Write entry kept" yes "$(exists "$FH/made-by-write/a.txt")"
+contains "an explicit own-rm removes an own Write entry in the home (#248)" "removed $FH/made-by-write/a.txt" "$o"
 echo old > "$R/existing.txt"
 N=$((N + 1))
 hook pre Edit "{\"file_path\":\"$R/existing.txt\"}" >/dev/null
@@ -298,6 +305,8 @@ sub_write_pad() { # <file path> - a Write by a subagent, recorded in the parent'
     printf '%s' "$hin" | python3 -I "$SHIM" "$OVJ" "$LEDGER" post
 }
 sub_write_pad "$PAD2/capture_all.py"
+# the ledger records a subagent's Write under the parent session id (one ledger per session)
+contains "subagent Write lands in the parent's ledger" '"agent_id": "agent-sub247"' "$(grep 'capture_all.py' "$LEDGER_FILE")"
 rm "$PAD2/capture_all.py"; echo 'print(2)' > "$PAD2/capture_all.py.new"; mv "$PAD2/capture_all.py.new" "$PAD2/capture_all.py"
 o="$(helper own-rm "$PAD2/capture_all.py")"
 contains "rewritten (new inode) scratchpad file removed" "removed $PAD2/capture_all.py" "$o"
@@ -343,8 +352,6 @@ ln -s "$TMP/elsewhere247" "$TMP/scratch247/s/$(padid "$SA")/scratchpad"
 o="$(CREDO_TEST_OV_EXTRA="{\"scratch_base\": \"$TMP/scratch247\"}" helper own-rm "$TMP/scratch247/s/$(padid "$SA")/scratchpad/inner")"
 contains "symlinked scratchpad is no session root" "refused $TMP/elsewhere247/inner" "$o"
 check "symlinked scratchpad target kept" yes "$(exists "$TMP/elsewhere247/inner")"
-# the ledger records a subagent's Write under the parent session id (one ledger per session)
-contains "subagent Write lands in the parent's ledger" '"agent_id": "agent-sub247"' "$(grep 'capture_all.py' "$LEDGER_FILE")"
 
 # --- 3b. throwaway scripts of the main agent and of a subagent (#200) ------------------------
 # A subagent shares the session id (hook input session_id, $CLAUDE_CODE_SESSION_ID) and the
@@ -504,11 +511,15 @@ sleep 0.5
 o="$(helper own-rm "$R/bt-open.txt")"
 kill "$HOLDB" 2>/dev/null; wait "$HOLDB" 2>/dev/null
 contains "a Bash target held open is refused" "in use by process" "$o"
-# in the home: never (only temp roots)
+# outside the scanned roots (#248): the exact literal target is recorded ("target"); purge only
+# lists it, an explicit own-rm removes it
 N=$((N + 1)); cj="$(cmdjson "echo h > $FH/bt-home.txt")"
 hook pre Bash "$cj"; echo h > "$FH/bt-home.txt"; hook post Bash "$cj"; tx_bash "echo h > $FH/bt-home.txt" ok
+contains "a Bash target outside the scanned roots is recorded" '"root_kind": "target"' "$(grep "\"$FH/bt-home.txt\"" "$LEDGER_FILE" | head -1)"
+o="$(helper purge --dry-run)"
+contains "purge only lists a Bash target in the home" "listed $FH/bt-home.txt: report only: outside the temp roots" "$o"
 o="$(helper own-rm "$FH/bt-home.txt")"
-contains "a Bash target in the home is report-only" "refused $FH/bt-home.txt" "$o"
+contains "an explicit own-rm removes the own Bash target in the home" "removed $FH/bt-home.txt" "$o"
 # audit M1: another credo session has a call open and creates the target during our call
 SBM="$TMP/state/marks/eeeeeeee-0000-4000-8000-000000000005"
 mkdir -p "$SBM"
@@ -642,7 +653,7 @@ o="$(helper own-rm "$DRV/c/Users/alice/AppData/Local/Temp/n.md")"
 contains "Write-created file in %TEMP% removed" "removed $DRV/c/Users/alice/AppData/Local/Temp/n.md" "$o"
 write_call "$DRV/c/Users/alice/Documents/n.md"
 o="$(helper own-rm "$DRV/c/Users/alice/Documents/n.md")"
-contains "Write-created file outside the Windows temp dirs is report-only" "outside the temp roots" "$o"
+contains "Write-created file outside the Windows temp dirs is report-only" "on a Windows drive outside %TEMP%" "$o"
 check "Documents file kept" yes "$(exists "$DRV/c/Users/alice/Documents/n.md")"
 mkdir -p "$DRV/c/tmp"; echo owner > "$DRV/c/tmp/owner.md"
 o="$(helper own-rm "$DRV/c/tmp/owner.md")"
@@ -690,7 +701,7 @@ check "no WSL: drvfs-like Write without birth time not recorded" 0 \
 export CREDO_TEST_OV_EXTRA="{\"drvfs_root\": \"$DRV\", \"wsl\": false}"
 write_call "$DRV/c/Users/Public/native.md"
 o="$(helper own-rm "$DRV/c/Users/Public/native.md")"
-contains "no WSL: Users\\Public path is no temp root" "outside the temp roots" "$o"
+contains "no WSL: Users\\Public path is an ordinary path (own Write file, explicit own-rm)" "removed $DRV/c/Users/Public/native.md" "$o"
 unset CREDO_TEST_OV_EXTRA
 WTP="$TMP/wintemp-paths.py"
 cat > "$WTP" <<'EOF'
@@ -714,6 +725,294 @@ contains "drive letter and case do not matter" "/mnt/e/TMP/y.md root=/mnt/e/TMP"
 contains "a user's %TEMP% counts" "Temp/z.md root=/mnt/c/Users/bob/AppData/Local/Temp" "$o"
 contains "a lookalike dir does not count" "Templates/z.md root=None" "$o"
 contains "a name prefix does not count" "/mnt/c/tmpx/a.md root=None" "$o"
+
+# --- 3f. own material outside the temp roots, moves, ledger upkeep (#248) ----------------------
+# A repository outside the session cwd (the item's repro: an agent works in another repo). An
+# explicit own-rm removes what the ledger proves this session created (Write/Edit files, the
+# directories a Write created on the way, literal Bash write targets), wherever it lies; a
+# directory only when every inode in it is proven. Python-created output is never recorded.
+REPO="$FH/work/acme-repo"
+mkdir -p "$REPO/assets/work"; git init -q -b main "$REPO"; git -C "$REPO" commit -q --allow-empty -m init
+echo pre > "$REPO/assets/work/existing.txt"; echo f > "$REPO/foreign.txt"; mkdir "$REPO/folder" "$REPO/moved"
+sleep 1.1
+write_call "$REPO/assets/work/profile/runs/a.txt"
+write_call "$REPO/assets/work/profile/runs/sub/b.txt"
+write_call "$REPO/assets/work/profile/notes.txt"
+contains "every dir a Write created on the way is recorded" '"evidence": "write-parent"' \
+    "$(grep "\"$REPO/assets/work/profile/runs/sub\"" "$LEDGER_FILE")"
+o="$(helper own-rm "$REPO/assets/work/profile/runs/a.txt")"
+contains "own Write file in another repo removed" "removed $REPO/assets/work/profile/runs/a.txt" "$o"
+o="$(helper own-rm "$REPO/assets/work/profile")"
+contains "own Write-created tree in another repo removed" "removed $REPO/assets/work/profile" "$o"
+check "own tree gone" no "$(exists "$REPO/assets/work/profile")"
+check "pre-existing sibling kept" yes "$(exists "$REPO/assets/work/existing.txt")"
+check "the tree's entries left the ledger" 0 "$(grep -c "$REPO/assets/work/profile" "$LEDGER_FILE")"
+# the peer's repro: python-created run dirs are not in the ledger, so they stay
+python3 -c 'import os,sys; os.makedirs(sys.argv[1] + "/runs-a/x"); open(sys.argv[1] + "/runs-a/x/r.log", "w").write("1")' "$REPO/assets/work"
+o="$(helper own-rm "$REPO/assets/work/runs-a")"
+contains "python-created dir in a repo is not provable" "refused $REPO/assets/work/runs-a: not created by this session" "$o"
+check "python-created dir kept" yes "$(exists "$REPO/assets/work/runs-a/x/r.log")"
+# a Write-created dir with something foreign in it: nothing of it goes
+write_call "$REPO/mixed/a.txt"
+echo owner > "$REPO/mixed/owner.txt"
+o="$(helper own-rm "$REPO/mixed")"
+contains "dir with an unproven file refused" "refused $REPO/mixed" "$o"
+contains "the reason names the unproven entry" "$REPO/mixed/owner.txt is not provably this session's" "$o"
+check "foreign file in own dir kept" yes "$(exists "$REPO/mixed/owner.txt")"
+check "own file in that dir kept too" yes "$(exists "$REPO/mixed/a.txt")"
+# a symlink inside an own dir is no own entry: nothing goes, the link target stays
+write_call "$REPO/linked/a.txt"
+mkdir -p "$TMP/precious248"; echo keep > "$TMP/precious248/data"; ln -s "$TMP/precious248" "$REPO/linked/escape"
+o="$(helper own-rm "$REPO/linked")"
+contains "own dir with a symlink inside refused" "refused $REPO/linked" "$o"
+check "symlink target kept" yes "$(exists "$TMP/precious248/data")"
+# a forged write-parent line for an owner dir (real dev/inode/birth) whose "via" is an own file elsewhere
+mkdir "$REPO/owner-empty"
+write_call "$REPO/elsewhere/own.txt"
+python3 -I -c '
+import json, os, sys
+sys.path.insert(0, sys.argv[4]); import credo_cleanup_lib as L
+p = sys.argv[1]; st = os.lstat(p)
+open(sys.argv[2], "a").write(json.dumps({"event": "record", "path": p, "dev": st.st_dev, "ino": st.st_ino,
+    "type": "dir", "btime": L.birth_time(p), "tool": "Write", "evidence": "write-parent", "root_kind": "write",
+    "via": sys.argv[3]}) + "\n")
+' "$REPO/owner-empty" "$LEDGER_FILE" "$REPO/elsewhere/own.txt" "$SCRIPT_DIR"
+o="$(helper own-rm "$REPO/owner-empty")"
+contains "forged write-parent with a via outside the dir refused" "does not lie inside it" "$o"
+check "owner's empty dir kept" yes "$(exists "$REPO/owner-empty")"
+# negatives: pre-existing, overwritten, another session's file, replaced by another writer
+N=$((N + 1)); hook pre Write "{\"file_path\":\"$REPO/assets/work/existing.txt\"}" >/dev/null
+echo w > "$REPO/assets/work/existing.txt"; hook post Write "{\"file_path\":\"$REPO/assets/work/existing.txt\"}"
+tx_write "$REPO/assets/work/existing.txt"
+o="$(helper own-rm "$REPO/assets/work/existing.txt")"
+contains "overwritten pre-existing file refused" "not created by this session" "$o"
+N=$((N + 1)); hook pre Write "{\"file_path\":\"$REPO/other-session.txt\"}" "$SB" >/dev/null
+echo b > "$REPO/other-session.txt"; hook post Write "{\"file_path\":\"$REPO/other-session.txt\"}" "$SB"
+tx_write "$REPO/other-session.txt"
+o="$(helper own-rm "$REPO/other-session.txt")"
+contains "another session's file refused" "refused $REPO/other-session.txt: not created by this session" "$o"
+write_call "$REPO/rewritten.txt"
+echo other > "$REPO/rewritten.txt.new"; mv "$REPO/rewritten.txt.new" "$REPO/rewritten.txt"
+o="$(helper own-rm "$REPO/rewritten.txt")"
+contains "rewritten by another writer (new inode) refused" "replaced since it was recorded" "$o"
+# repository root, .git, tracked files, the working directory
+write_call "$FH/work/newrepo/README.md"
+git init -q -b main "$FH/work/newrepo"
+o="$(helper own-rm "$FH/work/newrepo")"
+contains "a repository root is never removed" "a repository or worktree root" "$o"
+check "repo root kept" yes "$(exists "$FH/work/newrepo/.git")"
+write_call "$REPO/.git/own-note.txt"
+o="$(helper own-rm "$REPO/.git/own-note.txt")"
+contains "nothing inside .git is removed" "inside a .git directory" "$o"
+write_call "$REPO/tracked.txt"
+git -C "$REPO" add tracked.txt; git -C "$REPO" commit -q -m t
+o="$(helper own-rm "$REPO/tracked.txt")"
+contains "a committed own file is refused" "tracked by git" "$o"
+write_call "$REPO/cwdtest/sub/f.txt"
+o="$(cd "$REPO/cwdtest/sub" && helper own-rm "$REPO/cwdtest")"
+contains "the working directory's parent is refused" "the working directory or one of its parents" "$o"
+UPK="$TMP/upkeep-paths.py"
+cat > "$UPK" <<'EOF'
+import sys
+sys.path.insert(0, sys.argv[1])
+import credo_cleanup_lib as L
+for p in sys.argv[2:]:
+    print("%s -> %s" % (p, L.outside_refusal(p, "/nonexistent-cwd")))
+EOF
+o="$(python3 -I "$UPK" "$SCRIPT_DIR" /opt/acme/x /srv/a/b)"
+contains "depth <= 3 outside the temp roots refused" "/opt/acme/x -> a top-level path" "$o"
+contains "depth 3 refused" "/srv/a/b -> a top-level path" "$o"
+# moves keep ownership (same file system: dev, inode and birth stay)
+write_call "$REPO/demo.txt"
+mv "$REPO/demo.txt" "$REPO/folder/demo.txt"
+o="$(helper own-rm --dry-run "$REPO/folder/demo.txt")"
+contains "a moved own file is found by its identity" "would-remove $REPO/folder/demo.txt" "$o"
+check "a dry run does not write the ledger" 0 "$(grep -c "\"$REPO/folder/demo.txt\"" "$LEDGER_FILE")"
+o="$(helper own-rm "$REPO/folder/demo.txt")"
+contains "moved own file removed" "removed $REPO/folder/demo.txt" "$o"
+check "its old entry left the ledger" 0 "$(grep -c "\"path\": \"$REPO/demo.txt\"" "$LEDGER_FILE")"
+check "the foreign target dir stays" yes "$(exists "$REPO/folder")"
+# a literal mv / git mv of the session moves the entry at once (survives the boyscout grace)
+write_call "$REPO/mv-src/a.txt"
+run_call "mv $REPO/mv-src $REPO/folder/"
+contains "a literal mv moves the dir entry" "\"origin\": \"$REPO/mv-src\"" "$(grep "\"path\": \"$REPO/folder/mv-src\"" "$LEDGER_FILE")"
+contains "its children follow" "\"origin\": \"$REPO/mv-src/a.txt\"" "$(grep "\"path\": \"$REPO/folder/mv-src/a.txt\"" "$LEDGER_FILE")"
+write_call "$REPO/gmv.txt"
+git -C "$REPO" add gmv.txt
+( cd "$REPO" && N=$((N + 1)) && cj="$(cmdjson "git mv gmv.txt gmv2.txt")" && hook pre Bash "$cj" "$SA" "$REPO" && git mv gmv.txt gmv2.txt && hook post Bash "$cj" "$SA" "$REPO" )
+contains "a relative git mv (no cd in the command) moves the entry" "\"origin\": \"$REPO/gmv.txt\"" "$(grep "\"path\": \"$REPO/gmv2.txt\"" "$LEDGER_FILE")"
+git -C "$REPO" rm -q --cached gmv2.txt
+o="$(CREDO_TEST_OV_EXTRA='{"stale_grace_s": 0, "boyscout_batch": 500}' helper own-rm /nonexistent/x)"
+o="$(CREDO_TEST_OV_EXTRA='{"stale_grace_s": 0, "boyscout_batch": 500}' helper own-rm /nonexistent/x)"
+o="$(helper own-rm "$REPO/folder/mv-src" "$REPO/gmv2.txt")"
+contains "an mv-recorded dir stays own after boyscout passes" "removed $REPO/folder/mv-src" "$o"
+contains "a git-mv-recorded file stays own" "removed $REPO/gmv2.txt" "$o"
+write_call "$REPO/ren-a.txt"; mv "$REPO/ren-a.txt" "$REPO/ren-b.txt"
+o="$(helper own-rm "$REPO/ren-b.txt")"
+contains "renamed own file removed" "removed $REPO/ren-b.txt" "$o"
+write_call "$REPO/d1/x/f.txt"
+mv "$REPO/d1" "$REPO/moved/d1"
+o="$(helper own-rm "$REPO/moved/d1")"
+contains "moved own dir (children keep their identity) removed" "removed $REPO/moved/d1" "$o"
+write_call "$REPO/o.txt"; mv "$REPO/o.txt" "$REPO/o2.txt"; echo foreign > "$REPO/o.txt"
+o="$(helper own-rm "$REPO/o.txt" "$REPO/o2.txt")"
+contains "old path recreated by another writer refused" "refused $REPO/o.txt" "$o"
+contains "the moved own file still removed" "removed $REPO/o2.txt" "$o"
+check "the recreated foreign file kept" yes "$(exists "$REPO/o.txt")"
+mv "$REPO/foreign.txt" "$REPO/foreign2.txt"
+o="$(helper own-rm "$REPO/foreign2.txt")"
+contains "a foreign file moved by us stays foreign" "refused $REPO/foreign2.txt: not created by this session" "$o"
+write_call "$REPO/hl.txt"; ln "$REPO/hl.txt" "$REPO/hl2.txt"
+o="$(helper own-rm "$REPO/hl2.txt")"
+contains "a hard link is no move" "refused $REPO/hl2.txt: not created by this session" "$o"
+# Agents (#248, owner). The main agent removes its own material and that of its subagents, a
+# subagent only what it created itself. The agent comes from the hook input, through a ticket.
+agent_write() { # <agent id or ""> <file path> : a Write call of that agent
+    N=$((N + 1))
+    local hin aid=""
+    [ -n "$1" ] && aid="\"agent_id\":\"$1\","
+    hin="$(printf '{"session_id":"%s",%s"tool_name":"Write","tool_use_id":"tu%s","cwd":"%s","tool_input":{"file_path":"%s"}}' \
+        "$SA" "$aid" "$N" "$R" "$2")"
+    printf '%s' "$hin" | python3 -I "$SHIM" "$OVJ" "$LEDGER" pre >/dev/null
+    mkdir -p "$(dirname "$2")"; echo w > "$2"
+    printf '%s' "$hin" | python3 -I "$SHIM" "$OVJ" "$LEDGER" post
+    tx_write "$2"
+}
+agent_pre() { # <agent id or ""> <command> : the PreToolUse(Bash) hook of that agent (writes the ticket)
+    N=$((N + 1))
+    local aid=""
+    [ -n "$1" ] && aid="\"agent_id\":\"$1\","
+    printf '{"session_id":"%s",%s"tool_name":"Bash","tool_use_id":"tu%s","cwd":"%s","tool_input":%s}' \
+        "$SA" "$aid" "$N" "$R" "$(cmdjson "$2")" | python3 -I "$SHIM" "$OVJ" "$LEDGER" pre >/dev/null
+}
+agent_write agent-aa11 "$REPO/agents/a.txt"
+agent_write agent-bb22 "$REPO/agents/b.txt"
+agent_write "" "$REPO/agents/m.txt"
+agent_write agent-aa11 "$REPO/agents/mixdir/a.txt"
+agent_write agent-bb22 "$REPO/agents/mixdir/b.txt"
+o="$(CREDO_TEST_OV_EXTRA='{"caller": "agent-aa11"}' helper own-rm "$REPO/agents/b.txt" "$REPO/agents/m.txt" "$REPO/agents/mixdir")"
+contains "a subagent may not remove a sibling's file" "refused $REPO/agents/b.txt: report only: created by another agent of this session (agent-bb22)" "$o"
+contains "a subagent may not remove the main agent's file" "refused $REPO/agents/m.txt: report only: created by another agent of this session (the main agent)" "$o"
+contains "a subagent may not remove a dir holding a sibling's file" "refused $REPO/agents/mixdir" "$o"
+check "sibling's file kept" yes "$(exists "$REPO/agents/b.txt")"
+o="$(CREDO_TEST_OV_EXTRA='{"caller": "agent-aa11"}' helper own-rm "$REPO/agents/a.txt" "$REPO/agents/mixdir/a.txt")"
+contains "a subagent removes its own file" "removed $REPO/agents/a.txt" "$o"
+contains "and its own file in a shared dir" "removed $REPO/agents/mixdir/a.txt" "$o"
+o="$(CREDO_TEST_OV_EXTRA='{"caller": "agent-aa11"}' helper purge --dry-run)"
+contains "a subagent's purge lists another agent's entries" "created by another agent of this session" "$o"
+# the ticket, no override (the PreToolUse hook names the caller)
+agent_write agent-aa11 "$REPO/agents/t1.txt"
+agent_write "" "$REPO/agents/t2.txt"
+o="$(CREDO_TEST_OV_EXTRA='{"caller": null}' helper own-rm "$REPO/agents/t1.txt")"
+contains "no ticket: the caller is unknown, no ledger entry goes" "the calling agent is unknown" "$o"
+o="$(CREDO_TEST_OV_EXTRA='{"caller": null}' CLAUDE_AGENT_ID=agent-aa11 helper own-rm "$REPO/agents/t1.txt")"
+contains "an env var names no caller" "the calling agent is unknown" "$o"
+agent_pre agent-aa11 "python3 $HELPER own-rm $REPO/agents/t2.txt"
+o="$(CREDO_TEST_OV_EXTRA='{"caller": null}' helper own-rm "$REPO/agents/t2.txt")"
+contains "subagent ticket: the main agent's file refused" "created by another agent of this session (the main agent)" "$o"
+agent_pre agent-aa11 "python3 $HELPER own-rm $REPO/agents/t2.txt"
+o="$(CREDO_TEST_OV_EXTRA='{"caller": null}' helper own-rm "$REPO/agents/t1.txt")"
+contains "a ticket for other arguments does not apply" "the calling agent is unknown" "$o"
+agent_pre agent-aa11 "cd $REPO && python3 $HELPER own-rm $REPO/agents/t1.txt 2>&1 | tail -3"
+o="$(CREDO_TEST_OV_EXTRA='{"caller": null}' helper own-rm "$REPO/agents/t1.txt")"
+contains "subagent ticket: its own file removed" "removed $REPO/agents/t1.txt" "$o"
+agent_pre "" "python3 $HELPER own-rm $REPO/agents/t2.txt"
+agent_pre agent-bb22 "python3 $HELPER own-rm $REPO/agents/t2.txt"
+o="$(CREDO_TEST_OV_EXTRA='{"caller": null}' helper own-rm "$REPO/agents/t2.txt")"
+contains "tickets of two agents for the same call: unknown caller" "the calling agent is unknown" "$o"
+agent_pre "" "python3 $HELPER own-rm $REPO/agents/t2.txt"
+o="$(CREDO_TEST_OV_EXTRA='{"caller": null}' helper own-rm "$REPO/agents/t2.txt")"
+contains "main-agent ticket: the main agent's file removed" "removed $REPO/agents/t2.txt" "$o"
+o="$(CREDO_TEST_OV_EXTRA='{"caller": null}' helper own-rm "$REPO/agents/t2.txt")"
+contains "a ticket is used once" "gone $REPO/agents/t2.txt" "$o"
+# only an executed helper gets a ticket, and a ticket lives a few seconds (review#2)
+agent_write "" "$REPO/agents/t3.txt"
+agent_pre "" "echo python3 $HELPER own-rm $REPO/agents/t3.txt"
+agent_pre "" "grep -n x $HELPER own-rm $REPO/agents/t3.txt"
+o="$(CREDO_TEST_OV_EXTRA='{"caller": null}' helper own-rm "$REPO/agents/t3.txt")"
+contains "the helper named by echo or grep gets no ticket" "the calling agent is unknown" "$o"
+agent_pre "" "python3 $HELPER own-rm $REPO/agents/t3.txt"
+sleep 1.3
+o="$(CREDO_TEST_OV_EXTRA='{"caller": null, "ticket_ttl_s": 1}' helper own-rm "$REPO/agents/t3.txt")"
+contains "an expired ticket names no caller" "the calling agent is unknown" "$o"
+agent_pre agent-aa11 "\"\$CREDO_CLEANUP\" own-rm $REPO/agents/t3.txt"
+o="$(CREDO_TEST_OV_EXTRA='{"caller": null}' helper own-rm "$REPO/agents/t3.txt")"
+contains "the exported \$CREDO_CLEANUP form gets the caller's ticket" "created by another agent of this session (the main agent)" "$o"
+agent_pre "" "python3 -I \${CREDO_CLEANUP} own-rm $REPO/agents/t3.txt"
+o="$(CREDO_TEST_OV_EXTRA='{"caller": null}' helper own-rm "$REPO/agents/t3.txt")"
+contains "python3 \${CREDO_CLEANUP} by the main agent removes its file" "removed $REPO/agents/t3.txt" "$o"
+agent_pre "" "python3 $HELPER own-rm $REPO/agents/b.txt"
+o="$(CREDO_TEST_OV_EXTRA='{"caller": null}' helper own-rm "$REPO/agents/b.txt")"
+contains "main agent removes a subagent's file" "removed $REPO/agents/b.txt" "$o"
+mkdir -p "$ST/shared-run"; echo s > "$ST/shared-run/f"
+o="$(CREDO_TEST_OV_EXTRA='{"caller": null}' helper own-rm "$ST/shared-run")"
+contains "the session TMPDIR stays open without a ticket (shared by design)" "removed $ST/shared-run" "$o"
+
+# ledger upkeep: boyscout prunes dead entries in bounded batches; compaction keeps concurrent appends
+UPL="$TMP/upkeep-ledger.py"
+cat > "$UPL" <<'EOF'
+import os, sys
+sys.path.insert(0, sys.argv[1])
+import credo_cleanup_lib as L
+base = sys.argv[2]
+L.OVERRIDES.update({"state": base + "/state-upk", "boyscout_batch": 2, "stale_grace_s": 0, "boyscout_interval_s": 0})
+sid = "cccccccc-0000-4000-8000-000000000003"
+os.makedirs(base + "/upk", exist_ok=True)
+def rec(p):
+    st = os.lstat(p)
+    return L.make_record(p, st, "Write", "write", "write", None, None, L.birth_time(p))
+files = []
+for i in range(6):
+    p = "%s/upk/f%d" % (base, i)
+    open(p, "w").write("x")
+    files.append(p)
+L.OVERRIDES["boyscout_interval_s"] = 3600  # the appends below must not run a pass yet
+L.append_ledger(sid, [rec(p) for p in files])
+L.OVERRIDES["boyscout_interval_s"] = 0
+os.unlink(files[1]); os.unlink(files[4])
+import time; time.sleep(0.05)
+os.unlink(files[5]); open(files[5], "w").write("other inode")
+L.boyscout(sid)
+stale = sum(1 for e in L.load_ledger(sid).values() if "stale_since" in e)
+print("one-pass-bounded", stale <= 2)
+passes = 0
+while passes < 20 and any(p in L.load_ledger(sid) for p in (files[1], files[4], files[5])):
+    L.boyscout(sid)
+    passes += 1
+left = sorted(L.load_ledger(sid))
+print("dead-pruned", all(p not in left for p in (files[1], files[4], files[5])))
+print("live-kept", all(p in left for p in (files[0], files[2], files[3])))
+print("passes", passes)
+def appender(n):
+    for i in range(n):
+        p = "%s/upk/c%d" % (base, i)
+        open(p, "w").write("c")
+        L.append_ledger(sid, [rec(p)])
+L.OVERRIDES["stale_grace_s"] = 86400
+pid = os.fork()
+if pid == 0:
+    try:
+        appender(150)
+    finally:
+        os._exit(0)
+k, done = 0, False
+while not done or k < 5:
+    L.rewrite_ledger(sid, lambda entries: True)
+    L.boyscout(sid)
+    k += 1
+    if not done and os.waitpid(pid, os.WNOHANG)[0] == pid:
+        done = True
+have = L.load_ledger(sid)
+print("concurrent-kept", all("%s/upk/c%d" % (base, i) in have for i in range(150)))
+lines = open(L.ledger_path(sid)).read().splitlines()
+print("one-line-per-entry", len(lines) == len(have))
+EOF
+o="$(python3 -I "$UPL" "$SCRIPT_DIR" "$TMP")"
+contains "one boyscout pass checks a bounded batch (2 of 3 dead at most)" "one-pass-bounded True" "$o"
+contains "manually deleted and replaced paths pruned" "dead-pruned True" "$o"
+contains "live entries kept" "live-kept True" "$o"
+contains "appends during compaction are never lost" "concurrent-kept True" "$o"
+contains "the rewritten ledger holds one line per entry" "one-line-per-entry True" "$o"
 
 # --- 4. env overrides are ignored (B1) ------------------------------------------------------
 o="$(CREDO_CLEANUP_SCRATCH_GLOB="$FH/Documents" CREDO_TMP_BASE="$FH" CREDO_CLEANUP_STATE="$TMP/fake" \
@@ -742,6 +1041,12 @@ o="$(hook pre Bash "$(cmdjson "echo {} >> $LEDGER_FILE")")"
 contains "Bash append to ledger denied" '"permissionDecision": "deny"' "$o"
 o="$(hook pre Edit "{\"file_path\":\"$TMP/keep/keep-list.json\"}")"
 contains "Edit of keep list denied" '"permissionDecision": "deny"' "$o"
+o="$(hook pre Bash "$(cmdjson "printf '[{\"agent\": \"\"}]' > $TMP/state/tickets/$SA/forged.json")")"
+contains "Bash write into the caller tickets denied (#248)" '"permissionDecision": "deny"' "$o"
+o="$(hook pre Bash "$(cmdjson "cd ~/.local/state/credo && echo x > cleanup/tickets/$SA/f.json")")"
+contains "relative write into the caller tickets denied" '"permissionDecision": "deny"' "$o"
+o="$(hook pre Write "{\"file_path\":\"$TMP/state/tickets/$SA/forged.json\"}")"
+contains "Write into the caller tickets denied" '"permissionDecision": "deny"' "$o"
 o="$(hook pre Bash "$(cmdjson "cd ~/.local/state/credo && echo {} >> cleanup/ledger/$SA.jsonl")")"
 contains "cd + relative ledger write denied" '"permissionDecision": "deny"' "$o"
 o="$(hook pre Bash "$(cmdjson "cat $LEDGER_FILE | wc -l")")"

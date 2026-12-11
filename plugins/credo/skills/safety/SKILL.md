@@ -136,7 +136,41 @@ this), and the helper deletes only in these places:
   rule re-including it) inside the
   hydra worktree (below `<repo>-worktrees/`) the agent works in and that this session's ledger
   shows it created; never single files, dotfiles outside that list, submodules or paths ignored
-  only through `.git/info/exclude`.
+  only through `.git/info/exclude`;
+- own material anywhere else (#248), by an explicit `own-rm <path>` only and never by the
+  done-gate purge, also in another repository than the session folder. That is a file the
+  Write/Edit tool created (transcript-confirmed), a literal Bash write target as above outside the
+  temp dirs too, and a directory the Write tool created on the way. A directory goes only when
+  every inode in it is such a ledger entry (dev+inode+birth); one unproven entry inside refuses the
+  whole tree. Never a repository or worktree root, anything inside `.git`, the working directory or
+  its parents, a path of depth <= 3, a git-tracked file, or on WSL a Windows-drive path outside the
+  Windows temp dirs. A literal `mv` or `git mv` of the session moves the ledger entry at once; any
+  other move or rename on the same file system is found by its identity for about a day (until the
+  boyscout prunes the old path). A cross-file-system move is not own any more, and moving someone
+  else's material never makes it own.
+
+Own material, the agent rule (owner decision for #248). Agents may delete what they created
+themselves, since they are its owner. Main agents delete their own material and that of their own
+subagents, a subagent only what it created itself. Not arbitrarily, though. Only what is surely no
+longer needed goes (finished work, no open item refers to it, no deliverable or result for the
+owner), never material of other agents or other sessions. The helper enforces the agent line too.
+Claude Code names the agent of a subagent's tool call in the hook input (`agent_id`); the
+PreToolUse hook writes a one-time ticket for each `credo-cleanup.py own-rm`, `purge` or `keep`
+call the command runs (literal helper path or `$CREDO_CLEANUP`), and the helper lets a subagent
+remove only ledger entries with its own agent id. Without a ticket (a call from inside a script) the
+caller is unknown and no ledger entry goes. The session TMPDIR and the scratchpad stay shared by
+all agents of the session. Whether something is still needed is the agent's judgement.
+
+What python or shell code created outside the temp dirs (`os.makedirs`, `mkdir`, a script's
+output files) is not in the ledger, so it is not provable and never deleted without the owner. Put such throwaway
+output into the session TMPDIR from the start, or leave it in place and list it for the owner. A
+plain `rm` outside the cwd stays with the delete guards (dogma's delete setting, and a third-party
+rm guard may block `rm -r` outside the cwd whatever the setting); its block message names
+`own-rm` for own material.
+
+The ledger cleans itself. What own-rm removes is dropped from it (rewritten under its lock), and a
+boyscout pass on ledger writes and own-rm checks a small batch of entries and drops those whose
+path is gone or holds another inode for a day.
 
 The session id must belong to the caller's process tree (a live session descriptor names it
 with an ancestor pid); otherwise, and for another live session's id, everything is report-only.
@@ -150,8 +184,8 @@ own-rm line. Existing files, `/dev/*`, deeper paths, the session dirs and comman
 
 Everything else is report-only, also for an explicit own-rm: what the birth-time scan of a Bash
 call found without being a literal write target of it (the owner or another program may have
-created it during the call), entries in the
-home or a worktrees dir, and results on the keep list (`keep <path> <name> --reason "<owner
+created it during the call), other entries in the
+home or a worktrees dir (only the own material of the #248 bullet goes there), and results on the keep list (`keep <path> <name> --reason "<owner
 quote>"` moves a result to `~/.local/share/credo/keep/<project>/<name>/`; only the owner removes
 a kept result, by hand). Even inside these places the helper refuses `/`, the home and its
 parents, `~/.claude*/**` and `$CLAUDE_CONFIG_DIR`, mount points (bind mounts included), linked
