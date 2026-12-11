@@ -658,7 +658,8 @@ def drop_from_ledger(sid, paths=(), idents=()):
 # whole session (its own and its subagents'), a subagent only what it created itself. The agent id comes
 # from Claude Code's hook input (agent_id, present only for a subagent's tool calls), never from the
 # environment: the PreToolUse(Bash) hook writes a one-time ticket {agent} for every credo-cleanup.py
-# own-rm / purge / keep call with a literal helper path, keyed by the session and the exact argument
+# own-rm / purge / keep call the command runs (literal helper path or $CREDO_CLEANUP; a ticket
+# lives TICKET_TTL_S), keyed by the session and the exact argument
 # list; the helper consumes the ticket that matches its own arguments. No ticket (helper path from a
 # variable, a call inside a script, the hook off) means the caller is unknown, and then only the
 # session-bound dirs (TMPDIR, scratchpad) are open, never ledger entries. Two different agents with
@@ -666,7 +667,11 @@ def drop_from_ledger(sid, paths=(), idents=()):
 # the ticket dir is guarded against tool calls that name it (mistakes), not against the same user
 # writing it on purpose.
 
-TICKET_TTL_S = 120.0
+TICKET_TTL_S = 10.0  # the helper runs right after the PreToolUse hook; a stale ticket must not linger
+
+
+def ticket_ttl():
+    return float(ov("ticket_ttl_s", TICKET_TTL_S))
 
 
 def _ticket_path(sid, args):
@@ -682,7 +687,7 @@ def write_ticket(sid, args, agent):
     with Locked(path):
         try:
             with open(path, encoding="utf-8") as fh:
-                items = [i for i in json.load(fh) if isinstance(i, dict) and t - float(i.get("t", 0)) < TICKET_TTL_S]
+                items = [i for i in json.load(fh) if isinstance(i, dict) and t - float(i.get("t", 0)) < ticket_ttl()]
         except (OSError, ValueError, TypeError):
             items = []
         items.append({"agent": agent or "", "t": round(t, 3)})
@@ -714,15 +719,15 @@ def take_ticket(sid, args):
     except (OSError, ValueError):
         return None
     agents = {str(i.get("agent") or "") for i in items if isinstance(i, dict)
-              and t - float(i.get("t", 0) or 0) < TICKET_TTL_S}
+              and t - float(i.get("t", 0) or 0) < ticket_ttl()}
     return agents.pop() if len(agents) == 1 else None
 
 
 def agent_refusal(e, caller):
     """Reason when the calling agent may not remove the ledger entry e, else None."""
     if caller is None:
-        return ("report only: the calling agent is unknown (no hook ticket: call credo-cleanup.py by its "
-                "literal path with literal arguments in a Bash command), so no ledger entry goes")
+        return ("report only: the calling agent is unknown (no hook ticket - call credo-cleanup.py by its "
+                "literal path or $CREDO_CLEANUP with literal arguments in a Bash command), so no ledger entry goes")
     if caller == "":
         return None  # the main agent: its own material and that of its subagents
     if (e.get("agent_id") or "") != caller:

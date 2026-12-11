@@ -10,7 +10,7 @@ Modes (hook input JSON on stdin):
                   - sets the time mark of this call (one small file)
                   - Bash, #248: writes a one-time caller ticket (Claude Code's agent_id, none
                     for the main agent) for each credo-cleanup.py own-rm / purge / keep call
-                    with a literal helper path, and notes literal mv / git mv sources that hold
+                    the command runs (literal path or $CREDO_CLEANUP), and notes literal mv / git mv sources that hold
                     ledger entries, which post moves to the destination
   post            PostToolUse (same matcher)
                   - Write/Edit: records the file when it did not exist before the call, and
@@ -107,11 +107,12 @@ def msys_form(p):
 
 
 def protected_forms():
-    """Text forms of the hook-only paths as they may appear in a command: the ledger dir and the
-    keep list (the cleanup log beside the ledger stays readable)."""
+    """Text forms of the hook-only paths as they may appear in a command: the ledger dir, the
+    caller tickets (#248) and the keep list (the cleanup log beside the ledger stays readable)."""
     h = L.home()
     forms = set()
-    for p in (os.path.join(L.state_dir(), "ledger"), L.keep_list_path()):
+    for p in (os.path.join(L.state_dir(), "ledger"), os.path.join(L.state_dir(), "tickets"),
+              L.keep_list_path()):
         forms.add(p)
         if L.is_under(p, h):
             rest = p[len(h):]
@@ -190,14 +191,14 @@ def guard(data):
         # command that names the ledger / keep list AND writes or deletes is denied.
         hit = protected_hit(cmd, protected_forms())
         # cd into the state tree plus a relative path (best effort)
-        if not hit and ".local/state" in cmd and re.search(r"(^|[\s/'\"])cleanup/ledger", cmd):
-            hit = [".local/state ... cleanup/ledger"]
+        if not hit and ".local/state" in cmd and re.search(r"(^|[\s/'\"])cleanup/(ledger|tickets)", cmd):
+            hit = [".local/state ... cleanup/ledger or cleanup/tickets"]
         if not hit and ".local/share" in cmd and "keep-list.json" in cmd:
             hit = [".local/share ... keep-list.json"]
         if hit and not WRITE_CMD_RE.search(cmd):
             hit = []
         for f in hit:
-            return ("the command names the provenance ledger or the keep list (%s), which only "
+            return ("the command names the provenance ledger, its caller tickets or the keep list (%s), which only "
                     "credo hooks and credo-cleanup.py write; use credo-cleanup.py report to read "
                     "it" % f)
         for m in REDIR_RE.finditer(cmd):

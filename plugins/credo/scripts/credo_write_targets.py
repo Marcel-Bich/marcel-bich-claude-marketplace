@@ -149,20 +149,36 @@ HELPER_NAME = "credo-cleanup.py"
 HELPER_CMDS = ("own-rm", "purge", "keep")
 
 
+HELPER_VARS = ("$CREDO_CLEANUP", "${CREDO_CLEANUP}")  # exported by credo's SessionStart hook
+PYTHON_RE = re.compile(r"^python(3(\.\d+)?)?(\.exe)?$")
+PYTHON_FLAGS_RE = re.compile(r"^-[BEIOPRSsuvqx]+$")  # flags without a value; -c, -m, -W, -X end the match
+
+
+def _helper_word(w, g):
+    return w in HELPER_VARS or (g.basename(w) == HELPER_NAME and "$" not in w and "`" not in w)
+
+
 def helper_calls(command):
-    """The argument lists (the words after the helper path, starting with own-rm, purge or keep) of
-    the credo-cleanup.py calls in the command whose helper path is a literal word (#248, for the
-    caller ticket of the ledger hook). A helper path from a variable or substitution is not matched."""
-    if not isinstance(command, str) or HELPER_NAME not in command:
+    """The argument lists (the words after the helper, starting with own-rm, purge or keep) of the
+    credo-cleanup.py calls the command runs (#248, for the caller ticket of the ledger hook). Only
+    an executed helper counts: the helper path (literal, or the exported $CREDO_CLEANUP) is the
+    command word, or the script a python interpreter runs (python3 [-I ...] <helper>). The helper
+    named as an argument of another program (echo, grep, git commit -m) is no call."""
+    if not isinstance(command, str) or (HELPER_NAME not in command and "CREDO_CLEANUP" not in command):
         return []
     out = []
     g = _guard()
     for cmd in _commands(command):
         words = g.strip_prefix(cmd.words)
-        for i, w in enumerate(words[:-1]):
-            if g.basename(w) == HELPER_NAME and "$" not in w and "`" not in w and words[i + 1] in HELPER_CMDS:
-                out.append(list(words[i + 1:]))
-                break
+        if not words:
+            continue
+        i = 0
+        if PYTHON_RE.match(g.basename(words[0])):
+            i = 1
+            while i < len(words) and PYTHON_FLAGS_RE.match(words[i]):
+                i += 1
+        if i + 1 < len(words) and _helper_word(words[i], g) and words[i + 1] in HELPER_CMDS:
+            out.append(list(words[i + 1:]))
     return out
 
 

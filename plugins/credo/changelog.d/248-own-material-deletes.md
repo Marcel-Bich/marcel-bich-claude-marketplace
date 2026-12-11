@@ -15,7 +15,8 @@ bump: minor
 - Agents of a session are kept apart (owner rule). The main agent removes its own material and that
   of its subagents, a subagent only entries with its own `agent_id`. The PreToolUse(Bash) hook
   writes a one-time ticket with Claude Code's `agent_id` for every `own-rm`, `purge` or `keep` call
-  with a literal helper path; without a ticket the caller is unknown and no ledger entry goes.
+  the command runs (literal helper path or `$CREDO_CLEANUP`, valid 10 seconds); without a ticket
+  the caller is unknown and no ledger entry goes. The ledger guard covers the ticket dir.
 - The ledger hook records every directory a Write creates on the way (`write-parent`, with the file
   it was created for) and literal Bash write targets outside the scanned roots (`root_kind:
   "target"`, real path, same checks as #212).

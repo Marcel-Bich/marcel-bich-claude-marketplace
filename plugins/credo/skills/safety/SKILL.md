@@ -156,8 +156,8 @@ longer needed goes (finished work, no open item refers to it, no deliverable or 
 owner), never material of other agents or other sessions. The helper enforces the agent line too.
 Claude Code names the agent of a subagent's tool call in the hook input (`agent_id`); the
 PreToolUse hook writes a one-time ticket for each `credo-cleanup.py own-rm`, `purge` or `keep`
-call with a literal helper path, and the helper lets a subagent remove only ledger entries with its
-own agent id. Without a ticket (the helper path from a variable, a call from inside a script) the
+call the command runs (literal helper path or `$CREDO_CLEANUP`), and the helper lets a subagent
+remove only ledger entries with its own agent id. Without a ticket (a call from inside a script) the
 caller is unknown and no ledger entry goes. The session TMPDIR and the scratchpad stay shared by
 all agents of the session. Whether something is still needed is the agent's judgement.
 
