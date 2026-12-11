@@ -2,27 +2,45 @@ Consolidated changelog of all plugins in this marketplace. Newest first. Months 
 
 # 2026-12
 
-## dogma
-
-### v1
-
-#### v1.50
-
-##### v1.50.1
-
-###### Fixed
-
-- The session-folder exemption for redirect truncations also knows the current Claude Code
-  scratchpad layout `/tmp/claude-<uid>/s/<id>/scratchpad` (`<id>` = first 8 bytes of
-  sha256 of the lowercased session id, big-endian, modulo 10^12, zero-padded to 12 digits, the
-  same derivation as credo). Before, a `>` into the session's own scratchpad in that layout fell
-  back to the delete setting (a false ask, a deny in an autonomous run). The older layout
-  `/tmp/claude-<uid>/<project>/<session_id>/scratchpad` keeps working; another session's pad or a
-  symlinked one still keeps the normal rules (#249).
-
 ## credo
 
 ### v0
+
+#### v0.99
+
+##### v0.99.0
+
+###### Added
+
+- `credo-cleanup.py own-rm` removes the session's own material outside the temp roots too, also in
+  another repository than the session folder (#248). That covers a file the Write/Edit tool created
+  (transcript-confirmed), a literal Bash write target, and a directory the Write tool created on the
+  way when every inode in it is ledger-proven by dev+inode+birth. One unproven entry refuses the
+  whole tree, and the delete re-checks every inode against the proven set. Never a repository or
+  worktree root, anything inside `.git`, the working directory or its parents, a path of depth <= 3,
+  a git-tracked file or a Windows-drive path outside the Windows temp dirs. The done-gate purge
+  still only takes temp-root files.
+- Agents of a session are kept apart (owner rule). The main agent removes its own material and that
+  of its subagents, a subagent only entries with its own `agent_id`. The PreToolUse(Bash) hook
+  writes a one-time ticket with Claude Code's `agent_id` for every `own-rm`, `purge` or `keep` call
+  the command runs (literal helper path or `$CREDO_CLEANUP`, valid 10 seconds); without a ticket
+  the caller is unknown and no ledger entry goes. The ledger guard covers the ticket dir.
+- The ledger hook records every directory a Write creates on the way (`write-parent`, with the file
+  it was created for) and literal Bash write targets outside the scanned roots (`root_kind:
+  "target"`, real path, same checks as #212).
+- Moves keep ownership. A literal `mv` or `git mv` of the session moves the ledger entries at once;
+  any other same-file-system move is found by its identity (dev+inode+recorded birth) until the
+  boyscout prunes the old path. A hard link is no move, a cross-file-system move is not own any
+  more, and moving foreign material never makes it own.
+- The ledger cleans itself. Removed entries are dropped by a rewrite under the ledger lock (no
+  `removed` lines any more), and a rate-limited boyscout pass over a small batch of entries drops
+  those whose path is gone or holds another inode for a day.
+
+###### Changed
+
+- The safety skill states the agent rule for own material, only what is surely no longer needed
+  and never another agent's. Python- or shell-created output outside the temp dirs is not provable
+  and stays for the owner.
 
 #### v0.98
 
@@ -567,6 +585,24 @@ Consolidated changelog of all plugins in this marketplace. Newest first. Months 
   auto-unblock applies
 - A blocker in `parked/*` now counts as not heading toward done: the SessionStart nudge
   lists the items moved into parked and the ones still waiting there
+
+## dogma
+
+### v1
+
+#### v1.50
+
+##### v1.50.1
+
+###### Fixed
+
+- The session-folder exemption for redirect truncations also knows the current Claude Code
+  scratchpad layout `/tmp/claude-<uid>/s/<id>/scratchpad` (`<id>` = first 8 bytes of
+  sha256 of the lowercased session id, big-endian, modulo 10^12, zero-padded to 12 digits, the
+  same derivation as credo). Before, a `>` into the session's own scratchpad in that layout fell
+  back to the delete setting (a false ask, a deny in an autonomous run). The older layout
+  `/tmp/claude-<uid>/<project>/<session_id>/scratchpad` keeps working; another session's pad or a
+  symlinked one still keeps the normal rules (#249).
 
 # 2026-11
 
