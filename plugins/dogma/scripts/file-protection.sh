@@ -106,6 +106,17 @@ todelete_flat() {
     printf '%s' "$text"
 }
 
+# The way to delete own material without a prompt when credo is installed (#248): its cleanup helper
+# removes only what the session's provenance ledger proves the session (or its subagents) created.
+# Prints nothing without credo (dogma never needs credo).
+own_rm_hint() {
+    local cfg helper
+    cfg="$(dogma_credo_config)" || return 0
+    helper="$(dirname "$cfg")/credo-cleanup.py"
+    [ -f "$helper" ] || return 0
+    printf ' For own material (created by this session or its subagents and surely no longer needed) use the credo cleanup helper instead, with Python 3 and its literal path (%s own-rm <literal path>). It removes only what the session ledger proves as own, without a prompt, and anything it refuses stays for the owner.' "$helper"
+}
+
 # Block (ask or deny + TO-DELETE.md) per DELETE_MODE; BLOCKED/TARGET/REASON describe it.
 report_delete() {
     # A discard keeps its own reason. A delete with a shell-variable target in any entry gets the hint, and
@@ -114,6 +125,9 @@ report_delete() {
     if [ "$BLOCK_KIND" = "delete" ] && [ "$BLOCK_VARIABLE" = "true" ]; then
         variable_target="true"
         hint=" $VARIABLE_HINT"
+    fi
+    if [ "$BLOCK_KIND" = "delete" ]; then
+        hint="$hint$(own_rm_hint)"
     fi
     if [ "$DELETE_MODE" = "ask" ]; then
         # Ask mode: Prompt user for confirmation

@@ -13,6 +13,20 @@ into another file system, and never removes a linked worktree or a repository ou
 temp roots. Every removal, refusal and failure is logged; nothing ever asks or blocks: a
 refused path is reported and the agent carries on.
 
+Own material outside the temp roots (#248). An explicit own-rm also removes, wherever it lies (another
+repository included), a file the Write/Edit tool or a literal Bash write target of the session
+created, and a directory the Write tool created when every inode in it is ledger-proven (by
+dev+inode+birth). Never a repository root, anything inside .git, the working directory or its parents,
+a path of depth <= 3, a git-tracked file or a Windows-drive path outside the Windows temp dirs. The
+main agent removes its own and its subagents' entries, a subagent only entries with its own agent id;
+the caller comes from a one-time ticket the PreToolUse(Bash) hook writes from Claude Code's agent_id
+(no ticket = unknown caller = no ledger entry). A literal mv / git mv of the session moves the entry
+at once; another same-file-system move is found by its identity until the boyscout prunes the old
+path; a cross-file-system move is not own any more. What python or shell code created outside the
+temp roots is not in the ledger and stays for the owner. The done-gate purge still only takes
+temp-root files. Removed entries leave the ledger (rewritten under its lock); a boyscout pass drops
+entries whose path is gone or holds another inode for a day.
+
 Usage (the session id comes from $CLAUDE_CODE_SESSION_ID):
   credo-cleanup.py own-rm <path>... [--dry-run]
   credo-cleanup.py keep <path> <name> --reason "<owner quote>" [--item N] [--licence "<note>"]
@@ -116,6 +130,8 @@ class Target:
     def __init__(self, p, st=None, reason=None, since=False, info=None):
         self.p, self.st, self.reason, self.since = p, st, reason, since
         self.info = info or L.TreeInfo()
+        self.moved_from = None  # the recorded path of an entry found by its identity (#248)
+        self.allowed = None  # (dev, ino) set of a ledger-proven target (#248): delete re-check, ledger drop
 
 
 BUILD_DIR_NAMES = {"node_modules", "dist", "build", "out", "coverage", ".next", ".nuxt", ".turbo",
@@ -144,14 +160,15 @@ def _hydra_worktree(top):
     return main
 
 
-def _created_by_session(top, main, entries):
+def _created_by_session(top, main, entries, caller=""):
     """True when this session's ledger recorded the creation of the worktree dir (or of its
-    parent dir inside <main>-worktrees) with the same dev+inode+birth and no ambiguity."""
+    parent dir inside <main>-worktrees) with the same dev+inode+birth and no ambiguity, by the
+    calling agent (for a subagent caller only its own record, #248)."""
     root = L.strip_sep(main) + "-worktrees"
     d = top
     while L.is_under(d, root) and not L.same_path(d, root):
         e = entries.get(d)
-        if e is not None and not e.get("ambiguous"):
+        if e is not None and not e.get("ambiguous") and L.agent_refusal(e, caller) is None:
             try:
                 st = os.lstat(d)
             except OSError:
@@ -162,7 +179,7 @@ def _created_by_session(top, main, entries):
     return False
 
 
-def own_worktree_output(p, st, entries):
+def own_worktree_output(p, st, entries, caller=""):
     """(ok, since, reason) for regenerable build output inside the hydra worktree the helper runs
     in. All must hold: the cwd's git top is a linked worktree (no submodule) below
     <main>-worktrees/ whose creation THIS session's ledger recorded; p is a directory (no single
@@ -178,7 +195,7 @@ def own_worktree_output(p, st, entries):
     main = _hydra_worktree(top)
     if not main:
         return False, None, "report only: not a hydra worktree below <repo>-worktrees/"
-    if not _created_by_session(top, main, entries):
+    if not _created_by_session(top, main, entries, caller):
         return False, None, "report only: this session's ledger does not show it created this worktree"
     d = os.path.dirname(p)
     while d != top:
@@ -215,8 +232,9 @@ def own_worktree_output(p, st, entries):
     return True, L.birth_time(top), None
 
 
-def check_target(raw, sid, entries, cfg, keep_items):
-    """Every check that decides whether raw may be removed without a prompt."""
+def check_target(raw, sid, entries, cfg, keep_items, caller=""):
+    """Every check that decides whether raw may be removed without a prompt. The caller is the
+    calling agent ("" = the main agent, an agent id = a subagent, None = unknown; see L.take_ticket)."""
     p = L.real_target(raw)
     if p is None:
         return Target(raw, None, "not a removable path")
@@ -245,9 +263,10 @@ def check_target(raw, sid, entries, cfg, keep_items):
     if not bound:
         t.reason = "report only: " + why_unbound
         return t
-    ok, entry, why, since = L.owned_entry(p, st, entries, sid)
+    ok, entry, why, since, moved_from = L.owned_entry(p, st, entries, sid, anywhere=True)
+    session_bound = ok and entry is None
     if not ok:
-        wt_ok, wt_since, wt_why = own_worktree_output(p, st, entries)
+        wt_ok, wt_since, wt_why = own_worktree_output(p, st, entries, caller)
         if not wt_ok:
             t.reason = wt_why or why
             return t
@@ -255,6 +274,28 @@ def check_target(raw, sid, entries, cfg, keep_items):
     elif entry is not None and entry.get("evidence") == "window" and entry.get("ambiguous"):
         t.reason = "report only: born while other sessions ran tool calls"
         return t
+    if not session_bound:
+        # #248: own material may lie anywhere, but never a repository root, inside .git, the
+        # working directory or its parents, or a top-level path
+        reason = L.outside_refusal(p)
+        if reason:
+            t.reason = reason
+            return t
+    if entry is not None:
+        # #248 - a subagent removes only what it created itself, an unknown caller no ledger entry
+        reason = L.agent_refusal(entry, caller)
+        if reason:
+            t.reason = reason
+            return t
+    if moved_from:
+        # Moved or renamed on the same file system (same dev+inode+birth). The entry follows it in
+        # memory only; the ledger is not written here (dry run, keep), a removal drops the old entry
+        t.moved_from = moved_from
+        moved = dict(entries.pop(moved_from))
+        moved.setdefault("origin", moved_from)
+        moved["path"] = p
+        entries[p] = moved
+        entry = moved
     if since is None and entry is not None and L.win_temp_root_of(p) and stat.S_ISREG(st.st_mode) \
             and entry.get("btime") is None and L.birth_time(p) is None:
         # a Write-created file in a Windows temp dir (#208): drvfs has no birth time; the identity
@@ -270,6 +311,14 @@ def check_target(raw, sid, entries, cfg, keep_items):
     if reason:
         t.reason = reason
         return t
+    if entry is not None:
+        t.allowed = {(st.st_dev, st.st_ino)}
+        if stat.S_ISDIR(st.st_mode):
+            # a directory outside the session roots goes only when every inode in it is ledger-proven
+            reason, t.allowed = L.ledger_tree_refusal(p, st, entries, sid, caller)
+            if reason:
+                t.reason = reason
+                return t
     if L.git_tracked(p):
         t.reason = "tracked by git (use git rm, not the cleanup helper)"
     return t
@@ -294,9 +343,12 @@ def auto_refusal(t, idle_s):
     return None
 
 
-def own_rm(paths, dry=False, quiet_refusals=False, idle_s=EXPLICIT_IDLE_S):
-    """Remove the paths that pass check_target and auto_refusal (socket/fifo, open files, idle)."""
+def own_rm(paths, dry=False, quiet_refusals=False, idle_s=EXPLICIT_IDLE_S, caller=False):
+    """Remove the paths that pass check_target and auto_refusal (socket/fifo, open files, idle).
+    With caller False the hook ticket for this call's own arguments names the caller."""
     sid = session_id()
+    if caller is False:
+        caller = L.take_ticket(sid, sys.argv[1:]) if sid else None
     entries = L.load_ledger(sid) if sid else {}
     cfg = L.local_config()
     keep_items = load_keep()
@@ -304,7 +356,7 @@ def own_rm(paths, dry=False, quiet_refusals=False, idle_s=EXPLICIT_IDLE_S):
     if idle_s == EXPLICIT_IDLE_S:
         idle_s = L.ov("explicit_idle_s", idle_s)
     for raw in paths:
-        t = check_target(raw, sid, entries, cfg, keep_items)
+        t = check_target(raw, sid, entries, cfg, keep_items, caller)
         p = t.p
         if t.st is None and t.reason is None:
             out("gone %s" % p)
@@ -323,7 +375,7 @@ def own_rm(paths, dry=False, quiet_refusals=False, idle_s=EXPLICIT_IDLE_S):
         if dry:
             out("would-remove %s" % p)
             continue
-        errs = L.delete_path(p, t.st, t.since)
+        errs = L.delete_path(p, t.st, t.since, t.allowed)
         if errs:
             failed.append(p)
             L.log("failed %s (session %s): %s" % (p, sid or "-", "; ".join(errs[:5])))
@@ -333,7 +385,10 @@ def own_rm(paths, dry=False, quiet_refusals=False, idle_s=EXPLICIT_IDLE_S):
         L.log("removed %s (session %s)" % (p, sid or "-"))
         out("removed %s" % p)
         if sid:
-            L.append_ledger(sid, [{"event": "removed", "path": p, "ts": L.iso()}])
+            # #248: the removed entries leave the ledger (rewritten, it never grows forever)
+            L.drop_from_ledger(sid, [p], t.allowed or ())
+    if sid:
+        L.boyscout(sid)
     return removed, refused, failed
 
 
@@ -352,7 +407,8 @@ def keep(args):
     name = re.sub(r"[^A-Za-z0-9._-]", "-", args.name).strip(".-") or "kept"
     entries = L.load_ledger(sid) if sid else {}
     cfg = L.local_config()
-    t = check_target(args.path, sid, entries, cfg, load_keep())
+    caller = L.take_ticket(sid, sys.argv[1:]) if sid else None
+    t = check_target(args.path, sid, entries, cfg, load_keep(), caller)
     p, st, reason = t.p, t.st, t.reason
     if st is None:
         out("refused %s: does not exist" % p)
@@ -386,7 +442,8 @@ def keep(args):
             out("copied %s -> %s, source not removed: %s" % (p, dest, "; ".join(errs[:3])))
     nst = os.lstat(dest_dir)
     if sid:
-        L.append_ledger(sid, [{"event": "moved", "path": p, "to": dest_dir, "dev": nst.st_dev,
+        # an entry found by its identity (moved before) is still recorded at its old path
+        L.append_ledger(sid, [{"event": "moved", "path": t.moved_from or p, "to": dest_dir, "dev": nst.st_dev,
                                "ino": nst.st_ino, "ts": L.iso()}])
     items = load_keep()
     items.append({"path": dest_dir, "origin": p, "project": project, "repo": repo, "item": args.item,
@@ -456,6 +513,7 @@ def purge(args):
     if not sid:
         out("refused purge: no session id ($CLAUDE_CODE_SESSION_ID)")
         return
+    caller = L.take_ticket(sid, sys.argv[1:])  # #248, a subagent purges only its own entries
     excepts = [L.real_target(e) or e for e in args.excepts or []]
     targets, listed = [], []
     for p, e in sorted(L.load_ledger(sid).items()):
@@ -464,7 +522,7 @@ def purge(args):
         if excepted(p, excepts):
             listed.append((p, "excepted (result)"))
             continue
-        why = L.not_deletable_entry(p, e, sid)
+        why = L.not_deletable_entry(p, e, sid) or L.agent_refusal(e, caller)
         if why:
             listed.append((p, why))
             continue
@@ -480,7 +538,7 @@ def purge(args):
             listed.append((q, "excepted (result)" if excepted(q, excepts) else
                            "session TMPDIR, shared with parallel subagents: own-rm it by name if it is "
                            "yours, else the sweep removes it after the session ended"))
-    own_rm(targets, dry=args.dry_run, idle_s=EXPLICIT_IDLE_S if args.now else idle_seconds())
+    own_rm(targets, dry=args.dry_run, idle_s=EXPLICIT_IDLE_S if args.now else idle_seconds(), caller=caller)
     for p, why in listed:
         out("listed %s: %s" % (p, why))
 
@@ -628,7 +686,7 @@ def sweep(args):
         except OSError:
             continue
         if all(entry_status(p, e) == "gone" for p, e in L.load_ledger(sid).items()):
-            for g in (f, f + ".lock"):
+            for g in (f, f + ".lock", f[:-len(".jsonl")] + ".cursor"):
                 try:
                     os.unlink(g)
                 except OSError:
