@@ -22,8 +22,8 @@
 #     and untracked, non-ignored files. Ignored files (build caches, ...) go with it. An
 #     untracked symlink whose real target lies in the main checkout is a setup link (for
 #     example node_modules) and is no change
-#   - no live process has its working directory inside it (read from /proc; unreadable
-#     entries are skipped, so without /proc this check finds nothing). On native Windows
+#   - no live process uses it (see "In use" below; read from /proc, unreadable entries are
+#     skipped, so without /proc this check finds nothing). On native Windows
 #     (Git Bash, MSYS, Cygwin) the processes cannot be read this way, so the check fails
 #     closed there: every merged worktree is kept and reported as an owner question, never
 #     removed
@@ -86,8 +86,12 @@
 # entries) and the size (du, best effort). Unmerged worktrees are never removed by this script;
 # forgotten work stays until the owner decides.
 #
-# In use (#174). A worktree is kept when any live process has its cwd, its executable or an open
-# file inside it. --background (the unattended SessionStart run) also keeps it, as "possibly in
+# In use (#174, #310). A worktree is kept when any live process has its cwd, its executable or an
+# open file inside it, or names a path inside it as an argument of its command line (absolute,
+# relative to its cwd, or as the value of --option=path): an interpreter closes its script after
+# reading it, so `python3 <worktree>/build.py` started elsewhere shows up only there. The command
+# lines of this run and its parent processes do not count (they may name the worktree on purpose).
+# The check runs again from a fresh /proc read right before each removal. --background (the unattended SessionStart run) also keeps it, as "possibly in
 # use", when any file in it changed in the last 2 hours, a live session's cwd lies inside it, or
 # a live session's ledger names a path inside it; when that check fails it is kept too.
 #
@@ -499,8 +503,7 @@ classify_changes() { # worktree-path
     CHG_WHY="${CHG_WHY:-uncommitted changes}"
 }
 
-# Live processes whose working directory is inside a path. /proc/<pid>/cwd is read once per run
-# (readlink; an unreadable entry is skipped). Sets FOUND_PID and PROC_WHY (the report reason)
+# Live processes that use a path. /proc is read once per pass (an unreadable entry is skipped). Sets FOUND_PID and PROC_WHY (the report reason)
 # when one matches. Native Windows fails closed: a Windows process's working directory and open
 # files are not in /proc, so "no process found" would be a guess - every path counts as in use.
 PROC_CWDS=""
@@ -508,7 +511,7 @@ PROC_READ=0
 PROC_WHY=""
 NATIVE_WINDOWS=""
 case "$(uname -s 2>/dev/null)" in MINGW*|MSYS*|CYGWIN*) NATIVE_WINDOWS=1 ;; esac
-process_inside() { # real-path -> 0 and FOUND_PID, PROC_WHY when a live process has its cwd, exe or an open file inside
+process_inside() { # real-path -> 0 and FOUND_PID, PROC_WHY when a live process has its cwd, exe, an open file or an argument inside
     local pid cwd
     if [ -n "$NATIVE_WINDOWS" ]; then
         FOUND_PID="unknown"
@@ -517,12 +520,41 @@ process_inside() { # real-path -> 0 and FOUND_PID, PROC_WHY when a live process 
     fi
     if [ "$PROC_READ" -eq 0 ]; then
         PROC_READ=1
-        # one pass over /proc: cwd, exe and every open file descriptor of each readable process
+        # one pass over /proc: cwd, exe, every open file descriptor and every path argument of each
+        # readable process
         PROC_CWDS="$("$CREDO_PYTHON" -I -c '
 import os
+own, p = set(), os.getpid()
+while p > 1 and p not in own:
+    own.add(p)
+    try:
+        with open("/proc/%d/stat" % p) as fh:
+            p = int(fh.read().rsplit(")", 1)[-1].split()[1])
+    except (OSError, ValueError, IndexError):
+        break
+def arg_paths(pid):
+    # absolute paths named by the arguments, as written and with symlinks resolved
+    try:
+        with open("/proc/%s/cmdline" % pid, "rb") as fh:
+            args = os.fsdecode(fh.read()).split("\0")
+        cwd = os.readlink("/proc/%s/cwd" % pid)
+    except OSError:
+        return
+    for a in args:
+        if a.startswith("-"):
+            a = a.partition("=")[2]
+        if "/" not in a or len(a) > 4096:
+            continue
+        a = os.path.normpath(os.path.join(cwd, a))
+        yield a
+        yield os.path.realpath(a)
 for pid in os.listdir("/proc"):
     if not pid.isdigit():
         continue
+    if int(pid) not in own:
+        for t in set(arg_paths(pid)):
+            if "\t" not in t and "\n" not in t:
+                print("%s\t%s" % (pid, t))
     links = ["/proc/%s/cwd" % pid, "/proc/%s/exe" % pid]
     try:
         links += ["/proc/%s/fd/%s" % (pid, f) for f in os.listdir("/proc/%s/fd" % pid)]
@@ -693,12 +725,12 @@ if [ "$DRY" -eq 0 ]; then
                 RESULTS[$i]="failed$sfx$SEP$path$SEP$branch$SEP$reason, changed since the check: not removed$SEP"
                 continue
             fi
-            # the live-process check runs again too, from a fresh /proc read (the one before is older)
-            PROC_READ=0; PROC_CWDS=""
-            if process_inside "$wreal"; then
-                RESULTS[$i]="failed$sfx$SEP$path$SEP$branch$SEP$reason, $PROC_WHY: not removed$SEP"
-                continue
-            fi
+        fi
+        # the live-process check runs again too, from a fresh /proc read (the one before is older)
+        PROC_READ=0; PROC_CWDS=""
+        if process_inside "$(norm_path "$path")"; then
+            RESULTS[$i]="failed$sfx$SEP$path$SEP$branch$SEP$reason, $PROC_WHY: not removed$SEP"
+            continue
         fi
         real="$(cd "$path" 2>/dev/null && pwd -P || true)"
         case "$real" in

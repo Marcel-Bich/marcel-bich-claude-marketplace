@@ -432,6 +432,27 @@ out="$(cd "$W6/busy" && "$SUT" --dry-run "$R6")"
 check "live process kept, owner asked" 1 "$(printf '%s\n' "$out" | grep -c "^kept $W6/busy branch=wt/busy reason=live process inside it (pid [0-9]*) (ask owner)$" || true)"
 out="$("$SUT" --dry-run "$R6")"
 contains "process gone: busy is a candidate" "candidate $W6/busy branch=wt/busy reason=merged into main, clean" "$out"
+# A process started elsewhere that runs a script from the worktree (#310): its cwd, exe and open
+# files are all outside (an interpreter closes its script after reading it), only its arguments name
+# the worktree. Absolute, relative, --option=path and a symlinked path count.
+printf 'import time\ntime.sleep(60)\n' > "$TMP/sleeper.py"
+ln -s "$W6/busy" "$TMP/busylink"
+for form in "$W6/busy/busy.txt" "$(basename "$W6")/busy/busy.txt" "--in=$W6/busy/busy.txt" "$TMP/busylink/busy.txt"; do
+    (cd "$TMP" && exec python3 "$TMP/sleeper.py" "$form") >/dev/null 2>&1 &
+    ap=$!
+    for _ in $(seq 1 50); do tr '\0' '\n' < "/proc/$ap/cmdline" 2>/dev/null | grep -qF sleeper.py && break; sleep 0.05; done
+    out="$("$SUT" --dry-run "$R6")"
+    contains "argument names the worktree ($form): kept" "kept $W6/busy branch=wt/busy reason=live process inside it (pid $ap) (ask owner)" "$out"
+    kill "$ap" 2>/dev/null; wait "$ap" 2>/dev/null || true
+done
+(cd "$TMP" && exec python3 "$TMP/sleeper.py" "$W6/busy-other/x") >/dev/null 2>&1 &
+ap=$!
+sleep 0.3
+out="$("$SUT" --dry-run "$R6")"
+contains "argument with only a similar path: still a candidate" "candidate $W6/busy branch=wt/busy" "$out"
+kill "$ap" 2>/dev/null; wait "$ap" 2>/dev/null || true
+out="$(bash -c '"$1" --dry-run "$2"; true' _ "$SUT" "$R6" "$W6/busy/busy.txt")"
+contains "a parent of this run that names the worktree does not count" "candidate $W6/busy branch=wt/busy" "$out"
 # Native Windows (uname says MINGW): /proc does not show Windows processes, so the check fails
 # closed - a merged clean worktree is kept as an owner question, also on a real run (nothing removed)
 WINSTUB="$TMP/stub-win"; mkdir -p "$WINSTUB"
@@ -754,6 +775,29 @@ kill "$(cat "$PG/pid" 2>/dev/null)" 2>/dev/null || true
 contains "re-check: a process found at removal time keeps the worktree" "failed $W17/lp branch=wt/lp reason=" "$out"
 contains "re-check: the live process is named" "live process inside it (pid" "$out"
 check "re-check: worktree still there" yes "$(exists "$W17/lp")"
+
+# the same for a clean worktree: the wrapper starts the process on the first status call after the
+# first check (a second candidate gives the call), so only the check before the removal can see it
+git -C "$R17" worktree add -q -b wt/clean "$W17/clean"
+commit_in "$W17/clean" clean.txt c
+git -C "$R17" merge -q --no-ff -m "merge clean" wt/clean
+cat > "$PG/git" <<'EOF'
+#!/bin/bash
+# the reflog question for the branch comes after the first process check
+if [[ " $* " == *" reflog show "*"refs/heads/wt/clean"* ]] && [ ! -e "$PG_DIR/pid2" ]; then
+    ( cd "$PG_WT" && exec sleep 60 ) >/dev/null 2>&1 &
+    echo $! > "$PG_DIR/pid2"
+    for _ in $(seq 1 20); do
+        [ "$(readlink "/proc/$(cat "$PG_DIR/pid2")/cwd" 2>/dev/null)" = "$PG_WT" ] && break
+        sleep 0.05
+    done
+fi
+exec "$PG_REAL" "$@"
+EOF
+out="$(PG_DIR="$PG" PG_WT="$W17/clean" PG_REAL="$REAL_GIT" PATH="$PG:$PATH" "$SUT" "$R17" 2>&1)"
+kill "$(cat "$PG/pid2" 2>/dev/null)" 2>/dev/null || true
+contains "re-check, clean worktree: a process found at removal time keeps it" "failed $W17/clean branch=wt/clean reason=merged into main, clean, live process inside it (pid" "$out"
+check "re-check, clean worktree: still there" yes "$(exists "$W17/clean")"
 
 # ---------- ignored real files under .credo/ make a worktree dirty; setup links do not (#141 review) ----------
 R18="$TMP/repo18"; W18="$TMP/repo18-worktrees"
