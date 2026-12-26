@@ -1,0 +1,12 @@
+---
+bump: patch
+---
+
+### Fixed
+
+- The periodic reminder no longer stops for good after one failed tmux call. On a busy machine a call that
+  failed or timed out was taken for a missing pane, and the session got no reminder until the next user turn or
+  session start. The worker now tries again and stops only when the Claude process is gone or the pane check
+  keeps failing for a minute.
+- All tools that type into the session's own pane (reminder, self-reload, self-compact, self-restart) repeat a
+  failed read-only tmux query up to two times before they give up.

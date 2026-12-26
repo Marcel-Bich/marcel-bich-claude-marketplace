@@ -913,16 +913,27 @@ def socket_from_tmux_env(value):
     return sock if sock.startswith("/") else None
 
 
+RUN_TRIES = 3
+RUN_PAUSE = 0.2
+
+
 def tmux_base(socket=None):
     return ["tmux"] + (["-S", socket] if socket else [])
 
 
 def _run(argv, timeout=10):
-    try:
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return r.stdout if r.returncode == 0 else None
+    """Output of one read-only tmux query, or None. A failed query is asked again (RUN_TRIES in
+    all): on a busy machine a single call can fail or time out although the pane is there."""
+    for i in range(RUN_TRIES):
+        if i:
+            time.sleep(RUN_PAUSE)
+        try:
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if r.returncode == 0:
+            return r.stdout
+    return None
 
 
 def pane_info(pane, socket=None):

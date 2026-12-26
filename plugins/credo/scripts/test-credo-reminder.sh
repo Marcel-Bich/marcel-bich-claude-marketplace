@@ -40,7 +40,7 @@
 #   - mode filter: a mode without a trigger, or no mode at all, gets no reminder
 #   - text: reminder.text replaces the text after the marker
 #   - the worker stops when the config turns the reminder off, and when the Claude process
-#     of its session is gone
+#     of its session is gone; failed pane queries only pause it, unless they keep failing
 #
 # Usage: bash test-credo-reminder.sh
 
@@ -346,6 +346,9 @@ literal_send() { # send-keys -t <pane> -l [--] <text>
 case "$1" in
     display-message)
         [ "$4" = "$FAKE_PANE_ID" ] || exit 1
+        # $FAKE_INFO_FAIL holds a count: that many pane queries fail (a busy machine)
+        nf="$(cat "$FAKE_INFO_FAIL" 2>/dev/null)"
+        if [ "${nf:-0}" -gt 0 ]; then printf '%s' "$((nf - 1))" > "$FAKE_INFO_FAIL"; exit 1; fi
         printf '%s\t%s\t%s\t0\n' "$4" "$(cat "$FAKE_PANE_PIDFILE")" "$(cat "$FAKE_IN_MODE" 2>/dev/null || echo 0)" ;;
     capture-pane)
         if [ -n "$FAKE_NOBOX_FLAG" ] && [ -f "$FAKE_NOBOX_FLAG" ]; then
@@ -396,7 +399,7 @@ EOF
 chmod +x "$FT/tmux"
 cat > "$TMP/fake_target.py" <<'PYEOF'
 import time
-for _ in range(3000):
+for _ in range(18000):  # 30 min: outlives the suite on a busy machine
     time.sleep(0.1)
 PYEOF
 start_target() { # pidfile extra-env...   (a fake Claude process in its own env)
@@ -419,7 +422,7 @@ export FAKE_TMUX_LOG="$TMP/tmux.log" FAKE_ABOVE="$TMP/above.txt" FAKE_BUF="$TMP/
     FAKE_TYPE_LOG="$TMP/type.log" FAKE_PASTE="$TMP/paste.txt" FAKE_ENTER_LOG="$TMP/enter.log" \
     FAKE_NOBOX_FLAG="$TMP/nobox.flag" FAKE_NOBOX_VIEW="$TMP/nobox_view.txt" \
     FAKE_ENTER_IGNORE="$TMP/enter_ignore.txt" FAKE_IN_MODE="$TMP/in_mode.txt" \
-    FAKE_BSPACE_LOG="$TMP/bspace.log" FAKE_RENDER_TS="$TMP/render_ts.txt"
+    FAKE_INFO_FAIL="$TMP/info_fail.txt" FAKE_BSPACE_LOG="$TMP/bspace.log" FAKE_RENDER_TS="$TMP/render_ts.txt"
 printf '%s\n' "● Done." "" "Do you want to proceed?" "❯ 1. Yes" "  2. No" "" > "$FAKE_NOBOX_VIEW"
 cp "$TMP/above_idle.txt" "$FAKE_ABOVE"
 : > "$FAKE_SUBMITS"; : > "$FAKE_BUF"; : > "$FAKE_TMUX_LOG"; : > "$FAKE_BUFLOG"; : > "$FAKE_TYPE_LOG"
@@ -651,6 +654,41 @@ ok "one visible char: the submitted line is the reminder only" "$([ "$(tail -1 "
 ok "one visible char: the box was emptied before typing" "$(grep -qx '' "$FAKE_BUFLOG" && echo 0 || echo 1)"
 ok "later reminders are the default prompt only" "$([ "$(tail -n +2 "$FAKE_SUBMITS" | grep -cvxF -- "$DEF")" = 0 ] && echo 0 || echo 1)"
 stop_worker "$SID_D"
+
+# --- failed pane queries (item 309): a tmux call that fails on a busy machine looks like a
+# missing pane; the worker goes on afterwards and stops only when the queries keep failing ---
+SID_F="aaaaaaaa-1111-2222-3333-ffffffffffff"
+cfg "reminder:\n  autonomous: {minutes: 0.02}\n"
+info_fail_done() { [ "$(cat "$FAKE_INFO_FAIL" 2>/dev/null)" = 0 ]; }
+set_state "$SID_F"; mode_of "$SID_F" autonomous
+S0="$(n_submits)"
+hook start "$SID_F" startup
+wait_for 60 subs_gt "$S0"; ok "failed queries: first reminder submitted" "$?"
+F_W="$(worker_pid_of "$CFG/credo/reminder-$SID_F.json")"
+F_LOG="$CFG/credo/reminder-$SID_F.log"
+# during a busy turn, so that no burst is under way when the queries fail
+cp "$TMP/above_busy.txt" "$FAKE_ABOVE"
+wait_for 60 grep -q "pane state: busy" "$F_LOG"; ok "failed queries: waiting for the busy turn" "$?"
+printf '2' > "$FAKE_INFO_FAIL"
+wait_for 60 info_fail_done; ok "two failed queries: asked again" "$?"
+sleep 1
+ok "two failed queries: not taken for a missing pane" "$(grep -q "not found on the server" "$F_LOG" && echo 1 || echo 0)"
+printf '7' > "$FAKE_INFO_FAIL"
+wait_for 100 info_fail_done; ok "failed queries: the worker keeps asking" "$?"
+cp "$TMP/above_idle.txt" "$FAKE_ABOVE"
+S0="$(n_submits)"
+wait_for 60 subs_gt "$S0"; ok "failed queries: reminders go on afterwards" "$?"
+check "failed queries: still the same worker" "$F_W" "$(worker_pid_of "$CFG/credo/reminder-$SID_F.json")"
+ok "failed queries: logged" "$(grep -q "pane check failed, trying again" "$F_LOG" && echo 0 || echo 1)"
+stop_worker "$SID_F"
+export CREDO_REMINDER_OWNER_GRACE=1
+hook start "$SID_F" resume
+wait_for 25 alive_worker "$SID_F"; ok "lasting failure: worker running" "$?"
+F_W="$(worker_pid_of "$CFG/credo/reminder-$SID_F.json")"
+printf '9999' > "$FAKE_INFO_FAIL"
+wait_for 60 pid_gone "$F_W"; ok "lasting failure: the worker stops after the grace time" "$?"
+unset CREDO_REMINDER_OWNER_GRACE
+rm -f "$FAKE_INFO_FAIL"; : > "$FAKE_BUF"; rm -f "$FAKE_PASTE"
 
 # --- first-time notice: only the first sent reminder of a session carries the notice -----
 SID_N="aaaaaaaa-1111-2222-3333-nnnnnnnnnnnn"

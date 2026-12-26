@@ -47,7 +47,9 @@ removed (WARNING in the log). A burst that may be left in the field (dialog, cop
 shown in time, not removable) is reported by ntfy. The reference point (last reminder time and turn)
 moves to every attempt. A reminder that could not be sent safely is skipped and counts as
 sent. It stops when no mode is configured any more and when the Claude process of its session
-is gone. Background work never blocks it.
+is gone. Any other failed pane check (a tmux call that failed or timed out on a busy machine,
+a pane that is not the session's) types nothing and is tried again; the worker stops only when
+the check keeps failing for OWNER_GRACE seconds. Background work never blocks it.
 
 Subcommands
 -----------
@@ -62,6 +64,7 @@ CLAUDE_CONFIG_DIR, default ~/.claude.
 Env (tests only, no settings): CREDO_REMINDER_TARGET_PID, CREDO_REMINDER_NTFY_URL ("off" or
 a URL), CREDO_REMINDER_REFRESH, CREDO_REMINDER_POLL, CREDO_REMINDER_RECHECK,
 CREDO_REMINDER_KEY_PAUSE (the settle before Enter), CREDO_REMINDER_BLOCKED_NOTIFY,
+CREDO_REMINDER_OWNER_GRACE (seconds a failing pane check is tolerated),
 CREDO_CONFIG_SCRIPT (path of credo-config.sh, default the one next to this file).
 
 Python 3 stdlib only.
@@ -127,6 +130,7 @@ NOTICE = ("Note (first reminder of this session): the periodic reminder is on by
           "reminder.<mode>.turns: 0 and reminder.<mode>.minutes: 0 for one mode (mode: active, "
           "passive or autonomous). Mention this to the user in one line.")
 REFRESH_SECONDS = 60.0
+OWNER_GRACE = 60.0   # a pane check that keeps failing this long ends the worker
 AUTOMATED_PREFIXES = (MARKER, "[CREDO-AUTONOMY-WAKE]", "<task-notification>",
                       "[SYSTEM NOTIFICATION - NOT USER INPUT]", "<cross-session-message",
                       "[Cross-session idle notice]", "[Cross-session delivery notice]")
@@ -593,10 +597,31 @@ def attempt(pane, plan, text, mode, trig):
     update_state(plan["state"], reference, status=status)
 
 
+def session_gone(plan):
+    """True when the Claude process of the session (for a daemon-hosted one also its agent
+    process) no longer runs."""
+    agent = plan.get("agent_pid")
+    return (not csr.alive(plan["target_pid"], plan["target_start"]) or
+            bool(agent and not csr.alive(agent, plan.get("agent_start") or "")))
+
+
 def wait_for_owner(pane):
-    oerr = pane.owner()
-    if oerr:
-        raise wk.StepFailed("failed: pane ownership", oerr)
+    """Until the pane check passes. One failed check proves nothing: a tmux call that fails or
+    times out on a busy machine looks like a missing pane. StepFailed at once when the session's
+    process is gone, else only when the check keeps failing for the grace time."""
+    end = None
+    while True:
+        oerr = pane.owner()
+        if not oerr:
+            if end is not None:
+                log("pane check passes again")
+            return
+        if end is None:
+            end = time.monotonic() + wk.env_float("CREDO_REMINDER_OWNER_GRACE", OWNER_GRACE)
+            log("pane check failed, trying again: %s" % oerr)
+        if session_gone(pane.plan) or time.monotonic() >= end:
+            raise wk.StepFailed("failed: pane ownership", oerr)
+        time.sleep(pane.tim["poll"])
 
 
 def finish(plan, status):
@@ -637,7 +662,14 @@ def worker(plan_path):
             trig = effective_trigger(triggers, mode,
                                      mode == "autonomous" and autonomy_paused(plan))
             if trig and due_now(plan, trig):
-                attempt(pane, plan, text, mode, trig)
+                try:
+                    attempt(pane, plan, text, mode, trig)
+                except wk.StepFailed as exc:
+                    # only a failed pane check gets here: wait_for_owner decides whether it lasts
+                    log("reminder interrupted: %s" % exc.detail)
+                    pane.owner_fail.clear()
+                except (OSError, subprocess.SubprocessError) as exc:
+                    log("reminder interrupted: a tmux call failed (%s)" % type(exc).__name__)
             time.sleep(pane.tim["poll"])
     except wk.Cancelled:
         log("reminder worker terminated")
