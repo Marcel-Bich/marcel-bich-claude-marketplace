@@ -87,6 +87,16 @@ mkleaf wrongsan test-ca "DNS:other.example.com"
 mkleaf rogue rogue-ca "DNS:mtls.prod.connectors.openai.com"
 [ -s "$C/client.crt" ] && [ -s "$C/rogue.crt" ] || { echo "FAIL: certificate setup"; exit 1; }
 
+# wait until the server started last (pid $1) has written its own pid file in state folder $2:
+# it writes it once it listens; a pid file of another server does not count
+wait_serve() {
+    for _ in $(seq 1 300); do
+        [ "$(jq -r .pid "$2/bridge.pid" 2>/dev/null)" = "$1" ] && return 0
+        kill -0 "$1" 2>/dev/null || return 1
+        sleep 0.1
+    done
+    return 1
+}
 free_port() {
     python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])'
 }
@@ -1375,7 +1385,7 @@ CREDO_REMOTE_BRIDGE_REQ_DEADLINE=3 CREDO_REMOTE_BRIDGE_REQ_DEADLINE_VERIFIED=2 \
 CREDO_REMOTE_BRIDGE_CONFIG_JSON='{"mtls_token": true}' \
     python3 "$BRIDGE" serve --port "$PORT3" --base-url "$BASE" 2>"$TMP/server3.log" &
 PIDS="$PIDS $!"
-for _ in $(seq 1 50); do [ -f "$TMP/state3/bridge.pid" ] && break; sleep 0.1; done
+wait_serve "$!" "$TMP/state3"
 sleep 0.3
 P="$TMP/probe.py"
 CA="$C/test-ca.crt"
@@ -1447,7 +1457,7 @@ CREDO_REMOTE_BRIDGE_KEY="$C/server.key" CREDO_REMOTE_BRIDGE_CLIENT_CA="$C/test-c
 CREDO_REMOTE_BRIDGE_CONFIG_JSON='{}' \
     python3 "$BRIDGE" serve --port "$PORT6" --base-url "$BASE" 2>"$TMP/server6.log" &
 PIDS="$PIDS $!"
-for _ in $(seq 1 50); do [ -f "$TMP/state6/bridge.pid" ] && break; sleep 0.1; done
+wait_serve "$!" "$TMP/state6"
 sleep 0.3
 check "296 a ClientHello after 4 s still completes (default deadline)" 200 "$(python3 "$P" late "$PORT6" 203.0.113.40 "$CA" 4)"
 sleep 2.5   # the daemon writes the state at most every 2 s
@@ -1462,7 +1472,7 @@ CREDO_REMOTE_BRIDGE_KEY="$C/funnel.key" CREDO_REMOTE_BRIDGE_CLIENT_CA="$C/test-c
 CREDO_REMOTE_BRIDGE_PROXY=0 \
     python3 "$BRIDGE" serve --port "$PORT5" --base-url "https://box-1.example.ts.net" 2>"$TMP/server5.log" &
 PIDS="$PIDS $!"
-for _ in $(seq 1 50); do [ -f "$TMP/state5/bridge.pid" ] && break; sleep 0.1; done
+wait_serve "$!" "$TMP/state5"
 cat > "$TMP/dns243.py" <<'EOF'
 import socket, sys
 # a stub public resolver: every A query gets 127.0.0.1, AAAA gets no answer
@@ -1534,7 +1544,7 @@ OUT4="$(CREDO_REMOTE_BRIDGE_DIR="$S4" CREDO_REMOTE_BRIDGE_PORT="$PORT4" CREDO_RE
 has "start prints the URL" "https://box-1.example.ts.net/mcp" "$OUT4"
 has "start says all sessions are exposed" "ALL your Claude Code sessions are exposed" "$OUT4"
 hasnt "244 start: healthy MTU prints no warning" "mtu:" "$OUT4"
-for _ in $(seq 1 50); do [ -f "$S4/bridge.pid" ] && break; sleep 0.1; done
+for _ in $(seq 1 300); do [ -f "$S4/bridge.pid" ] && break; sleep 0.1; done
 DP="$(jq -r .pid "$S4/bridge.pid")"
 PIDS="$PIDS $DP"
 has "funnel with PROXY v2" "funnel --bg --yes --proxy-protocol=2 --tcp=443 tcp://127.0.0.1:$PORT4" "$(cat "$FAKE_TS_DIR/calls.log")"
@@ -1569,7 +1579,7 @@ has "244 start: immediate fix" "sudo ip link set dev eth0 mtu 1500" "$OUT244"
 has "244 start: new [boot] section" "| sudo tee -a /etc/wsl.conf" "$OUT244"
 has "244 start: Windows adapter note" "Get-NetIPInterface" "$OUT244"
 check "244 start never creates wsl.conf" 0 "$([ -e "$TMP/no-wsl.conf" ] && echo 1 || echo 0)"
-for _ in $(seq 1 50); do [ -f "$S4/bridge.pid" ] && break; sleep 0.1; done
+for _ in $(seq 1 300); do [ -f "$S4/bridge.pid" ] && break; sleep 0.1; done
 PIDS="$PIDS $(jq -r .pid "$S4/bridge.pid" 2>/dev/null)"
 check "244 stop after the MTU start" 0 "$(CREDO_REMOTE_BRIDGE_DIR="$S4" python3 "$BRIDGE" stop >/dev/null; echo $?)"
 
@@ -1786,14 +1796,14 @@ print(alive, flush=True)
 time.sleep(secs)
 EOF
 PORT5="$(free_port)"
-mkdir -p "$TMP/state5"
-CREDO_REMOTE_BRIDGE_DIR="$TMP/state5" python3 "$BRIDGE" import-state "$TMP/proto2.json" >/dev/null
-CREDO_REMOTE_BRIDGE_DIR="$TMP/state5" CREDO_REMOTE_BRIDGE_CERT="$C/server.crt" \
+mkdir -p "$TMP/state5b"
+CREDO_REMOTE_BRIDGE_DIR="$TMP/state5b" python3 "$BRIDGE" import-state "$TMP/proto2.json" >/dev/null
+CREDO_REMOTE_BRIDGE_DIR="$TMP/state5b" CREDO_REMOTE_BRIDGE_CERT="$C/server.crt" \
 CREDO_REMOTE_BRIDGE_KEY="$C/server.key" CREDO_REMOTE_BRIDGE_CLIENT_CA="$C/test-ca.crt" \
 CREDO_REMOTE_BRIDGE_POOL_HS=8 \
-    python3 "$BRIDGE" serve --port "$PORT5" --base-url "$BASE" 2>"$TMP/server5.log" &
+    python3 "$BRIDGE" serve --port "$PORT5" --base-url "$BASE" 2>"$TMP/server5b.log" &
 PIDS="$PIDS $!"
-for _ in $(seq 1 50); do [ -f "$TMP/state5/bridge.pid" ] && break; sleep 0.1; done
+wait_serve "$!" "$TMP/state5b"
 sleep 0.3
 check "per-address cap before TLS" 4 "$(python3 "$TMP/stall.py" "$PORT5" 10 6 0 6)"
 python3 "$TMP/stall.py" "$PORT5" 20 32 4 > "$TMP/s1" &
@@ -4522,10 +4532,7 @@ PORT2="$(free_port)"
 CREDO_REMOTE_BRIDGE_DIR="$TMP/state2" CREDO_REMOTE_BRIDGE_RATE=3 CREDO_REMOTE_BRIDGE_PROXY=0 \
     python3 "$BRIDGE" serve --no-tls --port "$PORT2" --base-url "$BASE" 2>"$TMP/server2.log" &
 PIDS="$PIDS $!"
-for _ in $(seq 1 50); do
-    [ -f "$TMP/state2/bridge.pid" ] && break
-    sleep 0.1
-done
+wait_serve "$!" "$TMP/state2"
 codes=""
 for i in 1 2 3 4; do
     codes="$codes $(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT2/.well-known/oauth-protected-resource")"
