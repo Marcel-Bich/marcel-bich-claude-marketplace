@@ -4,6 +4,37 @@ Changelog of the credo plugin. Newest first. Months group releases; no day dates
 
 ## v0
 
+### v0.119
+
+#### v0.119.0
+
+##### Added
+
+- Efficiency guideline: every main agent (at each session start, also after a compact) and every subagent gets
+  a short text that tells it to finish the same task much faster with equal or better quality. Nothing is
+  built, tested or audited twice without a reason, the full run comes once at the end, the biggest time sink is
+  measured and fixed, and cutting a task into smaller pieces does not count as an optimisation. Tests, audits
+  and the done gate stay mandatory.
+- `efficiency.enabled` (default `true`) switches it off, for all projects or for one. The project value wins in
+  both directions. `/credo:setup`, `/credo:setup-for-extern` and the migration ask once per project.
+
+##### Changed
+
+- A green full test run counts for exactly the state it ran on and is not repeated for the merge, the release or
+  the push. Audits accept recorded expensive evidence after a sample check, a re-audit checks the findings, the
+  fix and what it touches, and briefs name a limit for expensive steps.
+
+##### Fixed
+
+- A line that credo types into the session's own pane (`/compact ...`, `/reload-plugins`, `.`, a voice command)
+  no longer stays in the input field when Claude Code draws it late on a busy machine. The check before Enter
+  now waits up to 10 seconds while the field is empty or shows only the beginning of the line. Before, it looked
+  once, gave up and left the line there, and that blocked the reminder and every later self-compact of the
+  session. Text typed into an Ask box by the owner-type connector is checked the same way.
+- If such a line has to stay all the same (also after a stop or a tmux call that timed out), credo remembers
+  it, and the next self-compact, self-reload, self-restart, voice call or reminder of the session removes it.
+  Only a field that holds exactly that line is cleared; with other text next to it nothing is touched.
+
 ### v0.118
 
 #### v0.118.1
