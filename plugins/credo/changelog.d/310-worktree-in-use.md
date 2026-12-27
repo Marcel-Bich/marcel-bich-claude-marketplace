@@ -10,6 +10,6 @@ bump: patch
   with `.credo` changes.
 - That check fails safe. When it fails or takes longer than 30 seconds, the worktree is kept and reported; file
   names that are not valid UTF-8 no longer matter. It never accesses paths on network, FUSE or autofs mounts,
-  so an offline network drive cannot block it.
+  except a mount that holds the checkout or a worktree, so an unrelated offline network drive cannot block it.
 - A worktree that turns out to be in use right before its removal is reported as `kept ... (ask owner)`, no
   longer as `failed`.
