@@ -54,6 +54,12 @@ PANE_RE = re.compile(r"%[0-9]+")
 # periodic reminder uses send_whole instead: one burst, the placeholder is accepted.
 TYPE_CHUNK_CHARS = 200
 TYPE_PAUSE = 0.1
+# take_back: longest wait for a typed line that is still being drawn. Shorter than the 5 s a
+# stopped worker gets before its successor starts.
+SETTLE_WAIT = 3.0
+# clear_left: a noted line that has not shown up after this many seconds is gone.
+LEFT_SETTLE = 60.0
+LEFT_PENDING = "a line of an earlier credo step may still show up in the input field"
 # Longest wait for the pane typing lock inside type_and_enter / send_whole / nudge when the
 # caller does not hold it yet (another writer types, enters and confirms within seconds).
 LOCK_WAIT = 60.0
@@ -92,6 +98,7 @@ def timing(prefix):
             "confirm_wait": env_float(prefix + "_CONFIRM_WAIT", 10.0),
             "blocked_notify": env_float(prefix + "_BLOCKED_NOTIFY", 120.0),
             "type_pause": env_float(prefix + "_TYPE_PAUSE", TYPE_PAUSE),
+            "settle_wait": env_float(prefix + "_SETTLE_WAIT", SETTLE_WAIT),
             "lock_wait": env_float(prefix + "_LOCK_WAIT", LOCK_WAIT)}
 
 
@@ -147,12 +154,19 @@ class Pane(object):
                                 block_on_background=False,
                                 block_on_call=not self.plan.get("call_ok"))
 
+    def look(self):
+        """probe() for a writer that wants to type: a line an earlier credo writer left in the
+        field is removed first (clear_left)."""
+        if clear_left(self):
+            return False, LEFT_PENDING
+        return self.probe()
+
     def wait_safe(self, timeout, stop=None):
         """Until idle + empty input + no dialog, confirmed twice. Raises StepFailed
         ("failed: pane ownership" / "failed: not idle"), Cancelled, or Woken when
         stop() turns true meanwhile."""
         ok, reason = guard.wait_until_safe(
-            self.probe, timeout, poll=self.tim["poll"], recheck=self.tim["recheck"],
+            self.look, timeout, poll=self.tim["poll"], recheck=self.tim["recheck"],
             should_stop=lambda: bool(self.owner_fail) or self.cancelled() or
             bool(stop and stop()),
             on_state=lambda r: self.log("pane state: %s" % r),
@@ -201,7 +215,8 @@ def typing_turn(pane, timeout, stop=None):
     held, so no other credo writer types between that last check and the own Enter. When the
     lock is taken by another writer, or the pane changed before the lock was ours (another
     writer typed), the lock is given back and the wait starts again, within `timeout` seconds
-    in all. Raises like wait_safe: StepFailed, Cancelled, Woken (stop() turned true)."""
+    in all. A line an earlier credo writer left in the field is removed first (clear_left).
+    Raises like wait_safe: StepFailed, Cancelled, Woken (stop() turned true)."""
     lock = _lock_of(pane)
     end = time.time() + max(0.0, float(timeout))
 
@@ -209,6 +224,7 @@ def typing_turn(pane, timeout, stop=None):
         return pane.cancelled() or bool(stop and stop())
 
     while True:
+        clear_left(pane)
         pane.wait_safe(max(0.0, end - time.time()), stop=stop)
         if not lock.acquire(max(0.0, end - time.time()), should_stop=halt):
             if stop and stop():
@@ -218,7 +234,7 @@ def typing_turn(pane, timeout, stop=None):
             raise StepFailed("failed: not idle", "timeout: another credo writer kept typing "
                              "into the pane")
         try:
-            safe, why = pane.probe()
+            safe, why = pane.look()
         except BaseException:
             lock.release()
             raise
@@ -254,20 +270,171 @@ def send_key_list(plan, keys):
     return r.returncode == 0
 
 
-def take_back(pane, text):
+def drawing(seen, own):
+    """True when the field content `seen` is empty or only a beginning of the typed text `own`:
+    Claude Code may still be drawing it (a busy machine needs longer than the key pause)."""
+    seen, own = norm(seen or ""), norm(own)
+    return seen != own and own.startswith(seen)
+
+
+def _await_typed(pane, text):
+    """(safe, reason) of the full check that the field holds exactly `text`. While the field
+    shows only a beginning of it the check is repeated, up to the confirm wait. Anything else
+    (other text, a dialog, a lost pane) ends the wait at once. A text that was drawn late is
+    checked once more after the key pause: words the user added are drawn late as well."""
+    plan, late, full = pane.plan, False, False
+    end = time.monotonic() + pane.tim["confirm_wait"]
+    while True:
+        safe, why = pane.probe(expect=text)
+        if safe and late:
+            time.sleep(pane.tim["key_pause"])
+            return pane.probe(expect=text)
+        if safe or pane.owner_fail or time.monotonic() >= end:
+            return safe, why
+        if pane.cancelled():
+            raise Cancelled()
+        seen = guard.input_content(guard.capture(plan["pane"], plan.get("socket")))
+        if seen is None:
+            return safe, why
+        if norm(seen) != norm(text) and not drawing(seen, text):
+            return safe, why
+        if norm(seen) == norm(text):
+            # complete since the probe: one more full check decides, else the pane is not safe
+            if full:
+                return safe, why
+            full = True
+        late = True
+        time.sleep(STATE_POLL)
+
+
+def _left_file(pane):
+    path = _lock_of(pane).path
+    return path + ".left" if path else None
+
+
+def note_left(pane, text, drawn=False):
+    """Remember that the own line `text` may still be in the input field, so that the next
+    credo writer of this session removes it (clear_left) instead of taking it for user text.
+    `drawn`: the field did show the line, so once the field is empty the line is gone."""
+    path = _left_file(pane)
+    if not path or len("".join(text.split())) < guard.EMPTY_BELOW:
+        return
+    try:
+        write_json(path, {"text": text, "at": time.time(), "drawn": drawn,
+                          "target_pid": pane.plan["target_pid"],
+                          "target_start": pane.plan["target_start"]})
+    except OSError as exc:
+        pane.log("could not remember the line left in the input field: %s" % exc)
+
+
+def drop_left(pane):
+    """Forget the noted line: it is not in the input field any more."""
+    path = _left_file(pane)
+    if path:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
+def withdraw(pane, text):
+    """take_back after an abort. The line is noted before, so that a worker stopped meanwhile
+    leaves the note behind, and forgotten once it is removed."""
+    note_left(pane, text)
+    try:
+        if take_back(pane, text):
+            drop_left(pane)
+            return
+        seen = guard.input_content(guard.capture(pane.plan["pane"], pane.plan.get("socket")))
+        if seen is not None and not drawing(seen, text):
+            note_left(pane, text, drawn=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        pane.log("could not take the own text back: %s" % type(exc).__name__)
+
+
+def clear_left(pane):
+    """Remove a line an earlier credo writer left in the input field of this session. Only when
+    the field holds exactly that line; other text next to it means the user goes on with it, so
+    nothing is touched. The note is dropped once the field shows something else for longer than
+    LEFT_SETTLE seconds (a slow pane may still draw the line). Never waits for another writer
+    that types right now, and sends no key into a running voice call. Returns True while the
+    line may still show up in the field: nothing may be typed then."""
+    path = _left_file(pane)
+    if not path or not os.path.exists(path):
+        return False
+    lock = _lock_of(pane)
+    if not lock.acquire(0.0):
+        return False
+    try:
+        return _clear_left(pane, path)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    finally:
+        lock.release()
+
+
+def _clear_left(pane, path):
+    plan = pane.plan
+    try:
+        with open(path) as fh:
+            note = json.load(fh)
+        text, at, drawn = str(note["text"]), float(note["at"]), bool(note.get("drawn"))
+        ours = (note["target_pid"] == plan["target_pid"] and
+                note["target_start"] == plan["target_start"])
+    except (OSError, ValueError, KeyError, TypeError):
+        text, at, drawn, ours = "", 0.0, False, False
+    if not ours or not norm(text):
+        drop_left(pane)
+        return False
+    cap = guard.capture(plan["pane"], plan.get("socket"))
+    seen = guard.input_content(cap)
+    if seen is None:
+        return False  # a dialog, or no input box: looked at again next time
+    if norm(seen) != norm(text):
+        if (drawn and not norm(seen)) or not 0 <= time.time() - at < LEFT_SETTLE:
+            drop_left(pane)
+            return False
+        return not drawn and drawing(seen, text)
+    if _pane_unfit(pane) or (guard.call_line(cap) and not plan.get("call_ok")):
+        return False
+    safe, why = guard.assess(cap, expect=text, block_on_background=False)
+    if not safe and not why.startswith("busy"):
+        return False
+    # the cursor may stand inside the line; a second look shows words the user is adding
+    if not send_key_list(plan, ["End"]):
+        return False
+    time.sleep(pane.tim["recheck"])
+    if not take_back(pane, text):
+        return False
+    kind, now = _await_change(pane, norm(text), pane.tim.get("settle_wait", SETTLE_WAIT))
+    if kind == "input" and len(norm(now)) < guard.EMPTY_BELOW:
+        drop_left(pane)
+        pane.log("removed the line an earlier credo step had left in the input field")
+    return False
+
+
+def take_back(pane, text, wait=True):
     """After an abort before Enter, remove the own typed `text` from the input field -
     only when the field ends with it (at most one stray character in front), the pane
     still belongs to the target, is not in copy mode and shows no dialog, picker or menu (keys would land there). A busy
     session is fine (typing only edits the input). Anything else stays untouched, so
-    user input is never deleted. Returns True when removed."""
+    user input is never deleted. While the field shows only a beginning of the text it is
+    still being drawn: with `wait` the check is repeated for the settle wait. Returns True
+    when removed."""
     plan = pane.plan
     if pane.owner():
         return False
     info = guard.pane_info(plan["pane"], plan.get("socket"))
     if info is None or info["in_mode"] or info["dead"]:
         return False
-    cap = guard.capture(plan["pane"], plan.get("socket"))
-    content = guard.input_content(cap)
+    end = time.monotonic() + (pane.tim.get("settle_wait", SETTLE_WAIT) if wait else 0.0)
+    while True:
+        cap = guard.capture(plan["pane"], plan.get("socket"))
+        content = guard.input_content(cap)
+        if (content is None or not drawing(content, text) or
+                guard.own_text_at_end(content, text) or time.monotonic() >= end):
+            break
+        time.sleep(STATE_POLL)
     if content is None or not guard.own_text_at_end(content, text):
         pane.log("own text left as it is: the input field no longer ends with it")
         return False
@@ -321,8 +488,9 @@ def type_text(pane, text, done):
 
 
 def type_and_enter(pane, text, before_enter=None):
-    """Type `text` literally in pieces (type_text), run the full check again expecting
-    exactly it, then Enter. A leftover in the field is removed first (clear_leftover);
+    """Type `text` literally in pieces (type_text), wait until the field shows exactly it
+    (_await_typed: the full check, repeated while the text is still being drawn), then Enter.
+    A leftover in the field is removed first (clear_leftover);
     if text is still there, StepFailed before anything is typed. before_enter() runs
     right before Enter.
     Runs under the pane typing lock (taken here unless the caller holds it, typing_turn).
@@ -330,7 +498,8 @@ def type_and_enter(pane, text, before_enter=None):
     False when unconfirmed; StepFailed("failed: left in field") when the field still shows
     the own text next to other text after Enter (nothing submitted, nothing deleted). Raises StepFailed (no Enter sent), Cancelled or Woken; on any
     abort between typing and Enter the own text is taken back (take_back: only when the
-    field ends with it), so it never stays in the input field."""
+    field ends with it). A line that may stay all the same is remembered (note_left) and
+    removed by the next credo writer."""
     with _pane_locked(pane):
         return _type_and_enter(pane, text, before_enter)
 
@@ -355,7 +524,7 @@ def _type_and_enter(pane, text, before_enter=None):
         type_text(pane, text, done)
         log("typed: %s" % text)
         time.sleep(pane.tim["key_pause"])
-        safe, why = pane.probe(expect=text)
+        safe, why = _await_typed(pane, text)
         if not safe:
             # someone typed in between, a dialog opened, ...: never press Enter
             raise StepFailed("failed: typed text not confirmed", why)
@@ -363,13 +532,19 @@ def _type_and_enter(pane, text, before_enter=None):
             raise Cancelled()
         if before_enter:
             before_enter()
+        drop_left(pane)  # the field holds exactly this line, so an older one is gone
         entered = send_keys(plan, "Enter")
     except (StepFailed, Cancelled, Woken):
         if done:
-            take_back(pane, "".join(done))
+            withdraw(pane, "".join(done))
         raise
+    except (OSError, subprocess.SubprocessError) as exc:
+        # a tmux call that timed out may have typed (or entered) all the same
+        if done:
+            withdraw(pane, "".join(done))
+        raise StepFailed("failed: send-keys", "a tmux call failed (%s)" % type(exc).__name__)
     if not entered:
-        take_back(pane, text)
+        withdraw(pane, text)
         raise StepFailed("failed: send-keys Enter", "Enter after %s failed" % text)
     log("Enter sent after %s" % text)
     end = time.time() + pane.tim["confirm_wait"]
@@ -386,10 +561,12 @@ def _type_and_enter(pane, text, before_enter=None):
         # nothing is pressed into the other text and nothing of it is deleted: report
         log("WARNING: after Enter the input field holds the own text mixed with other text; "
             "left as it is (%s)" % text)
+        note_left(pane, text, drawn=True)
         raise StepFailed("failed: left in field", "after Enter the input field still holds the "
                          "own text mixed with other text, so nothing was submitted; the field "
                          "is left as it is")
     log("input did not visibly change after Enter (%s)" % text)
+    note_left(pane, text, drawn=True)
     return False
 
 
@@ -782,7 +959,7 @@ def type_dot(pane, path):
     except (StepFailed, Woken):
         if os.path.exists(path):
             raise
-        take_back(pane, WAKE_TEXT)
+        take_back(pane, WAKE_TEXT, wait=False)  # type_and_enter waited for it already
         raise Woken()
 
 

@@ -742,7 +742,7 @@ BOUND_FREE = g.classify_pane("\n".join(ASK_EN) + "\n")
 
 def free_aborts():
     try:
-        o.still_free({}, BOUND_FREE, [])
+        o.still_free({}, BOUND_FREE, [], {"confirm_wait": 1.0})
     except o.Abort:
         return True
     return False
@@ -750,6 +750,60 @@ def free_aborts():
 
 t("highlight: a free-text piece is not typed while the highlight is off the Type row",
   val(free_aborts) is True)
+
+# a row that is still being drawn (item 312): checked again while it shows only a beginning
+def type_row(shown):
+    return [x.replace(P + " 1. Red", "  1. Red").replace("  4. Type something.",
+            P + " 4. " + (shown or "Type something.")) for x in ASK_EN]
+
+
+BOUND_ROW = g.classify_pane("\n".join(type_row("")) + "\n")
+
+
+def drawn(rows, wait=3.0):
+    """(accepted, reads) of still_free for "blue please" while the row shows `rows` in turn."""
+    seen = []
+
+    def read(_t):
+        seen.append(1)
+        return "\n".join(type_row(rows[min(len(seen), len(rows)) - 1])) + "\n", None
+    o.read_pane = read
+    try:
+        o.still_free({}, BOUND_ROW, ["blue ", "please"], {"confirm_wait": wait})
+    except o.Abort:
+        return False, len(seen)
+    return True, len(seen)
+
+
+t("free text drawn late: accepted once it is complete",
+  val(lambda: drawn(["", "blue", "blue please"])) == (True, 3))
+t("free text with other text: aborts at once",
+  val(lambda: drawn(["blue green", "blue please"])) == (False, 1))
+t("free text never complete: aborts after the wait", val(lambda: drawn(["blue"], 0.5)[0]) is False)
+
+
+# the own free text is taken back once it is drawn, other text is left alone
+def back(rows, wait=3.0):
+    """(removed, BSpace presses) of take_back for "blue please" while the row shows `rows` in turn."""
+    seen, sent = [], []
+
+    def read(_t):
+        seen.append(1)
+        row = "" if sent else rows[min(len(seen), len(rows)) - 1]
+        return "\n".join(type_row(row)) + "\n", None
+    o.read_pane = read
+    real, o.wake.send_key_list = o.wake.send_key_list, lambda plan, keys: sent.extend(keys) or True
+    try:
+        return o.take_back({"pane": "%5", "socket": None}, "blue please", o._free_now, "",
+                           {"confirm_wait": wait, "key_pause": 0.0}), len(sent)
+    finally:
+        o.wake.send_key_list = real
+
+
+t("take back of a text drawn late: waits, then removes it",
+  val(lambda: back(["", "blue", "blue please"])) == (True, 11))
+t("take back with other text: no key", val(lambda: back(["blue green"])) == (False, 0))
+t("take back of a text that never completes: no key", val(lambda: back(["blue"], 0.5)) == (False, 0))
 
 # _same_visible box branch (item 169): with an input box only its rows must agree
 def boxed(row, footer):

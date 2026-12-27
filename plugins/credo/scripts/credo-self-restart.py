@@ -1790,12 +1790,19 @@ def wait_idle(plan):
     pane = plan["method_details"]["pane"]
     sock = plan["method_details"].get("socket")
     owner_fail = []
+    # removes a line an earlier credo step left in the field, as the other writers do
+    left = pane_wake.Pane({"pane": pane, "socket": sock, "target_pid": plan["target_pid"],
+                           "target_start": plan["target_start"]}, pane_owner_error,
+                          lambda: marker_cancelled(plan), log,
+                          pane_wake.timing("CREDO_SELF_RESTART"))
 
     def probe():
         oerr = pane_owner_error(pane, sock, plan["target_pid"], plan["target_start"])
         if oerr:
             owner_fail.append(oerr)
             return False, "pane ownership lost: " + oerr
+        if pane_wake.clear_left(left):
+            return False, pane_wake.LEFT_PENDING
         return pane_guard.probe_pane(pane, sock, block_on_call=True)
 
     ok, reason = pane_guard.wait_until_safe(
