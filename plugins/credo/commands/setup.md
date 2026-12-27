@@ -323,6 +323,50 @@ release:
 Verify that `credo-config.sh source release.auto` now prints `project:` and
 `credo-config.sh get release.auto` prints the chosen value.
 
+## Step 2f: Efficiency Guideline (asked once per project)
+
+Never asked in autonomous (unattended) setup; the default stays on. Skip this step when
+`"${CLAUDE_PLUGIN_ROOT}/scripts/credo-config.sh" source efficiency.enabled` prints `project:`
+(this project already has its own answer). Any other layer means this project has not answered
+yet; a global value alone is no answer, because a new global config starts as a copy of all
+defaults. Otherwise ask with AskUserQuestion and name the value that applies now
+(`credo-config.sh get efficiency.enabled`):
+
+```
+Give the agents credo's efficiency guideline in this project?
+Every agent and subagent gets a short text: same quality, much less time. Nothing is built,
+tested or audited twice without a reason, the full run comes once at the end, and the biggest
+time sink gets fixed. Tests, audits and the done gate stay. It is opinionated, so you can
+switch it off.
+
+- On in this project (Recommended) - writes efficiency.enabled: true for this project
+- Off in this project - writes efficiency.enabled: false for this project
+- On in all projects - writes true as the global default and for this project
+- Off in all projects - writes false as the global default and for this project
+```
+
+When the value that applies now is `false`, the user switched it off before: then "Off in this
+project" comes first and is the recommended option.
+
+**Writing the answer.** "This project" goes into the `config` file in the `.credo/` directory
+that `"${CLAUDE_PLUGIN_ROOT}/scripts/credo-config.sh" resolve-project` prints. "All projects"
+goes there too (so this project counts as answered) and also into the global file (the
+`global:` line of `credo-config.sh paths`; run `credo-config.sh ensure-global` first when it is
+missing). When the `profile:` file of `paths` exists and sets `efficiency.enabled` itself, set
+it there as well, because the profile layer wins over the global one. Read each file; if a
+top-level `efficiency:` block is present, set its `enabled:` line (add the line when missing),
+otherwise append the block below. Keep every other line and never duplicate a top-level key:
+
+```yaml
+efficiency:
+  enabled: true    # or false
+```
+
+Verify that `credo-config.sh source efficiency.enabled` now prints `project:` and
+`credo-config.sh get efficiency.enabled` prints the chosen value. Tell the user in
+one line that a project value always wins over the global one, in both directions, and that a
+change reaches new subagents at once and the main agent at the next session start or compact.
+
 ## Step 3: Install Recommended and Optional Plugins
 
 **Skip if:** `plugins.dogma = true` (and, if the user wants GSD, `plugins.gsd = true`)
@@ -1249,6 +1293,8 @@ the optimisation-audit question is due (`credo-optimize-state.sh optin-due` exit
 a git repo), ask Step 2c now. If the user said Yes in Step 2c, run
 `/credo:optimize` now. Likewise, if Step 2e was skipped because `project.state` was `ready`
 and `credo-config.sh source release.auto` does not print `project:`, ask Step 2e now (not in
+autonomous setup). Likewise, if Step 2f was skipped because `project.state` was `ready` and
+`credo-config.sh source efficiency.enabled` does not print `project:`, ask Step 2f now (not in
 autonomous setup). Likewise, if Step 10 was skipped because `project.state` was
 `ready` and `todo_tools.state` is `off`, run Step 10 now. Likewise, if Step 11 was skipped
 because `project.state` was `ready` and `tmux.installed` or `tmux.inside` is `false`, run
