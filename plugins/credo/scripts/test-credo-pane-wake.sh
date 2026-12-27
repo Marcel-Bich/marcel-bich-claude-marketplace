@@ -24,7 +24,7 @@ trap 'rm -rf "$TMP"' EXIT
 export CREDO_PANE_LOCK_DIR="$TMP/locks"
 
 cat > "$TMP/model.py" <<'PYEOF'
-import json, os, sys, time
+import json, os, subprocess, sys, threading, time
 sys.path.insert(0, sys.argv[1])
 import credo_pane_wake as wk
 guard = wk.guard
@@ -190,6 +190,130 @@ for bad in ("", "[]", '{"text": 1}'):
     open(NOTE, "w").write(bad)
     t("broken note %r: untouched, note dropped" % bad, run(pane(), wait=0.2) == "failed: not idle"
       and m.field == LINE and not m.keys and not os.path.exists(NOTE))
+
+# --- the wait keeps looking for a left line, and a note never outlives its reason ---
+def note(at=None):
+    json.dump({"text": LINE, "at": time.time() if at is None else at, "target_pid": 1,
+               "target_start": "1"}, open(NOTE, "w"))
+
+
+def later(seconds, func):
+    timer = threading.Timer(seconds, func)
+    timer.start()
+    return timer
+
+
+def user_adds():
+    m.field = m.base = LINE + " mine"
+
+
+# a dialog hides the field when the writer starts: the line goes once the dialog is closed
+drop_note()
+m = M(field=LINE)
+m.dialog = True
+note()
+timer = later(0.4, lambda: setattr(m, "dialog", False))
+got = run(pane(), "/reload-plugins", wait=4.0)
+timer.join()
+t("left line behind a dialog: removed when the dialog closes",
+  got is True and m.submits == ["/reload-plugins"])
+
+# the line is not drawn yet when the next writer comes: nothing is typed on top of it
+drop_note()
+m = M(slow=1.2)
+send_keys(None, LINE, literal=True)
+note()
+got = run(pane(confirm_wait=4.0), "/reload-plugins", wait=6.0)
+t("left line still undrawn: the next writer waits for it, then removes it",
+  got is True and m.submits == ["/reload-plugins"] and m.field == "")
+
+
+# the tmux call that types times out although the text arrived
+def timed_out():
+    raise subprocess.TimeoutExpired("tmux", 10)
+
+
+drop_note()
+m = M()
+m.on_type = timed_out
+try:
+    got = run(pane())
+except subprocess.SubprocessError:
+    got = "crashed"
+t("tmux call timed out while typing: reported, the line is taken back",
+  got == "failed: send-keys" and m.field == "" and not m.submits)
+
+
+# stopped a second time while the line is being taken back: the note is there already
+def stopped_again(*a, **k):
+    raise wk.Cancelled()
+
+
+drop_note()
+m = M(slow=6.0)
+real_take_back, wk.take_back = wk.take_back, stopped_again
+got = run(pane(confirm_wait=0.2))
+wk.take_back = real_take_back
+t("stopped while taking back: the line is noted", got == "cancelled" and os.path.exists(NOTE))
+
+# no key into a running voice call
+drop_note()
+m = M(field=LINE)
+note()
+real_call, guard.call_line = guard.call_line, lambda text: "call"
+run(pane(), wait=0.2)
+guard.call_line = real_call
+t("voice call running: no key is sent", m.field == LINE and not m.keys)
+
+# a noted line that is gone: the next own line that is submitted ends the note
+drop_note()
+m = M()
+wk.note_left(pane(), LINE)
+with wk._pane_locked(pane()):
+    wk.type_and_enter(pane(), "/reload-plugins")
+t("a submitted own line ends an older note", m.submits == ["/reload-plugins"]
+  and not os.path.exists(NOTE))
+
+# Enter took effect only after the confirm wait: the next writer is not held up
+drop_note()
+m = M()
+m.swallow = True
+run(pane(confirm_wait=0.3), "/reload-plugins")
+m.swallow, m.field, m.base = False, "", ""
+began = time.monotonic()
+got = run(pane(), "/reload-skills", wait=5.0)
+t("late Enter: the next writer is not held up", got is True and time.monotonic() - began < 2.0
+  and not os.path.exists(NOTE))
+
+# the line stood next to the user's words, he cleared the field: the next writer is not held up
+drop_note()
+m = M()
+m.on_type = user_adds
+run(pane())
+m.on_type, m.field, m.base = None, "", ""
+began = time.monotonic()
+got = run(pane(), "/reload-skills", wait=5.0)
+t("field cleared by the user: the next writer is not held up", got is True
+  and time.monotonic() - began < 2.0)
+
+# the user adds words while the line is looked at: nothing is removed
+drop_note()
+m = M(field=LINE)
+note()
+timer = later(0.2, user_adds)
+run(pane(recheck=0.6), wait=0.2)
+timer.join()
+t("words added during the look: nothing removed", m.field == LINE + " mine"
+  and "BSpace" not in m.keys)
+
+# the user adds words right when a late line is complete: no Enter
+drop_note()
+m = M(slow=0.3)
+m.on_type = lambda: later(0.5, user_adds)
+got = run(pane(key_pause=0.25))
+time.sleep(0.5)
+t("words added to a late line: no Enter", got == "failed: typed text not confirmed"
+  and not m.submits and m.field == LINE + " mine")
 PYEOF
 
 PASS=0; FAIL=0

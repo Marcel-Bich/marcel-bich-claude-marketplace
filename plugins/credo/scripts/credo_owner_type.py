@@ -771,16 +771,21 @@ def wait_cleared(t, tm):
 
 def take_back(t, own, read_now, before, tm):
     """Remove `own` (the own typed text) from the field, only when the field reads exactly
-    `before` followed by it. True when removed or nothing was typed."""
+    `before` followed by it. While it shows only a beginning of that, the text is still being
+    drawn: read again, up to the confirm wait. True when removed or nothing was typed."""
     if not own:
         return True
-    text, problem = read_pane(t)
-    if problem:
-        return False
-    state = guard.classify_pane(text)
-    now = read_now(state, text)
-    if now is None or norm(now) != norm(before) + norm(own):
-        return False
+    whole, end = norm(before) + norm(own), time.monotonic() + tm["confirm_wait"]
+    while True:
+        text, problem = read_pane(t)
+        if problem:
+            return False
+        now = read_now(guard.classify_pane(text), text)
+        if now is not None and norm(now) == whole:
+            break
+        if now is None or not wake.drawing(now, whole) or time.monotonic() >= end:
+            return False
+        time.sleep(0.2)
     if not wake.send_key_list(plan_of(t), ["BSpace"] * len(own)):
         return False
     time.sleep(tm["key_pause"])

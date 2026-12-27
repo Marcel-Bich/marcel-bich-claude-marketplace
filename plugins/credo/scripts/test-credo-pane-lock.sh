@@ -286,6 +286,19 @@ spec = importlib.util.spec_from_file_location("sr", os.path.join(here, "credo-se
 sr = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(sr)
 sr.log = lambda m: None
+# the idle wait of self-restart removes a line an earlier credo step left in the field (#312)
+left_seen = []
+real = (sr.pane_wake.clear_left, sr.pane_guard.probe_pane, sr.pane_owner_error)
+sr.pane_wake.clear_left = lambda pane: left_seen.append(pane.plan) or len(left_seen) < 2
+sr.pane_guard.probe_pane = lambda *a, **k: (True, "idle")
+sr.pane_owner_error = lambda *a: None
+os.environ["CREDO_SELF_RESTART_IDLE_POLL"] = os.environ["CREDO_SELF_RESTART_IDLE_RECHECK"] = "0.05"
+got = sr.wait_idle({"method": "tmux", "method_details": {"pane": "%5", "socket": "/tmp/fake-sock"},
+                    "target_pid": 7, "target_start": "9", "marker": "/nonexistent/marker"})
+t("self-restart: looks for a left line and waits while it may still show up",
+  got is None and len(left_seen) == 3 and left_seen[0]["target_pid"] == 7 and
+  left_seen[0]["target_start"] == "9" and left_seen[0]["pane"] == "%5")
+sr.pane_wake.clear_left, sr.pane_guard.probe_pane, sr.pane_owner_error = real
 calls = []
 sr.wait_idle = lambda plan: calls.append(1)
 sr.pane_owner_error = lambda *a: None
