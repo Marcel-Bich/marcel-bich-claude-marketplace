@@ -453,6 +453,129 @@ contains "argument with only a similar path: still a candidate" "candidate $W6/b
 kill "$ap" 2>/dev/null; wait "$ap" 2>/dev/null || true
 out="$(bash -c '"$1" --dry-run "$2"; true' _ "$SUT" "$R6" "$W6/busy/busy.txt")"
 contains "a parent of this run that names the worktree does not count" "candidate $W6/busy branch=wt/busy" "$out"
+# Arguments without a slash, relative to the cwd of the process: the name itself, --opt=name, a symlink
+start_sleeper() { # cwd args... -> ap: pid of a process with these arguments
+    local dir="$1"; shift
+    (cd "$dir" && exec python3 "$TMP/sleeper.py" "$@") >/dev/null 2>&1 &
+    ap=$!
+    for _ in $(seq 1 100); do tr '\0' '\n' < "/proc/$ap/cmdline" 2>/dev/null | grep -qF sleeper.py && break; sleep 0.05; done
+}
+stop_sleeper() { kill "$ap" 2>/dev/null; wait "$ap" 2>/dev/null || true; }
+BUSY_KEPT="kept $W6/busy branch=wt/busy reason=live process inside it"
+BUSY_FREE="candidate $W6/busy branch=wt/busy"
+ln -s busy/busy.txt "$W6/link.py"
+for form in busy --in=busy link.py; do
+    start_sleeper "$W6" "$form"
+    contains "argument without a slash ($form): kept" "$BUSY_KEPT (pid $ap) (ask owner)" "$("$SUT" --dry-run "$R6")"
+    stop_sleeper
+done
+start_sleeper "$W6" busy-other --in=bus y
+contains "argument without a slash, similar name: still a candidate" "$BUSY_FREE" "$("$SUT" --dry-run "$R6")"
+stop_sleeper
+start_sleeper "$TMP" $'repo6-worktrees/busy/a\nb'
+contains "argument with a newline below the worktree: kept" "$BUSY_KEPT (pid $ap)" "$("$SUT" --dry-run "$R6")"
+stop_sleeper
+
+# The scan runs under a python3 that changes one thing (SCAN_MODE) and logs every path it touches.
+# Only the /proc scan is changed, every other python3 call runs as usual.
+SCAN="$TMP/scan"; mkdir -p "$SCAN"
+REAL_PY="$(command -v python3)"
+cat > "$SCAN/python3" <<'EOF'
+#!/bin/bash
+if [ "${2:-}" = -c ] && [[ "${3:-}" == *'/cmdline'* ]]; then exec "$REAL_PY" -I "$SCAN/scan.py" "$3"; fi
+exec "$REAL_PY" "$@"
+EOF
+chmod +x "$SCAN/python3"
+cat > "$SCAN/scan.py" <<'EOF'
+import builtins, os, signal, sys
+mode, log = os.environ.get("SCAN_MODE", ""), open(os.environ["SCAN_LOG"], "ab", 0)
+blind = os.environ.get("SCAN_BLIND_PID", "-")
+
+def wrap(mod, name):
+    real = getattr(mod, name)
+
+    def call(path, *a, **kw):
+        if isinstance(path, (str, bytes)):
+            b = os.fsencode(path)
+            log.write(name.encode() + b" " + b + b"\n")
+            if b == os.fsencode("/proc/%s/cwd" % blind):
+                raise PermissionError(13, "not readable")
+            if b == b"/proc/self/mountinfo" and "SCAN_MOUNTINFO" in os.environ:
+                path = os.environ["SCAN_MOUNTINFO"]
+            if mode == "eio" and name == "readlink" and b.endswith(b"/cwd"):
+                raise OSError(5, "I/O error")
+        return real(path, *a, **kw)
+    setattr(mod, name, call)
+
+for n in ("lstat", "stat", "readlink", "listdir", "scandir", "access"):
+    wrap(os, n)
+wrap(builtins, "open")
+if mode == "strict":
+    sys.stdout.reconfigure(encoding="utf-8", errors="strict")
+if mode == "short":
+    alarm = signal.alarm
+    signal.alarm = lambda n: alarm(1)
+if mode == "fail" or (mode == "fail-later" and os.path.getsize(os.environ["SCAN_LOG"])):
+    sys.exit(1)
+code = sys.argv.pop()
+exec(compile(code, "scan", "exec"), {"__name__": "__main__"})
+EOF
+export REAL_PY SCAN SCAN_LOG="$SCAN/log"
+scan_run() { # VAR=value... -- args... : the cleanup with the changed scan
+    local e=()
+    while [ "$1" != "--" ]; do e+=("$1"); shift; done; shift
+    : > "$SCAN_LOG"
+    env "${e[@]}" PATH="$SCAN:$PATH" "$SUT" "$@"
+}
+if [ -r /proc/self/mountinfo ]; then
+    # a non-UTF-8 byte in one process must not hide the others, also with a strict UTF-8 stdout
+    start_sleeper "$TMP" $'/data/caf\xe9'; badpid=$ap
+    start_sleeper "$TMP" "$W6/busy/x"
+    contains "non-UTF-8 argument, strict UTF-8: worktree in use kept" "$BUSY_KEPT (pid $ap)" "$(scan_run SCAN_MODE=strict -- --dry-run "$R6")"
+    stop_sleeper; ap=$badpid; stop_sleeper
+    start_sleeper "$TMP" "$W6/busy/"$'caf\xe9'
+    contains "non-UTF-8 name inside the worktree: kept" "$BUSY_KEPT (pid $ap)" "$(scan_run SCAN_MODE=strict -- --dry-run "$R6")"
+    stop_sleeper
+
+    # a scan that fails, breaks off or hangs is no proof that nobody is there
+    FAILED_SCAN="the check for live processes failed or took too long, kept (ask owner)"
+    contains "failing scan: kept" "kept $W6/busy branch=wt/busy reason=$FAILED_SCAN" "$(scan_run SCAN_MODE=fail -- --dry-run "$R6")"
+    contains "scan with an I/O error: kept" "kept $W6/busy branch=wt/busy reason=$FAILED_SCAN" "$(scan_run SCAN_MODE=eio -- --dry-run "$R6")"
+    mkfifo "$SCAN/fifo"
+    contains "hanging scan: ended and kept" "kept $W6/busy branch=wt/busy reason=$FAILED_SCAN" "$(scan_run SCAN_MODE=short SCAN_MOUNTINFO="$SCAN/fifo" -- --dry-run "$R6")"
+
+    # absolute argument of a process whose cwd is not readable
+    start_sleeper "$TMP" "$W6/busy/busy.txt"
+    contains "cwd not readable, absolute argument: kept" "$BUSY_KEPT (pid $ap)" "$(scan_run SCAN_BLIND_PID="$ap" -- --dry-run "$R6")"
+    stop_sleeper
+
+    # Paths on a network mount are not touched, also not through a local symlink; ".." leads back out.
+    mkdir -p "$TMP/net share/sub"
+    ln -s "$W6/busy" "$TMP/net share/tobusy"
+    ln -s "net share/sub" "$TMP/tonet"
+    NET="$(printf '%s' "$TMP/net share" | sed 's/ /\\040/g')"
+    { cat /proc/self/mountinfo; echo "999 1 0:99 / $NET rw - cifs //box-1/share rw"; } > "$SCAN/mountinfo"
+    start_sleeper "$TMP" "$TMP/net share/sub/x" "$TMP/tonet/y" tonet/z --in=tonet "net share/tobusy/busy.txt"
+    out="$(scan_run SCAN_MOUNTINFO="$SCAN/mountinfo" -- --dry-run "$R6")"
+    contains "network mount: compared as written" "$BUSY_FREE" "$out"
+    check "network mount: the local symlink to it was read" yes "$(grep -qF "$TMP/tonet" "$SCAN_LOG" && echo yes || echo no)"
+    check "network mount: never touched" "" "$(grep -F "$TMP/net share" "$SCAN_LOG" || true)"
+    stop_sleeper
+    start_sleeper "$TMP" "tonet/../../repo6-worktrees/busy/busy.txt"
+    contains "network mount: a path that leads back out counts" "$BUSY_KEPT (pid $ap)" "$(scan_run SCAN_MOUNTINFO="$SCAN/mountinfo" -- --dry-run "$R6")"
+    stop_sleeper
+
+    # worktrees on a WSL drive: the mount that holds them is resolved
+    ln -s busy "$W6/drivelink"
+    { cat /proc/self/mountinfo; echo "998 1 0:98 / $W6 rw - 9p C:\\134 rw,aname=drvfs"; } > "$SCAN/mountinfo"
+    start_sleeper "$TMP" "$W6/drivelink/busy.txt"
+    contains "worktree on a WSL drive: symlink on it resolved" "$BUSY_KEPT (pid $ap)" "$(scan_run SCAN_MOUNTINFO="$SCAN/mountinfo" -- --dry-run "$R6")"
+    stop_sleeper
+fi
+# macOS (uname says Darwin): no /proc, the check finds nothing and is no failure
+DARWIN="$TMP/stub-darwin"; mkdir -p "$DARWIN"
+printf '#!/bin/sh\necho Darwin\n' > "$DARWIN/uname"; chmod +x "$DARWIN/uname"
+contains "macOS: still a candidate" "$BUSY_FREE" "$(env SCAN_MODE=fail PATH="$DARWIN:$SCAN:$PATH" "$SUT" --dry-run "$R6")"
 # Native Windows (uname says MINGW): /proc does not show Windows processes, so the check fails
 # closed - a merged clean worktree is kept as an owner question, also on a real run (nothing removed)
 WINSTUB="$TMP/stub-win"; mkdir -p "$WINSTUB"
@@ -772,8 +895,7 @@ chmod +x "$PG/git"
 REAL_GIT="$(command -v git)"
 out="$(PG_DIR="$PG" PG_WT="$W17/lp" PG_REAL="$REAL_GIT" PATH="$PG:$PATH" "$SUT" --allow-lossless wt/lp "$R17" 2>&1)"
 kill "$(cat "$PG/pid" 2>/dev/null)" 2>/dev/null || true
-contains "re-check: a process found at removal time keeps the worktree" "failed $W17/lp branch=wt/lp reason=" "$out"
-contains "re-check: the live process is named" "live process inside it (pid" "$out"
+check "re-check: a process found at removal time keeps the worktree, owner asked" 1 "$(printf '%s\n' "$out" | grep -c "^kept $W17/lp branch=wt/lp reason=live process inside it (pid [0-9]*) (ask owner)$" || true)"
 check "re-check: worktree still there" yes "$(exists "$W17/lp")"
 
 # the same for a clean worktree: the wrapper starts the process on the first status call after the
@@ -796,8 +918,12 @@ exec "$PG_REAL" "$@"
 EOF
 out="$(PG_DIR="$PG" PG_WT="$W17/clean" PG_REAL="$REAL_GIT" PATH="$PG:$PATH" "$SUT" "$R17" 2>&1)"
 kill "$(cat "$PG/pid2" 2>/dev/null)" 2>/dev/null || true
-contains "re-check, clean worktree: a process found at removal time keeps it" "failed $W17/clean branch=wt/clean reason=merged into main, clean, live process inside it (pid" "$out"
+check "re-check, clean worktree: a process found at removal time keeps it, owner asked" 1 "$(printf '%s\n' "$out" | grep -c "^kept $W17/clean branch=wt/clean reason=live process inside it (pid [0-9]*) (ask owner)$" || true)"
 check "re-check, clean worktree: still there" yes "$(exists "$W17/clean")"
+if [ -r /proc/self/mountinfo ]; then
+    contains "re-check: a scan that fails only there keeps it, owner asked" "kept $W17/clean branch=wt/clean reason=$FAILED_SCAN" "$(scan_run SCAN_MODE=fail-later -- "$R17" 2>/dev/null)"
+    check "re-check, failing scan: still there" yes "$(exists "$W17/clean")"
+fi
 
 # ---------- ignored real files under .credo/ make a worktree dirty; setup links do not (#141 review) ----------
 R18="$TMP/repo18"; W18="$TMP/repo18-worktrees"

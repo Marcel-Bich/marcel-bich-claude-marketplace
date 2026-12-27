@@ -1114,7 +1114,9 @@ time-bounded `gh pr list --state merged` per run) a merged pull request has the 
 Only such a squash-merged branch is force-deleted (`git branch -D`) after its worktree. The worktree must also be free of changes, meaning no uncommitted changes to
 tracked files, no untracked non-ignored files (`git status --porcelain` is empty, apart from the
 exceptions below), and no live
-process that uses it (working directory, executable, an open file or a command-line argument inside it). Ignored files (caches, build output) go with it;
+process that uses it (working directory, executable, an open file or a command-line argument inside it;
+checked again right before each removal). A process check that fails or takes longer than 30 seconds
+counts as in use. Ignored files (caches, build output) go with it;
 an untracked symlink whose real target lies in the main checkout (a setup link) does not count.
 
 **Lossless `.credo/` changes.** A merged worktree whose only changes are `.credo/` files is

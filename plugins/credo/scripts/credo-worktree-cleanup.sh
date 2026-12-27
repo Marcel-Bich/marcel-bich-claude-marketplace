@@ -22,8 +22,9 @@
 #     and untracked, non-ignored files. Ignored files (build caches, ...) go with it. An
 #     untracked symlink whose real target lies in the main checkout is a setup link (for
 #     example node_modules) and is no change
-#   - no live process uses it (see "In use" below; read from /proc, unreadable entries are
-#     skipped, so without /proc this check finds nothing). On native Windows
+#   - no live process uses it (see "In use" below; read from /proc, entries of other users'
+#     processes that cannot be read are skipped; on macOS there is no /proc and this check finds
+#     nothing). A scan that fails counts as in use. On native Windows
 #     (Git Bash, MSYS, Cygwin) the processes cannot be read this way, so the check fails
 #     closed there: every merged worktree is kept and reported as an owner question, never
 #     removed
@@ -91,9 +92,16 @@
 # relative to its cwd, or as the value of --option=path): an interpreter closes its script after
 # reading it, so `python3 <worktree>/build.py` started elsewhere shows up only there. The command
 # lines of this run and its parent processes do not count (they may name the worktree on purpose).
-# The check runs again from a fresh /proc read right before each removal. --background (the unattended SessionStart run) also keeps it, as "possibly in
-# use", when any file in it changed in the last 2 hours, a live session's cwd lies inside it, or
-# a live session's ledger names a path inside it; when that check fails it is kept too.
+# The check runs again from a fresh /proc read right before each removal.
+# A scan that fails or takes longer than 30 seconds counts as in use: the worktree is kept and
+# reported, never removed on a guess.
+# Symlinks in an argument are resolved only on local file systems. A path on any other mount
+# (network, FUSE, autofs, a WSL drive) is never accessed, because an offline one can hang; it is
+# compared as written. Exception: the mounts that hold the main checkout or one of the worktrees,
+# which this script reads anyway. So a worktree on a WSL drive (9p) gets the full check.
+# --background (the unattended SessionStart run) also keeps a worktree, as "possibly in use",
+# when any file in it changed in the last 2 hours, a live session's cwd lies inside it, or a live
+# session's ledger names a path inside it; when that check fails it is kept too.
 #
 # Usage:
 #   credo-worktree-cleanup.sh [--dry-run] [--json] [--details] [--background] [--base <branch>] [--fresh-hours N]
@@ -503,77 +511,152 @@ classify_changes() { # worktree-path
     CHG_WHY="${CHG_WHY:-uncommitted changes}"
 }
 
-# Live processes that use a path. /proc is read once per pass (an unreadable entry is skipped). Sets FOUND_PID and PROC_WHY (the report reason)
-# when one matches. Native Windows fails closed: a Windows process's working directory and open
-# files are not in /proc, so "no process found" would be a guess - every path counts as in use.
+# Live processes that use a path. /proc is read once per pass. Sets FOUND_PID and PROC_WHY (the
+# report reason) when one matches. Native Windows fails closed: a Windows process's working
+# directory and open files are not in /proc, so "no process found" would be a guess - every path
+# counts as in use. A failed scan fails closed the same way.
 PROC_CWDS=""
 PROC_READ=0
+PROC_FAILED=0
 PROC_WHY=""
-NATIVE_WINDOWS=""
-case "$(uname -s 2>/dev/null)" in MINGW*|MSYS*|CYGWIN*) NATIVE_WINDOWS=1 ;; esac
-process_inside() { # real-path -> 0 and FOUND_PID, PROC_WHY when a live process has its cwd, exe, an open file or an argument inside
-    local pid cwd
-    if [ -n "$NATIVE_WINDOWS" ]; then
-        FOUND_PID="unknown"
-        PROC_WHY="live processes cannot be checked on native Windows (no /proc), kept"
-        return 0
-    fi
-    if [ "$PROC_READ" -eq 0 ]; then
-        PROC_READ=1
-        # one pass over /proc: cwd, exe, every open file descriptor and every path argument of each
-        # readable process
-        PROC_CWDS="$("$CREDO_PYTHON" -I -c '
-import os
-own, p = set(), os.getpid()
+OS_KIND="linux"
+case "$(uname -s 2>/dev/null)" in
+    MINGW*|MSYS*|CYGWIN*) OS_KIND="windows" ;;
+    Linux|"") ;;
+    *) OS_KIND="other" ;;   # macOS, BSD: no Linux /proc to read
+esac
+WT_ROOTS="$MAIN_REAL"
+for r in "${WT[@]+"${WT[@]}"}"; do WT_ROOTS+=$'\n'"${r%%"$SEP"*}"; done
+
+# Prints "<pid> TAB <path>" for the cwd, exe, open files and path arguments of every readable
+# process. Paths are bytes. Any unexpected error ends it with a non-zero exit code.
+scan_processes() {
+    "$CREDO_PYTHON" -I -c '
+import os, re, signal, sys
+signal.signal(signal.SIGALRM, signal.SIG_DFL)
+signal.alarm(30)  # ends a scan that hangs
+SKIP = (FileNotFoundError, ProcessLookupError, PermissionError)  # process gone or not readable
+LOCAL = set(b"""ext2 ext3 ext4 xfs btrfs zfs f2fs bcachefs jfs reiserfs nilfs2 tmpfs ramfs rootfs
+overlay squashfs erofs iso9660 udf vfat exfat ntfs3 devtmpfs proc sysfs""".split())
+
+usable = {}  # mount point -> may be accessed; the last mount on a point is the visible one
+with open("/proc/self/mountinfo", "rb") as fh:
+    for line in fh:
+        left, _, right = line.partition(b" - ")
+        point = re.sub(rb"\\([0-7]{3})", lambda m: bytes([int(m[1], 8)]), left.split()[4])
+        usable[point] = right.split()[0] in LOCAL
+
+def mount_of(path):
+    while path != b"/" and path not in usable:
+        path = os.path.dirname(path)
+    return path
+
+links = {}
+def link(path):
+    # target of a symlink, None for anything else and on mounts that are not accessed
+    if path not in links:
+        links[path] = None
+        if usable.get(mount_of(path)):
+            try:
+                links[path] = os.readlink(path)
+            except OSError:
+                pass
+    return links[path]
+
+def resolve(path):
+    # like realpath, but one step at a time, so no step crosses into a mount that is not usable
+    todo, cur, hops = path.split(b"/")[::-1], b"/", 0
+    while todo:
+        name = todo.pop()
+        if name in (b"", b"."):
+            continue
+        if name == b"..":
+            cur = os.path.dirname(cur)
+            continue
+        new = os.path.join(cur, name)
+        target = link(new) if hops < 40 else None
+        if target is None:
+            cur = new
+            continue
+        hops += 1
+        todo += target.split(b"/")[::-1]
+        if target.startswith(b"/"):
+            cur = b"/"
+    return cur
+
+def read_link(path):
+    try:
+        t = os.readlink(path)
+    except SKIP:
+        return b""
+    return t[:-10] if t.endswith(b" (deleted)") else t
+
+def arg_paths(proc, cwd):
+    # paths named by the arguments, as written and with symlinks resolved
+    try:
+        with open(proc + b"/cmdline", "rb") as fh:
+            args = fh.read().split(b"\0")
+    except SKIP:
+        return
+    for a in args:
+        if a.startswith(b"-"):
+            a = a.partition(b"=")[2]
+        if not a or len(a) > 4096 or not (cwd or a.startswith(b"/")):
+            continue
+        a = os.path.join(cwd, a)
+        yield os.path.normpath(a)
+        yield resolve(a)
+
+for root in sys.stdin.buffer.read().splitlines():
+    usable[mount_of(resolve(root))] = True
+links.clear()
+
+own, p = set(), os.getpid()  # this run and its parents: their arguments do not count
 while p > 1 and p not in own:
     own.add(p)
     try:
-        with open("/proc/%d/stat" % p) as fh:
-            p = int(fh.read().rsplit(")", 1)[-1].split()[1])
-    except (OSError, ValueError, IndexError):
+        with open("/proc/%d/stat" % p, "rb") as fh:
+            p = int(fh.read().rsplit(b")", 1)[-1].split()[1])
+    except SKIP:
         break
-def arg_paths(pid):
-    # absolute paths named by the arguments, as written and with symlinks resolved
-    try:
-        with open("/proc/%s/cmdline" % pid, "rb") as fh:
-            args = os.fsdecode(fh.read()).split("\0")
-        cwd = os.readlink("/proc/%s/cwd" % pid)
-    except OSError:
-        return
-    for a in args:
-        if a.startswith("-"):
-            a = a.partition("=")[2]
-        if "/" not in a or len(a) > 4096:
-            continue
-        a = os.path.normpath(os.path.join(cwd, a))
-        yield a
-        yield os.path.realpath(a)
-for pid in os.listdir("/proc"):
+
+found = set()
+for pid in os.listdir(b"/proc"):
     if not pid.isdigit():
         continue
-    if int(pid) not in own:
-        for t in set(arg_paths(pid)):
-            if "\t" not in t and "\n" not in t:
-                print("%s\t%s" % (pid, t))
-    links = ["/proc/%s/cwd" % pid, "/proc/%s/exe" % pid]
+    proc = b"/proc/" + pid
+    cwd = read_link(proc + b"/cwd")
+    paths = {cwd, read_link(proc + b"/exe")}
     try:
-        links += ["/proc/%s/fd/%s" % (pid, f) for f in os.listdir("/proc/%s/fd" % pid)]
-    except OSError:
+        paths.update(read_link(proc + b"/fd/" + f) for f in os.listdir(proc + b"/fd"))
+    except SKIP:
         pass
-    for ln in links:
-        try:
-            t = os.readlink(ln)
-        except OSError:
-            continue
-        if t.endswith(" (deleted)"):
-            t = t[:-10]
-        if t.startswith("/") and "\t" not in t and "\n" not in t:
-            print("%s\t%s" % (pid, t))
-' 2>/dev/null)"$'\n'
+    if int(pid) not in own:
+        paths.update(arg_paths(proc, cwd))
+    found.update(pid + b"\t" + t.replace(b"\n", b"?") + b"\n" for t in paths if t.startswith(b"/"))
+sys.stdout.buffer.write(b"".join(found))
+sys.stdout.buffer.flush()
+' 2>/dev/null <<< "$WT_ROOTS"
+}
+
+process_inside() { # real-path -> 0 when a live process uses it (cwd, exe, open file, argument) or that is unknown
+    local line
+    FOUND_PID="unknown"
+    case "$OS_KIND" in
+        windows) PROC_WHY="live processes cannot be checked on native Windows (no /proc), kept"; return 0 ;;
+        other) return 1 ;;
+    esac
+    if [ "$PROC_READ" -eq 0 ]; then
+        PROC_READ=1; PROC_FAILED=0
+        PROC_CWDS="$(scan_processes)" || PROC_FAILED=1
     fi
-    while IFS=$'\t' read -r pid cwd; do
-        case "$cwd" in
-            "$1"|"$1"/*) FOUND_PID="$pid"; PROC_WHY="live process inside it (pid $pid)"; return 0 ;;
+    if [ "$PROC_FAILED" -eq 1 ]; then
+        PROC_WHY="the check for live processes failed or took too long, kept"
+        return 0
+    fi
+    while IFS= read -r line; do
+        case "${line#*$'\t'}" in
+            "$1"|"$1"/*) FOUND_PID="${line%%$'\t'*}"; PROC_WHY="live process inside it (pid $FOUND_PID)"; return 0 ;;
         esac
     done <<< "$PROC_CWDS"
     return 1
@@ -729,7 +812,8 @@ if [ "$DRY" -eq 0 ]; then
         # the live-process check runs again too, from a fresh /proc read (the one before is older)
         PROC_READ=0; PROC_CWDS=""
         if process_inside "$(norm_path "$path")"; then
-            RESULTS[$i]="failed$sfx$SEP$path$SEP$branch$SEP$reason, $PROC_WHY: not removed$SEP"
+            # reported like in the first check; every candidate is merged, so it is an owner question
+            RESULTS[$i]="kept$SEP$path$SEP$branch$SEP$PROC_WHY (ask owner)$SEP"
             continue
         fi
         real="$(cd "$path" 2>/dev/null && pwd -P || true)"
