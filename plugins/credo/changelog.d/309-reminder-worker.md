@@ -10,3 +10,5 @@ bump: patch
   keeps failing for a minute.
 - All tools that type into the session's own pane (reminder, self-reload, self-compact, self-restart) repeat a
   failed read-only tmux query up to two times before they give up.
+- A reminder whose tmux call fails after the text was typed no longer stays in the input field without a message
+  and is not sent a second time. The text is removed again, or an ntfy says that it may still be there.

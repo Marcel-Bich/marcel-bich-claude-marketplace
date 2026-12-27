@@ -127,6 +127,7 @@ class Pane(object):
         self.plan, self.owner_error, self.cancelled, self.log = plan, owner_error, cancelled, log
         self.tim = tim
         self.owner_fail = []
+        self.burst = None  # the reminder burst that was (or may have been) typed
         # on_blocked(reason): called once per wait when a dialog / permission prompt
         # has blocked the pane for tim["blocked_notify"] seconds (early ntfy).
         self.on_blocked = on_blocked
@@ -623,10 +624,12 @@ def _send_whole(pane, text):
     if state != "empty":
         raise StepFailed("failed: not idle", "the input field is not clearly empty and free "
                          "(%s), nothing typed" % why)
+    ctx = {"snap": None, "removing": False, "text": text}
+    pane.burst = ctx  # before the call: one that times out may have typed all the same
     if not send_keys(plan, text, literal=True):
+        pane.burst = None
         raise StepFailed("failed: send-keys", "typing the reminder failed, nothing typed")
     log("typed %d characters in one burst" % len(text))
-    ctx = {"snap": None, "removing": False}
     try:
         time.sleep(pane.tim["key_pause"])
         return _submit_burst(pane, text, ctx)
@@ -639,6 +642,30 @@ def _send_whole(pane, text):
         except Exception:
             pass
         raise
+
+
+def settle_burst(pane):
+    """What became of pane.burst after a failed tmux call interrupted send_whole. No Enter is
+    sent: it may have arrived already. "submitted": the field showed the burst before and is
+    empty now; "removed": the own burst was still there and is taken out again; "left":
+    anything else, the text may still be in the field."""
+    ctx = pane.burst
+    try:
+        with _pane_locked(pane):
+            text, snap = ctx["text"], ctx["snap"]
+            state = _poll_state(pane, text, pane.tim["confirm_wait"], ("own", "foreign")
+                                if snap is None else ("empty", "foreign"), snap)[0]
+            if state == "empty" and snap is not None and not ctx["removing"]:
+                return "submitted"
+            if state == "own" and not ctx["removing"]:
+                if snap is None:
+                    snap = norm(field_of(guard.capture(pane.plan["pane"],
+                                                       pane.plan.get("socket")))[1])
+                if _remove_own(pane, text, snap, ctx):
+                    return "removed"
+    except (StepFailed, OSError, subprocess.SubprocessError):
+        pass
+    return "left"
 
 
 def write_json(path, data):

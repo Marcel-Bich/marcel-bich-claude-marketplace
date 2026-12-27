@@ -554,12 +554,21 @@ def field_holds_text(pane):
     return content is not None and len("".join(content.split())) >= guard.EMPTY_BELOW
 
 
+def left_in_input(plan):
+    """The own burst may stay in the field; it blocks the self-* helpers until cleared."""
+    ntfy("credo: reminder left in input",
+         "The periodic reminder could not be confirmed as submitted in tmux pane %s "
+         "and may still be in the input field - please check, then submit or clear "
+         "it." % plan["pane"], plan)
+
+
 def attempt(pane, plan, text, mode, trig):
     """One reminder, when the trigger is still due and the credo mode is unchanged. The pane
     must be idle with no dialog open (a busy turn or a dialog is waited for). A field that
     holds text is skipped at once: it is neither waited for nor touched. Afterwards the
     reference point (time and turn) moves to now, also for a skipped try."""
-    status, sent, notice = "waiting", True, False
+    status, sent, notice, left = "waiting", True, False, False
+    pane.burst = None
     big_dirs = temp_dirs_note(plan.get("session_id") or "")
     try:
         # the pane typing lock (shared with self-compact, self-reload, self-restart and
@@ -574,17 +583,32 @@ def attempt(pane, plan, text, mode, trig):
     except wk.Woken:
         log("reminder skipped: the input field holds text, left as it is")
         status, sent = "skipped: the input field holds text", False
-    except wk.StepFailed as exc:
-        if exc.status == "failed: pane ownership":
-            raise
-        log("reminder skipped: %s" % exc.detail)
-        status, sent = "skipped: %s" % exc.detail, False
-        if exc.status in ("failed: left in field", "failed: dialog open"):
-            # the own burst stays in the field and blocks the self-* helpers until cleared
-            ntfy("credo: reminder left in input",
-                 "The periodic reminder could not be confirmed as submitted in tmux pane %s "
-                 "and may still be in the input field - please check, then submit or clear "
-                 "it." % plan["pane"], plan)
+    except (wk.StepFailed, OSError, subprocess.SubprocessError) as exc:
+        failed = isinstance(exc, wk.StepFailed)
+        detail = exc.detail if failed else "a tmux call failed (%s)" % type(exc).__name__
+        if failed and exc.status not in ("failed: pane ownership", "failed: send-keys Enter"):
+            log("reminder skipped: %s" % detail)
+            status, sent = "skipped: %s" % detail, False
+            left = exc.status in ("failed: left in field", "failed: dialog open")
+        elif pane.burst is None:
+            raise  # nothing typed yet: tried again
+        else:
+            # the burst was typed: never typed a second time, never left without a word
+            log("reminder interrupted after typing: %s" % detail)
+            pane.owner_fail.clear()
+            try:
+                wait_for_owner(pane)
+            except wk.StepFailed:
+                if not session_gone(plan):
+                    left_in_input(plan)
+                raise
+            result = wk.settle_burst(pane)
+            log("interrupted reminder: %s" % result)
+            left, sent = result == "left", result == "submitted"
+            if not sent:
+                status = "skipped: %s" % detail
+        if left:
+            left_in_input(plan)
     now = time.time()
 
     def reference(st):

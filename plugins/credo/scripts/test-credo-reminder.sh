@@ -340,6 +340,8 @@ literal_send() { # send-keys -t <pane> -l [--] <text>
     else
         printf '%s' "$txt" >> "$FAKE_BUF"
     fi
+    # $FAKE_FAIL_AFTER_TYPE holds a count: that many pane queries fail right after this send
+    if [ -s "$FAKE_FAIL_AFTER_TYPE" ]; then mv "$FAKE_FAIL_AFTER_TYPE" "$FAKE_INFO_FAIL"; fi
     # FAKE_NOBOX_ON_TYPE: a dialog covers the input box right after this send (the box is gone)
     if [ -n "$FAKE_NOBOX_ON_TYPE" ]; then : > "$FAKE_NOBOX_FLAG"; fi
 }
@@ -377,7 +379,9 @@ case "$1" in
                 fi
                 buf="$(cat "$FAKE_BUF" 2>/dev/null)"
                 [ -n "$buf" ] && printf '%s\n' "$buf" >> "$FAKE_SUBMITS"
-                : > "$FAKE_BUF"; rm -f "$FAKE_PASTE" ;;
+                : > "$FAKE_BUF"; rm -f "$FAKE_PASTE"
+                # $FAKE_ENTER_HANG exists: this Enter arrives, but its tmux call hangs (once)
+                if [ -e "$FAKE_ENTER_HANG" ]; then rm -f "$FAKE_ENTER_HANG"; exec sleep 12; fi ;;
             *)
                 # BSpace keys: a placeholder goes as a whole, else one character each; on an
                 # empty field they do nothing. Every call is logged to $FAKE_BSPACE_LOG.
@@ -422,6 +426,7 @@ export FAKE_TMUX_LOG="$TMP/tmux.log" FAKE_ABOVE="$TMP/above.txt" FAKE_BUF="$TMP/
     FAKE_TYPE_LOG="$TMP/type.log" FAKE_PASTE="$TMP/paste.txt" FAKE_ENTER_LOG="$TMP/enter.log" \
     FAKE_NOBOX_FLAG="$TMP/nobox.flag" FAKE_NOBOX_VIEW="$TMP/nobox_view.txt" \
     FAKE_ENTER_IGNORE="$TMP/enter_ignore.txt" FAKE_IN_MODE="$TMP/in_mode.txt" \
+    FAKE_FAIL_AFTER_TYPE="$TMP/fail_after_type.txt" FAKE_ENTER_HANG="$TMP/enter_hang" \
     FAKE_INFO_FAIL="$TMP/info_fail.txt" FAKE_BSPACE_LOG="$TMP/bspace.log" FAKE_RENDER_TS="$TMP/render_ts.txt"
 printf '%s\n' "● Done." "" "Do you want to proceed?" "❯ 1. Yes" "  2. No" "" > "$FAKE_NOBOX_VIEW"
 cp "$TMP/above_idle.txt" "$FAKE_ABOVE"
@@ -681,6 +686,19 @@ wait_for 60 subs_gt "$S0"; ok "failed queries: reminders go on afterwards" "$?"
 check "failed queries: still the same worker" "$F_W" "$(worker_pid_of "$CFG/credo/reminder-$SID_F.json")"
 # the failed calls may hit the wait inside an attempt instead of the check between two attempts
 ok "failed queries: logged" "$(grep -qE "pane check failed, trying again|reminder interrupted: tmux pane .* not found" "$F_LOG" && echo 0 || echo 1)"
+# interrupted right after the burst: the own text is taken out again, the worker goes on
+S0="$(n_submits)"; T0="$(n_typed)"
+printf '3' > "$FAKE_FAIL_AFTER_TYPE"
+wait_for 60 grep -q "interrupted reminder: removed" "$F_LOG"; ok "failed after typing: the own text is removed" "$?"
+wait_for 60 subs_gt "$((S0 + 1))"; ok "failed after typing: reminders go on" "$?"
+check "failed after typing: only whole reminders submitted" 0 "$(tail -n "+$((S0 + 1))" "$FAKE_SUBMITS" | grep -cvxF -- "$DEF")"
+# Enter arrives, its tmux call times out: counted as sent, not typed a second time
+cfg "reminder:\n  autonomous: {minutes: 0.2}\n"
+: > "$FAKE_ENTER_HANG"
+wait_for 250 grep -q "interrupted reminder: submitted" "$F_LOG"; ok "Enter timed out: counted as submitted" "$?"
+S0="$(n_submits)"; sleep 4
+check "Enter timed out: not sent a second time" "$S0" "$(n_submits)"
+cfg "reminder:\n  autonomous: {minutes: 0.02}\n"
 stop_worker "$SID_F"
 export CREDO_REMINDER_OWNER_GRACE=1
 hook start "$SID_F" resume
@@ -816,15 +834,17 @@ ok "dialog after the burst: the burst is left in the field" "$([ -s "$FAKE_BUF" 
 # item 204: Enter swallowed once (Claude Code still busy with the paste): the placeholder is
 # still in the field, Enter is re-sent and the reminder is submitted
 SID_R1="aaaaaaaa-1111-2222-3333-rrrrrrrrrrr1"
-cfg "reminder:\n  autonomous: {minutes: 0.02}\n"
+cfg "reminder:\n  autonomous: {minutes: 0.1}\n"  # no second reminder before the stop
 set_state "$SID_R1"; mode_of "$SID_R1" autonomous
 S0="$(n_submits)"; EN0="$(grep -c '' "$FAKE_ENTER_LOG")"
 printf '1' > "$FAKE_ENTER_IGNORE"
 hook start "$SID_R1" startup
-wait_for 60 subs_gt "$S0"; ok "Enter swallowed once: the reminder is submitted after a re-send" "$?"
+wait_for 100 subs_gt "$S0"; ok "Enter swallowed once: the reminder is submitted after a re-send" "$?"
+# the Enter arrives before the worker logs it: wait for the line, then stop
+wait_for 20 grep -q "Enter re-sent (1 of 3)" "$CFG/credo/reminder-$SID_R1.log"; ok "Enter swallowed once: the re-send is logged" "$?"
+cfg "reminder:\n  autonomous: {minutes: 0.02}\n"
 stop_worker "$SID_R1"
 check "Enter swallowed once: two Enter presses" "2" "$(( $(grep -c '' "$FAKE_ENTER_LOG") - EN0 ))"
-ok "Enter swallowed once: the re-send is logged" "$(grep -q 'Enter re-sent (1 of 3)' "$CFG/credo/reminder-$SID_R1.log" && echo 0 || echo 1)"
 ok "Enter swallowed once: the field is empty" "$([ ! -s "$FAKE_BUF" ] && echo 0 || echo 1)"
 rm -f "$FAKE_ENTER_IGNORE"
 
