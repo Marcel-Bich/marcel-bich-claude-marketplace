@@ -742,7 +742,7 @@ BOUND_FREE = g.classify_pane("\n".join(ASK_EN) + "\n")
 
 def free_aborts():
     try:
-        o.still_free({}, BOUND_FREE, [])
+        o.still_free({}, BOUND_FREE, [], {"confirm_wait": 1.0})
     except o.Abort:
         return True
     return False
@@ -750,6 +750,36 @@ def free_aborts():
 
 t("highlight: a free-text piece is not typed while the highlight is off the Type row",
   val(free_aborts) is True)
+
+# a row that is still being drawn (item 312): checked again while it shows only a beginning
+def type_row(shown):
+    return [x.replace(P + " 1. Red", "  1. Red").replace("  4. Type something.",
+            P + " 4. " + (shown or "Type something.")) for x in ASK_EN]
+
+
+BOUND_ROW = g.classify_pane("\n".join(type_row("")) + "\n")
+
+
+def drawn(rows, wait=3.0):
+    """(accepted, reads) of still_free for "blue please" while the row shows `rows` in turn."""
+    seen = []
+
+    def read(_t):
+        seen.append(1)
+        return "\n".join(type_row(rows[min(len(seen), len(rows)) - 1])) + "\n", None
+    o.read_pane = read
+    try:
+        o.still_free({}, BOUND_ROW, ["blue ", "please"], {"confirm_wait": wait})
+    except o.Abort:
+        return False, len(seen)
+    return True, len(seen)
+
+
+t("free text drawn late: accepted once it is complete",
+  val(lambda: drawn(["", "blue", "blue please"])) == (True, 3))
+t("free text with other text: aborts at once",
+  val(lambda: drawn(["blue green", "blue please"])) == (False, 1))
+t("free text never complete: aborts after the wait", val(lambda: drawn(["blue"], 0.5)[0]) is False)
 
 # _same_visible box branch (item 169): with an input box only its rows must agree
 def boxed(row, footer):

@@ -79,7 +79,8 @@ Helper: `${CLAUDE_PLUGIN_ROOT}/scripts/credo-self-reload.py`
    installed yet (e.g. right after pushing a plugin release).
 3. For `/reload-plugins`, then `/reload-skills`: waits until the pane is idle and safe
    (two probes, pane ownership re-verified each time, same detection as self-compact),
-   types the command literally, runs the full check again expecting exactly that text and
+   types the command literally, runs the full check again expecting exactly that text (repeated
+   for up to 10 s while the text is still being drawn) and
    only then sends Enter (the wait, the check and the typing hold the pane typing lock shared
    with the other credo writers; a line left next to other text after Enter ends as
    `failed: left in field`). Then it polls the pane for the command's `Reloaded` result line

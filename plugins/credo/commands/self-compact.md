@@ -86,6 +86,11 @@ Helper: `${CLAUDE_PLUGIN_ROOT}/scripts/credo-self-compact.py`
 4. Runs the full check again (pane ownership, copy mode, busy, dialog / menu) with the expectation that the input field holds exactly that line. Only then does
    it send Enter. Otherwise (someone typed in the same instant, a dialog opened, ...) it
    sends NO Enter, logs the reason and pushes an ntfy note.
+   While the field is still empty or shows only the beginning of the line, Claude Code is still
+   drawing it (busy machine): the check is repeated for up to 10 s before it counts as failed.
+   After a stop the own line is taken back out. If that is not possible, the line is remembered,
+   and the next credo tool that types into this session removes it, only when the field holds
+   exactly that line.
    Steps 2 to 4 run under the pane typing lock (`scripts/credo_pane_lock.py`, shared with the
    reminder, self-reload, self-restart and owner-type): the safe check is repeated once the
    lock is held, so no other credo tool types into the same input field meanwhile.
