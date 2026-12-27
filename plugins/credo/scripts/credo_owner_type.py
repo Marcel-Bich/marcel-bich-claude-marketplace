@@ -1167,23 +1167,31 @@ def _free_now(state, text):
     return "" if norm_label(label) in ("type something", "type something.") else label
 
 
-def still_free(t, bound, typed):
+def still_free(t, bound, typed, tm):
     """Raises Abort unless the bound Ask box is still open, the highlight is on its Type something row
     and that row holds exactly what was typed so far. Checked before every piece and before the Enter.
-    The digest ignores the Type something text, so typing does not count as a change of the prompt."""
-    text, problem = read_pane(t)
-    if problem:
-        raise Abort(problem[1], typed)
-    state = guard.classify_pane(text)
-    ref = dialog_refusal(state)
-    if ref:
-        raise Abort(str(ref), typed)
-    if not same_prompt(bound, state):
-        raise Abort("the Ask box changed while typing", typed)
-    if state["ask"]["cursor"] != bound["ask"]["type_n"]:
-        raise Abort("the highlight left the Type something row while typing", typed)
-    if norm(_free_now(state, text)) != norm("".join(typed)):
-        raise Abort("the Ask box changed while typing", typed)
+    The digest ignores the Type something text, so typing does not count as a change of the prompt.
+    While the row shows only a beginning of the text it is still being drawn: checked again, up to the
+    confirm wait."""
+    own, end = "".join(typed), time.monotonic() + tm["confirm_wait"]
+    while True:
+        text, problem = read_pane(t)
+        if problem:
+            raise Abort(problem[1], typed)
+        state = guard.classify_pane(text)
+        ref = dialog_refusal(state)
+        if ref:
+            raise Abort(str(ref), typed)
+        if not same_prompt(bound, state):
+            raise Abort("the Ask box changed while typing", typed)
+        if state["ask"]["cursor"] != bound["ask"]["type_n"]:
+            raise Abort("the highlight left the Type something row while typing", typed)
+        now = _free_now(state, text)
+        if norm(now) == norm(own):
+            return
+        if not wake.drawing(now, own) or time.monotonic() >= end:
+            raise Abort("the Ask box changed while typing", typed)
+        time.sleep(0.2)
 
 
 def _answer_free(ctx, state, tm):
@@ -1206,14 +1214,14 @@ def _answer_free(ctx, state, tm):
     typed = []
     try:
         for piece in wake.type_chunks(text):
-            still_free(t, state, typed)
+            still_free(t, state, typed, tm)
             typed.append(piece)
             if not all(wake.send_keys(plan_of(t), arg, literal=True) for arg in literal_args(piece)):
                 typed.pop()
                 raise Abort("typing failed", typed)
             time.sleep(tm["type_pause"])
         time.sleep(tm["settle"])
-        still_free(t, state, typed)
+        still_free(t, state, typed, tm)
         if not send_one(t, ENTER):
             raise Abort("Enter could not be sent", typed)
     except Abort as exc:
