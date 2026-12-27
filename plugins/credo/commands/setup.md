@@ -350,9 +350,11 @@ project" comes first and is the recommended option.
 
 **Writing the answer.** "This project" goes into the `config` file in the `.credo/` directory
 that `"${CLAUDE_PLUGIN_ROOT}/scripts/credo-config.sh" resolve-project` prints. "All projects"
-goes there too (so this project counts as answered) and also into the file named by
-`credo-config.sh paths` (the `profile:` file when a non-default Claude Code profile is active,
-else the `global:` file; run `ensure-global` first when it does not exist). Read the file; if a top-level `efficiency:` block is present, set its `enabled:` line,
+goes there too (so this project counts as answered) and also into the global file (the
+`global:` line of `credo-config.sh paths`; run `credo-config.sh ensure-global` first when it is
+missing). When the `profile:` file of `paths` exists and sets `efficiency.enabled` itself, set
+it there as well, because the profile layer wins over the global one. Read each file; if a
+top-level `efficiency:` block is present, set its `enabled:` line (add the line when missing),
 otherwise append the block below. Keep every other line and never duplicate a top-level key:
 
 ```yaml
@@ -360,7 +362,8 @@ efficiency:
   enabled: true    # or false
 ```
 
-Verify that `credo-config.sh get efficiency.enabled` prints the chosen value. Tell the user in
+Verify that `credo-config.sh source efficiency.enabled` now prints `project:` and
+`credo-config.sh get efficiency.enabled` prints the chosen value. Tell the user in
 one line that a project value always wins over the global one, in both directions, and that a
 change reaches new subagents at once and the main agent at the next session start or compact.
 

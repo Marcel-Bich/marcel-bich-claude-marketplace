@@ -100,7 +100,7 @@ Each subagent tells you the next step:
 - Test-Agent -> bugs found? "spawn Debug-Agent" : success? continue
 - Debug-Agent -> "spawn Reviewer-Agent"
 - Reviewer-Agent -> "spawn Final-Test-Agent"
-- Final-Test-Agent -> runs ALL tests, then "Main Agent may bump/push"
+- Final-Test-Agent -> runs ALL tests (once per batch, see Rule 5), then "Main Agent may bump/push"
 
 ### Rule 5: Review Before Completion
 
@@ -110,7 +110,9 @@ After implementation:
 3. Run `/dogma:lint` if available
 4. If Hydra: merge worktrees
 5. Run ALL tests (final verification) - only at the release when DOGMA-PERMISSIONS §8eyz
-   ("run ALL tests only at release") is `[x]`; then a merge runs only the relevant tests
+   ("run ALL tests only at release") is `[x]`; then a merge runs only the relevant tests.
+   Once per batch on the merged state, not per task, and not again for an unchanged tree with
+   a recorded green run (credo `orchestration`, "When the full suite runs")
 6. Inform user with summary
 
 ## Available Agents

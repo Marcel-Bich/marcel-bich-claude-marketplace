@@ -100,7 +100,7 @@ The same question as the normal credo onboarding (`/credo:setup` Step 2d), reuse
 
 ## Step 4b: Efficiency guideline
 
-The same question as `/credo:setup` Step 2f, reused as it is (skip it when `credo-config.sh source efficiency.enabled` prints `project:`): should the agents get credo's short efficiency guideline in this project? "This project" is written into the local `.credo/config`, "all projects" into the global config. It only reaches the agents' context and writes nothing into the repo.
+The same question as `/credo:setup` Step 2f, reused as it is (skip it when `credo-config.sh source efficiency.enabled` prints `project:`): should the agents get credo's short efficiency guideline in this project? "This project" is written into the local `.credo/config`, "all projects" into the global config as well, as Step 2f describes. It only reaches the agents' context and writes nothing into the repo.
 
 ## Step 5: dogma (only when wanted)
 

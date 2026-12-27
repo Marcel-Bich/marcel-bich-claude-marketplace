@@ -3,7 +3,7 @@
 # (SessionStart) and subagents (SubagentStart), on by default, switched off globally or per
 # project, and the project value wins in both directions. Everything lives in a temp dir.
 set -u
-unset BASH_ENV ENV CREDO_SESSION_ID CREDO_DIR CREDO_PROFILE CREDO_TASK_BACKEND CREDO_SESSION_PROJECTS_DIR
+unset BASH_ENV ENV CREDO_SESSION_ID CREDO_DIR CREDO_PROFILE CREDO_TASK_BACKEND CREDO_SESSION_PROJECTS_DIR CLAUDE_PLUGIN_ROOT
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PLUGIN="$(cd "$HERE/.." && pwd)"
@@ -60,9 +60,40 @@ layers "" false; check "project off" "off/off" "$(state)"
 layers false true; check "global off, project on" "on/on" "$(state)"
 layers true false; check "global on, project off" "off/off" "$(state)"
 for v in off no 0 False '"false"'; do layers "$v" ""; check "value $v switches it off" "off/off" "$(state)"; done
+layers true ""; printf 'efficiency: false\n' > "$CREDO_PROJECT"; check "short form switches it off" "off/off" "$(state)"
 layers maybe ""; check "unknown value keeps the default" "on/on" "$(state)"
 printf 'efficiency: [\n' > "$CREDO_GLOBAL"; check "unreadable config keeps the default" "on/on" "$(state)"
+export CREDO_PROFILE="$TMP/profile"
+printf 'efficiency:\n  enabled: false\n' > "$CREDO_PROFILE"
+layers true ""; check "profile off beats global on" "off/off" "$(state)"
+layers "" true; check "project on beats profile off" "on/on" "$(state)"
+unset CREDO_PROFILE
 layers "" ""
+
+# --- which project counts: subdirectory, linked worktree, session pin ------------------
+unset CREDO_PROJECT
+export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_SYSTEM=/dev/null # no user git hooks in here
+REPO="$TMP/repo"
+mkdir -p "$REPO/sub" "$REPO/.credo" "$TMP/other" "$TMP/pins"
+git init -q "$REPO"
+printf '.credo/\n' >> "$REPO/.git/info/exclude"
+git -C "$REPO" -c user.name=alice -c user.email=alice@example.com commit -q --allow-empty -m init
+git -C "$REPO" worktree add -q -b wt "$TMP/wt" 2>/dev/null
+printf 'efficiency:\n  enabled: false\n' > "$REPO/.credo/config"
+cd "$REPO/sub" || exit 1; check "project off, started in a subdirectory" "off/off" "$(state)"
+cd "$TMP/wt" || exit 1; check "project off, linked worktree without its own .credo" "off/off" "$(state)"
+mkdir -p "$TMP/wt/.credo"; printf 'efficiency:\n  enabled: true\n' > "$TMP/wt/.credo/config"
+check "a config in the worktree itself wins" "on/on" "$(state)"
+rm -f "$TMP/wt/.credo/config"
+cd "$TMP/other" || exit 1; check "another directory is not affected" "on/on" "$(state)"
+export CREDO_SESSION_PROJECTS_DIR="$TMP/pins"
+printf '%s\n' "$REPO" > "$TMP/pins/s-1"; check "session pinned to a project that is off" "off/off" "$(state)"
+printf '%s\n' "$TMP/other" > "$TMP/pins/s-1"
+cd "$REPO" || exit 1; check "session pinned away from a project that is off" "on/on" "$(state)"
+cd "$TMP/wt" || exit 1; check "the pin also wins in a linked worktree" "on/on" "$(state)"
+unset CREDO_SESSION_PROJECTS_DIR
+export CREDO_PROJECT="$TMP/proj/.credo/config"
+cd "$TMP/proj" || exit 1
 
 # --- content: the eight points, the owner's correction, the mandatory steps ------------
 T="$(ctx SessionStart '{}')"
@@ -70,6 +101,7 @@ for n in 1 2 3 4 5 6 7 8; do has "point $n" "
 $n. " "$T"; done
 has "smaller pieces are no optimisation" "Cutting a task into smaller pieces is no optimisation." "$T"
 has "mandatory steps stay" "Tests, audits, verify and the done gate stay mandatory." "$T"
+has "reuse never replaces a mandatory check" "Reuse never replaces a check you are told to do yourself" "$T"
 has "a bare passed is no evidence" 'a bare "passed" is no evidence' "$T"
 has "delegation limit" "give the brief a limit for each expensive step" "$T"
 check "short enough to arrive whole (< 2000 characters)" yes "$([ "${#T}" -lt 2000 ] && echo yes || echo "no: ${#T}")"

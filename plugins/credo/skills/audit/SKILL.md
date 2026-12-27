@@ -104,7 +104,8 @@ in neither tier. Running tests is a read-only check and does not break the audit
 constraints.
 
 **Existing evidence.** The audit stays independent, but it does not produce everything again.
-It runs the relevant tests once itself. Expensive evidence (long full runs, long measurements,
+It runs the relevant tests once itself (the core test folder where "Tests" above asks for it),
+also when the builder recorded a green run. Other expensive evidence (long full runs, long measurements,
 renders) is accepted when command, output and the exact state (git tree or commit) are on record
 and that state is the audited one; check it by a sample that would expose a wrong result, and
 produce it again only when the sample differs, the record is incomplete or the state changed. A
