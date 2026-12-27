@@ -557,11 +557,12 @@ def _submit_burst(pane, text, ctx):
         raise StepFailed("failed: left in field", "the burst did not show in the input field "
                          "within %gs, no Enter sent; it may still show up there"
                          % pane.tim["confirm_wait"])
-    kind, content = field_of(guard.capture(plan["pane"], plan.get("socket")))
-    if kind != "input" or not norm(content):
+    # one capture for both: the snapshot is exactly what it proves to be the own burst
+    cap = guard.capture(plan["pane"], plan.get("socket"))
+    if burst_state(cap, text)[0] != "own":
         raise StepFailed("failed: left in field", "the input field changed right before "
                          "Enter, no Enter sent")
-    ctx["snap"] = snap = norm(content)
+    ctx["snap"] = snap = norm(field_of(cap)[1])
     for i, wait in enumerate(waits):
         unfit = _pane_unfit(pane)
         if unfit:
@@ -639,10 +640,10 @@ def _send_whole(pane, text):
     except Cancelled:
         try:
             if (not ctx["removing"] and not _pane_unfit(pane) and
-                    _field_state(pane, text, ctx["snap"])[0] == "own" and
-                    send_keys(plan, "Enter")):
-                ctx["entered"] = True
-                log("stopped after the burst: Enter sent once")
+                    _field_state(pane, text, ctx["snap"])[0] == "own"):
+                ctx["entered"] = True  # before the call, as in _submit_burst
+                if send_keys(plan, "Enter"):
+                    log("stopped after the burst: Enter sent once")
         except Exception:
             pass
         raise

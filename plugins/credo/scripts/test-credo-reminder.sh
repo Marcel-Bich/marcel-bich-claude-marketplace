@@ -728,7 +728,7 @@ R = "─" * 60
 
 class F:
     field, typed, submits, removed, bad = "", [], 0, 0, False
-    ntfys, entered = [], []
+    ntfys, entered, grown = [], [], False
 
 
 def stop(after=0.0):
@@ -753,7 +753,7 @@ def send_keys(plan, keys, literal=False):
     F.entered.append(time.monotonic())
     if unwritable and len(F.entered) == 3:
         stop(0.5)
-    swallowed = case in ("stopsettle", "stopntfy", "behind")
+    swallowed = case in ("stopsettle", "stopntfy", "behind", "between")
     if not swallowed:
         F.submits += 1
         F.field = ""
@@ -786,8 +786,17 @@ def ntfy(title, *a, **k):
 
 
 wk.send_keys, wk.send_key_list, csr.ntfy = send_keys, send_key_list, ntfy
-guard.capture = lambda pane, sock=None: "\n".join(
-    ["● Done.", "", R, "❯ " + F.field, R, "  ? for shortcuts", ""])
+
+
+def capture(pane, sock=None):
+    shown = "\n".join(["● Done.", "", R, "❯ " + F.field, R, "  ? for shortcuts", ""])
+    if case == "between" and F.typed and not F.grown:  # the owner types right after this one
+        F.grown = True
+        F.field += " my own words"
+    return shown
+
+
+guard.capture = capture
 guard.pane_info = lambda pane, sock=None: {"pane": pane, "pid": 1, "in_mode": False, "dead": False}
 csr.session_owner_check = lambda plan: (
     lambda *a: "tmux pane not found" if F.bad else None)
@@ -816,7 +825,7 @@ if unwritable:
             os.chmod(path + ".lock", 0o400)
         return out
     r.update_state = update_state
-if case == "stopsubmit":  # stopped between the burst and the first Enter
+if case in ("stopsubmit", "stophang"):  # stopped between the burst and the first Enter
     submit = wk._submit_burst
     wk._submit_burst = lambda *a: os.kill(os.getpid(), signal.SIGTERM) or submit(*a)
 stop(30.0 if unwritable else 8.0)
@@ -838,7 +847,7 @@ if unwritable:
 print(got)
 PYEOF
 MPIDS=""
-for c in ownerpaste plain outage stopsettle stopntfy stopsubmit typednew behind readonly nolock; do
+for c in ownerpaste plain outage stopsettle stopntfy stopsubmit stophang typednew behind between readonly nolock; do
     "$PY" "$TMP/model.py" "$c" "$HELPER" "$TMP" >"$TMP/model-$c.out" 2>"$TMP/model-$c.log" &
     MPIDS="$MPIDS $!"
 done
@@ -859,6 +868,10 @@ model "stopped during the ntfy: no second one" stopntfy \
     "typed=1 submits=0 removed=0 ntfys=1 field='[Pasted text #1 +11 lines] please check' moved=True notice=False"
 model "stopped right after the burst: Enter sent, no ntfy, not due again" stopsubmit \
     "typed=1 submits=1 removed=0 ntfys=0 field='' moved=True notice=True"
+model "stopped right after the burst, Enter arrived but its call timed out: no ntfy" stophang \
+    "typed=1 submits=1 removed=0 ntfys=0 field='' moved=True notice=True"
+model "the owner typed between two captures before Enter: no Enter, nothing removed, ntfy" between \
+    "typed=1 submits=0 removed=0 ntfys=1 field='[Pasted text #1 +11 lines] my own words' moved=True notice=False"
 model "submitted, then the owner typed: no ntfy, the notice counts as sent" typednew \
     "typed=1 submits=1 removed=0 ntfys=0 field='please check the tests' moved=True notice=True"
 model "not submitted, the owner typed behind it: ntfy" behind \
