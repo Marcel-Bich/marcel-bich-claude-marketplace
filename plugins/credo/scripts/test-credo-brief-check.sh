@@ -21,6 +21,7 @@ export CREDO_PROFILE=""
 export CREDO_PROJECT="$TMP/none/.credo/config"
 export CREDO_AGENT_SPAWN_CHECK=1
 export CREDO_PRESET_GUARD_TODAY=2030-06-15
+export CREDO_PRESET_GUARD_BUDGET=120  # on a busy machine the 8 s budget can run out and the guard fails open
 export CREDO_PRESET_GUARD_LOG="$TMP/guard.log"
 mkdir -p "$TMP/global" "$TMP/none/.credo" "$TMP/p/.credo"
 : > "$CREDO_PROJECT"

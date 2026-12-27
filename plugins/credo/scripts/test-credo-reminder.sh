@@ -679,7 +679,8 @@ cp "$TMP/above_idle.txt" "$FAKE_ABOVE"
 S0="$(n_submits)"
 wait_for 60 subs_gt "$S0"; ok "failed queries: reminders go on afterwards" "$?"
 check "failed queries: still the same worker" "$F_W" "$(worker_pid_of "$CFG/credo/reminder-$SID_F.json")"
-ok "failed queries: logged" "$(grep -q "pane check failed, trying again" "$F_LOG" && echo 0 || echo 1)"
+# the failed calls may hit the wait inside an attempt instead of the check between two attempts
+ok "failed queries: logged" "$(grep -qE "pane check failed, trying again|reminder interrupted: tmux pane .* not found" "$F_LOG" && echo 0 || echo 1)"
 stop_worker "$SID_F"
 export CREDO_REMINDER_OWNER_GRACE=1
 hook start "$SID_F" resume

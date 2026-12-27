@@ -28,6 +28,9 @@ export CREDO_PROFILE=""
 export CREDO_PROJECT="$TMP/project/.credo/config"
 export CREDO_AGENT_SPAWN_CHECK=1
 export CREDO_PRESET_GUARD_TODAY=2030-06-15
+# on a busy machine the 8 s budget can run out, and the guard then fails open; the budget itself
+# has its own test below
+export CREDO_PRESET_GUARD_BUDGET=120
 export CREDO_PRESET_GUARD_LOG="$TMP/guard.log"
 mkdir -p "$TMP/project/.credo" "$TMP/q/.credo" "$TMP/s/.credo" "$TMP/b/.credo" "$TMP/c/.credo" "$TMP/w/.credo"
 # The guard is tested against fixed ladders, so a new value in a built-in preset never
