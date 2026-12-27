@@ -709,6 +709,163 @@ wait_for 60 pid_gone "$F_W"; ok "lasting failure: the worker stops after the gra
 unset CREDO_REMINDER_OWNER_GRACE
 rm -f "$FAKE_INFO_FAIL"; : > "$FAKE_BUF"; rm -f "$FAKE_PASTE"
 
+# --- interrupted after typing (item 309, audit 2): the real worker loop against a modelled input
+# field, one process per case, so that timeouts and a SIGTERM hit an exact step --------------
+cat > "$TMP/model.py" <<'PYEOF'
+import importlib.util, json, os, signal, subprocess, sys, threading, time
+case, script, tmp = sys.argv[1:4]
+os.environ.update(CREDO_REMINDER_POLL="0.1", CREDO_REMINDER_RECHECK="0.05",
+                  CREDO_REMINDER_KEY_PAUSE="0.2", CREDO_REMINDER_CONFIRM_WAIT="0.5",
+                  CREDO_REMINDER_OWNER_GRACE="1.5" if case == "outage" else "60")
+s = importlib.util.spec_from_file_location("r", script)
+r = importlib.util.module_from_spec(s); s.loader.exec_module(r)
+wk, guard, csr = r.wk, r.guard, r.csr
+unwritable = case in ("readonly", "nolock")
+OWN, PASTE = "[Pasted text #1 +11 lines]", "[Pasted text #7 +40 lines]"
+SHORT = "[credo-reminder] Check the rules now"
+R = "─" * 60
+
+
+class F:
+    field, typed, submits, removed, bad = "", [], 0, 0, False
+    ntfys, entered = [], []
+
+
+def stop(after=0.0):
+    threading.Timer(after, os.kill, (os.getpid(), signal.SIGTERM)).start()
+
+
+def hang():
+    raise subprocess.TimeoutExpired("tmux", 10)
+
+
+def send_keys(plan, keys, literal=False):
+    if literal:
+        F.typed.append(keys)
+        if case == "ownerpaste":      # the burst never arrives, the owner pastes
+            F.field = PASTE
+            hang()
+        F.field = OWN
+        if case == "plain":           # arrives as plain text, but the call times out
+            F.field = SHORT
+            hang()
+        return True
+    F.entered.append(time.monotonic())
+    if unwritable and len(F.entered) == 3:
+        stop(0.5)
+    swallowed = case in ("stopsettle", "stopntfy", "behind")
+    if not swallowed:
+        F.submits += 1
+        F.field = ""
+    F.bad = case in ("outage", "stopsettle")
+    if case == "stopsettle":
+        stop(0.5)
+    if case == "typednew":
+        F.field = "please check the tests"
+    if case in ("behind", "stopntfy"):
+        F.field = OWN + " please check"
+    if case not in ("stopsubmit", "readonly", "nolock"):
+        hang()
+    return True
+
+
+def send_key_list(plan, keys):
+    n = keys.count("BSpace")
+    F.removed += n
+    if n:
+        F.field = "" if F.field.startswith("[Pasted") else F.field[:-n]
+    return True
+
+
+def ntfy(title, *a, **k):
+    F.bad = False  # case outage: the pane check recovers right after the grace time
+    if case == "stopntfy":
+        os.kill(os.getpid(), signal.SIGTERM)
+        time.sleep(0.2)
+    F.ntfys.append(title)
+
+
+wk.send_keys, wk.send_key_list, csr.ntfy = send_keys, send_key_list, ntfy
+guard.capture = lambda pane, sock=None: "\n".join(
+    ["● Done.", "", R, "❯ " + F.field, R, "  ? for shortcuts", ""])
+guard.pane_info = lambda pane, sock=None: {"pane": pane, "pid": 1, "in_mode": False, "dead": False}
+csr.session_owner_check = lambda plan: (
+    lambda *a: "tmux pane not found" if F.bad else None)
+csr.alive = lambda *a: True
+r.current_mode, r.autonomy_paused = lambda plan: "autonomous", lambda plan: False
+r.temp_dirs_note = lambda sid: ""
+text = SHORT if case == "plain" else r.reminder_prompt("")
+r.settings = lambda sid, cwd: (
+    {"autonomous": {"turns": None, "minutes": 0.02 if unwritable else 30}}, text)
+d = os.path.join(tmp, "model-" + case)
+os.mkdir(d)
+state, plan = os.path.join(d, "state.json"), os.path.join(d, "plan.json")
+begin = time.time()
+json.dump({"turns": 10, "armed": True, "last_reminder": begin - 7200, "last_reminder_turn": 10,
+           "notice_sent": case == "plain"}, open(state, "w"))
+json.dump({"session_id": "s", "pane": "%5", "socket": os.path.join(d, "sock"), "cwd": d,
+           "state": state, "config_dir": d, "config_explicit": True, "target_pid": 1,
+           "target_start": "1"}, open(plan, "w"))
+if unwritable:
+    real = r.update_state
+
+    def update_state(path, *a, **k):  # the first write is the start of the worker
+        out = real(path, *a, **k)
+        os.chmod(d, 0o500)
+        if case == "nolock":
+            os.chmod(path + ".lock", 0o400)
+        return out
+    r.update_state = update_state
+if case == "stopsubmit":  # stopped between the burst and the first Enter
+    submit = wk._submit_burst
+    wk._submit_burst = lambda *a: os.kill(os.getpid(), signal.SIGTERM) or submit(*a)
+stop(30.0 if unwritable else 8.0)
+try:
+    r.worker(plan)
+except OSError:
+    if not unwritable:  # the final status cannot be written either
+        raise
+finally:
+    os.chmod(d, 0o700)
+st = json.load(open(state))
+got = "typed=%d submits=%d removed=%d ntfys=%d field=%r moved=%s notice=%s" % (
+    len(F.typed), F.submits, F.removed, len(F.ntfys), F.field,
+    st["last_reminder"] > begin - 1, bool(st.get("notice_sent")))
+if unwritable:
+    gaps = [b - a for a, b in zip(F.entered, F.entered[1:])]
+    got = "interval=%s notices=%d" % (len(gaps) >= 2 and min(gaps) >= 1.2,
+                                      sum(t.endswith(r.NOTICE) for t in F.typed))
+print(got)
+PYEOF
+MPIDS=""
+for c in ownerpaste plain outage stopsettle stopntfy stopsubmit typednew behind readonly nolock; do
+    "$PY" "$TMP/model.py" "$c" "$HELPER" "$TMP" >"$TMP/model-$c.out" 2>"$TMP/model-$c.log" &
+    MPIDS="$MPIDS $!"
+done
+# shellcheck disable=SC2086  # a list of pids
+wait $MPIDS
+model() { # name case expected
+    check "$1" "$3" "$(cat "$TMP/model-$2.out")"
+}
+model "burst never arrived, the owner pasted: the paste is not removed, ntfy" ownerpaste \
+    "typed=1 submits=0 removed=0 ntfys=1 field='[Pasted text #7 +40 lines]' moved=True notice=False"
+model "burst timed out but shows as plain text: removed" plain \
+    "typed=1 submits=0 removed=36 ntfys=0 field='' moved=True notice=True"
+model "Enter arrived, pane check fails longer than the grace time: sent once, one ntfy" outage \
+    "typed=1 submits=1 removed=0 ntfys=1 field='' moved=True notice=False"
+model "stopped while it settles: one ntfy, not due again" stopsettle \
+    "typed=1 submits=0 removed=0 ntfys=1 field='[Pasted text #1 +11 lines]' moved=True notice=False"
+model "stopped during the ntfy: no second one" stopntfy \
+    "typed=1 submits=0 removed=0 ntfys=1 field='[Pasted text #1 +11 lines] please check' moved=True notice=False"
+model "stopped right after the burst: Enter sent, no ntfy, not due again" stopsubmit \
+    "typed=1 submits=1 removed=0 ntfys=0 field='' moved=True notice=True"
+model "submitted, then the owner typed: no ntfy, the notice counts as sent" typednew \
+    "typed=1 submits=1 removed=0 ntfys=0 field='please check the tests' moved=True notice=True"
+model "not submitted, the owner typed behind it: ntfy" behind \
+    "typed=1 submits=0 removed=0 ntfys=1 field='[Pasted text #1 +11 lines] please check' moved=True notice=False"
+model "state file not writable: the interval is kept, one notice" readonly "interval=True notices=1"
+model "state lock not writable: the interval is kept, one notice" nolock "interval=True notices=1"
+
 # --- first-time notice: only the first sent reminder of a session carries the notice -----
 SID_N="aaaaaaaa-1111-2222-3333-nnnnnnnnnnnn"
 cfg "reminder:\n  autonomous: {minutes: 0.02}\n"

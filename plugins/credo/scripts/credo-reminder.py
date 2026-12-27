@@ -45,8 +45,9 @@ Submitted means the field is empty again; Enter is re-sent up to 3 times while t
 still shows exactly its content from right before the first Enter, then the own burst is
 removed (WARNING in the log). A burst that may be left in the field (dialog, copy mode, not
 shown in time, not removable) is reported by ntfy. The reference point (last reminder time and turn)
-moves to every attempt. A reminder that could not be sent safely is skipped and counts as
-sent. It stops when no mode is configured any more and when the Claude process of its session
+moves to every attempt, also when the worker is stopped after typing, and is kept in memory
+while the state file cannot be written. A reminder that could not be sent safely is skipped
+and counts as sent. The worker stops when no mode is configured any more and when the Claude process of its session
 is gone. Any other failed pane check (a tmux call that failed or timed out on a busy machine,
 a pane that is not the session's) types nothing and is tried again; the worker stops only when
 the check keeps failing for OWNER_GRACE seconds. Background work never blocks it.
@@ -539,8 +540,18 @@ def ntfy(title, body, plan):
              override_var="CREDO_REMINDER_NTFY_URL", logger=log)
 
 
+def worker_state(plan):
+    """The state file; while it could not be written (disk full, read-only) with the newer
+    reference point this worker keeps in memory, so a reminder still waits its interval."""
+    st, moved = read_state(plan["state"]), plan.get("moved")
+    if moved and st.get("last_reminder") is not None and \
+            st["last_reminder"] < moved["last_reminder"]:
+        st.update(moved)
+    return st
+
+
 def due_now(plan, trig):
-    st = read_state(plan["state"])
+    st = worker_state(plan)
     return trigger_due(trig, int(st.get("turns", 0)), int(st.get("last_reminder_turn", 0)),
                        time.time(), st.get("last_reminder"))
 
@@ -562,13 +573,58 @@ def left_in_input(plan):
          "it." % plan["pane"], plan)
 
 
+def settled(pane, plan, status, sent, left):
+    """The end of one try: the reference point (time and turn) moves to now, in memory and in
+    the state file, and the owner is told when the burst may still be in the field. A stop
+    waits until this is done, so it neither cuts the ntfy off nor causes a second one."""
+    old = signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+    try:
+        moved = {"last_reminder": time.time(),
+                 "last_reminder_turn": int(read_state(plan["state"]).get("turns", 0))}
+        if sent:
+            moved["last_sent"] = now_iso()
+            if pane.burst and pane.burst["text"].endswith(NOTICE):
+                moved["notice_sent"] = True
+        # kept across tries: the file may still lack an earlier notice_sent
+        plan["moved"] = dict(plan.get("moved") or {}, **moved)
+
+        def reference(st):
+            st.update(plan["moved"])
+            st["last_reminder_turn"] = int(st.get("turns", 0))
+        try:
+            update_state(plan["state"], reference, status=status)
+        except OSError as exc:
+            log("state file not written: %s" % exc)
+        if left:
+            left_in_input(plan)
+        pane.burst = None
+    finally:
+        signal.pthread_sigmask(signal.SIG_SETMASK, old)
+
+
 def attempt(pane, plan, text, mode, trig):
+    """One try (_attempt). A worker stopped after the burst was typed moves the reference point
+    too (its successor must not send the reminder again) and tells the owner, unless the field
+    proves that the burst is gone."""
+    pane.burst = None
+    try:
+        _attempt(pane, plan, text, mode, trig)
+    except wk.Cancelled:
+        if pane.burst is not None:
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)  # already stopping
+            gone = wk.burst_gone(pane)
+            settled(pane, plan, "stopped: terminated",
+                    gone and pane.burst["entered"] and not pane.burst["removing"],
+                    not gone and not session_gone(plan))
+        raise
+
+
+def _attempt(pane, plan, text, mode, trig):
     """One reminder, when the trigger is still due and the credo mode is unchanged. The pane
     must be idle with no dialog open (a busy turn or a dialog is waited for). A field that
     holds text is skipped at once: it is neither waited for nor touched. Afterwards the
     reference point (time and turn) moves to now, also for a skipped try."""
-    status, sent, notice, left = "waiting", True, False, False
-    pane.burst = None
+    status, sent, left = "waiting", True, False
     big_dirs = temp_dirs_note(plan.get("session_id") or "")
     try:
         # the pane typing lock (shared with self-compact, self-reload, self-restart and
@@ -577,7 +633,7 @@ def attempt(pane, plan, text, mode, trig):
             if current_mode(plan) != mode or not due_now(plan, trig):
                 return
             # the first reminder that is actually sent in a session also names the switch
-            notice = not read_state(plan["state"]).get("notice_sent")
+            notice = not worker_state(plan).get("notice_sent")
             wk.send_whole(pane, " ".join(x for x in (text, big_dirs, NOTICE if notice else "") if x))
         log("reminder sent")
     except wk.Woken:
@@ -598,27 +654,16 @@ def attempt(pane, plan, text, mode, trig):
             pane.owner_fail.clear()
             try:
                 wait_for_owner(pane)
-            except wk.StepFailed:
-                if not session_gone(plan):
-                    left_in_input(plan)
-                raise
-            result = wk.settle_burst(pane)
+                result = wk.settle_burst(pane)
+            except (wk.StepFailed, OSError, subprocess.SubprocessError):
+                # the check never passed again: counted as a try all the same, the worker
+                # loop decides whether it goes on
+                result = "session gone" if session_gone(plan) else "left"
             log("interrupted reminder: %s" % result)
             left, sent = result == "left", result == "submitted"
             if not sent:
                 status = "skipped: %s" % detail
-        if left:
-            left_in_input(plan)
-    now = time.time()
-
-    def reference(st):
-        st["last_reminder"] = now
-        st["last_reminder_turn"] = int(st.get("turns", 0))
-        if sent:
-            st["last_sent"] = now_iso()
-            if notice:
-                st["notice_sent"] = True
-    update_state(plan["state"], reference, status=status)
+    settled(pane, plan, status, sent, left)
 
 
 def session_gone(plan):

@@ -403,6 +403,8 @@ OWN_MIN_CHARS = 20
 ENTER_RESENDS = 3
 SUBMIT_WAIT_SHARES = (0.1, 0.2, 0.3, 0.4)
 STATE_POLL = 0.2
+# burst_gone: shorter than the 5 s a stopped worker gets before its successor starts.
+GONE_WAIT = 3.0
 # Plain text is removed in chunks of this many BSpace, the field is captured between chunks.
 REMOVE_CHUNK = 200
 
@@ -567,6 +569,7 @@ def _submit_burst(pane, text, ctx):
                              else "failed: left in field",
                              "no further Enter (%s); the reminder may still be in the input "
                              "field" % unfit)
+        ctx["entered"] = True  # before the call: one that times out may have arrived
         if not send_keys(plan, "Enter"):
             raise StepFailed("failed: send-keys Enter", "Enter after the reminder failed")
         log("Enter sent after the reminder burst" if not i else
@@ -624,7 +627,7 @@ def _send_whole(pane, text):
     if state != "empty":
         raise StepFailed("failed: not idle", "the input field is not clearly empty and free "
                          "(%s), nothing typed" % why)
-    ctx = {"snap": None, "removing": False, "text": text}
+    ctx = {"snap": None, "entered": False, "removing": False, "text": text}
     pane.burst = ctx  # before the call: one that times out may have typed all the same
     if not send_keys(plan, text, literal=True):
         pane.burst = None
@@ -638,29 +641,66 @@ def _send_whole(pane, text):
             if (not ctx["removing"] and not _pane_unfit(pane) and
                     _field_state(pane, text, ctx["snap"])[0] == "own" and
                     send_keys(plan, "Enter")):
+                ctx["entered"] = True
                 log("stopped after the burst: Enter sent once")
         except Exception:
             pass
         raise
 
 
+def _burst_left_field(cap, ctx):
+    """True when the capture proves that a burst which showed in the field is no longer in it:
+    the field is empty, or, after Enter on a paste placeholder, it is one row (so nothing is
+    scrolled out of view) without any placeholder: the owner typed something new."""
+    kind, content = field_of(cap)
+    if kind != "input" or (ctx["snap"] is None and not ctx["entered"]):
+        return False
+    if not norm(content):
+        return True
+    top, bottom = guard.find_input_box(cap.split("\n"))
+    return (ctx["entered"] and (ctx["snap"] or "").startswith("[Pastedtext#") and
+            bottom - top == 2 and "[Pasted" not in content)
+
+
+def burst_gone(pane):
+    """For a worker that was stopped after the burst: True when the field proves within
+    GONE_WAIT seconds that the burst is no longer in it. Sends no key."""
+    end = time.time() + GONE_WAIT
+    try:
+        while True:
+            cap = guard.capture(pane.plan["pane"], pane.plan.get("socket"))
+            if not _pane_unfit(pane) and _burst_left_field(cap, pane.burst):
+                return True
+            if time.time() >= end:
+                return False
+            time.sleep(STATE_POLL)
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def settle_burst(pane):
     """What became of pane.burst after a failed tmux call interrupted send_whole. No Enter is
-    sent: it may have arrived already. "submitted": the field showed the burst before and is
-    empty now; "removed": the own burst was still there and is taken out again; "left":
-    anything else, the text may still be in the field."""
+    sent: it may have arrived already. "submitted": the field showed the burst before and no
+    longer does (_burst_left_field); "removed": the own burst was still there and is taken out
+    again; "left": anything else, the text may still be in the field. Without a snapshot a
+    paste placeholder is never removed: the burst may not have arrived, and the owner may have
+    pasted into the empty field meanwhile."""
     ctx = pane.burst
     try:
         with _pane_locked(pane):
             text, snap = ctx["text"], ctx["snap"]
             state = _poll_state(pane, text, pane.tim["confirm_wait"], ("own", "foreign")
                                 if snap is None else ("empty", "foreign"), snap)[0]
-            if state == "empty" and snap is not None and not ctx["removing"]:
+            cap = guard.capture(pane.plan["pane"], pane.plan.get("socket"))
+            if not ctx["removing"] and _burst_left_field(cap, ctx):
                 return "submitted"
             if state == "own" and not ctx["removing"]:
                 if snap is None:
-                    snap = norm(field_of(guard.capture(pane.plan["pane"],
-                                                       pane.plan.get("socket")))[1])
+                    # one capture for both: what it proves is what may be removed
+                    content = field_of(cap)[1]
+                    if burst_state(cap, text)[0] != "own" or PLACEHOLDER_ONE_RE.match(content):
+                        return "left"
+                    ctx["snap"] = snap = norm(content)
                 if _remove_own(pane, text, snap, ctx):
                     return "removed"
     except (StepFailed, OSError, subprocess.SubprocessError):
