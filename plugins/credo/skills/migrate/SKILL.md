@@ -119,6 +119,10 @@ item cutting, and the self-audit) to subagents per the `orchestration` skill, an
   existing `release:` block, else append the block; keep every other line intact, never
   duplicate a top-level key). Fully autonomous migration never asks this and keeps the
   default `false`.
+- **Efficiency guideline (ask once).** Skip when `credo-config.sh source efficiency.enabled`
+  prints `project:`. Otherwise ask in the same round, with the options and writing rules of
+  `/credo:setup` Step 2f (on or off, for this project or for all projects). Fully autonomous
+  migration never asks this; the default stays on.
 
 ## 4. Working folder (recommended)
 

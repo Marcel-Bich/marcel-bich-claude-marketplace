@@ -121,6 +121,13 @@ release of a batch and follow it.
 - In both cases builders and per-item audits run only the relevant/changed tests (dogma
   `relevant` stage, else the changed tests).
 
+- A green full run counts for exactly the tree it ran on (`git rev-parse HEAD^{tree}`, clean
+  working tree) and the command used. Note both with the result. The same tree is not tested
+  again for the merge, the release or the push. After a later change run the tests it touches;
+  a changed version number or assembled changelog needs only the checks that read those files.
+  A new full run is due when code changed after the last one, when the last one was red, or when
+  its command or output is not on record.
+
 ### Full check only in the main agent
 
 - A builder or reviewer never runs the project's full suite or full check (dogma stage
@@ -154,6 +161,9 @@ the security block):
 - Every new CLI command or flag gets its GUI counterpart in the same item, and vice versa,
   where the project has both.
 - Tick only fully met DoD points, never with a caveat.
+- A limit for every expensive step (long build, long test, measurement, render, download): how
+  often it may run and when, for example "full build at most once, at the end". Name existing
+  results the agent can reuse (path, tree or commit, command).
 - Do only what the item says. Never add the optional item sections (Abstract, Current state,
   Risks and trade-offs) on your own; at most report a strong need (a risk, a manual step
   after deploy) in the final report. The main agent decides per item which of them make

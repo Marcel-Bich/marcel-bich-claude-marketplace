@@ -282,6 +282,15 @@ release:
   fallback_fragments: 15
   fallback_days: 7
 
+# --- efficiency guideline (hooks/credo-efficiency.sh) --------------------------
+# true (default): every main agent (each session start, also after a compact) and every
+# subagent gets a short guideline: same task, same quality, much less time, above all
+# nothing built, tested or audited twice without a reason. It never relaxes tests, audits
+# or the done gate. false: nobody gets the text. Set it globally or per project; the
+# project value wins in both directions. /credo:setup asks once per project.
+efficiency:
+  enabled: true
+
 # --- ask behaviour (credo session-active, session-passive, requirements-verbatim) ---
 # false (default): questions are asked as the workflow needs them.
 # true (opt-in, costs search tokens): before every question the agent first searches

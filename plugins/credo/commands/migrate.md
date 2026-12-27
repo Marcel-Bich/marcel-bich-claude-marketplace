@@ -39,3 +39,6 @@ user) tidy the originals.
    "Release finished changes automatically?" (Yes writes `release.auto: true`, No writes the
    default `false` into the project `.credo/config`), as the skill describes. Skip it when the project config already
    sets `release.auto`; an autonomous migration never asks and keeps `false`.
+   Ask there as well whether the agents should get the efficiency guideline in this project
+   (`efficiency.enabled`, default on), with the text and the writing rules of `/credo:setup`
+   Step 2f. Skip it when the project config already sets it; an autonomous migration never asks.

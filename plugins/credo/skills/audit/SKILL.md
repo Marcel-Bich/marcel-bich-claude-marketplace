@@ -103,6 +103,14 @@ per release bundle when DOGMA-PERMISSIONS sets `§8eyz` "run ALL tests only at r
 in neither tier. Running tests is a read-only check and does not break the audit's hard
 constraints.
 
+**Existing evidence.** The audit stays independent, but it does not produce everything again.
+It runs the relevant tests once itself. Expensive evidence (long full runs, long measurements,
+renders) is accepted when command, output and the exact state (git tree or commit) are on record
+and that state is the audited one; check it by a sample that would expose a wrong result, and
+produce it again only when the sample differs, the record is incomplete or the state changed. A
+bare "passed" is no evidence. A re-audit after a fix round checks the findings, the fix and what
+the fix touches; untouched parts keep their verdict from the audit before.
+
 **Batching.** A bundle (2-3 small related items built in one worktree, credo
 `orchestration`) gets ONE audit; bundle only `lean`-eligible items. Several finished
 `lean` items from the same period may also go to ONE audit subagent. Each item still gets its own verdict and its own report section (one report per
@@ -136,7 +144,8 @@ For the item under review, gather the ground truth first (read, do not guess):
   algorithm, a detection, or a quality or numeric outcome must name a data set and a target
   value in its DoD and record the measured value. Target missed: **BLOCKER**. Not measured,
   or no measurement defined for such an item: **MAJOR**. Re-run the measurement yourself
-  where it is cheap; do not take the builder's number on trust.
+  where it is cheap; do not take the builder's number on trust (an expensive
+  one: "Existing evidence" above).
 - The builder's adversarial self-check (credo `items`, Build-completion gate): its report
   lists what it tried to break. A missing list is a **MINOR** finding; a case you break that
   the list claims held is judged by its own severity.
