@@ -2,6 +2,67 @@ Consolidated changelog of all plugins in this marketplace. Newest first. Months 
 
 # 2026-12
 
+## dogma
+
+### v1
+
+#### v1.50
+
+##### v1.50.6
+
+###### Fixed
+
+- delete-guard no longer denies a plain recursive `chmod` or `chown` inside an ordinary project folder because of
+  the folder's own path: `cd ~/projects/app && chmod -R u+w build`, `chmod -R u+w /srv/data/app/build`, also with
+  `2>/dev/null` and inside `ssh box-1 '...'`. Only forms the guard fully understands pass; every other command keeps
+  its previous result, for example one that names a system path, a dot folder or a declared mount anywhere, or takes
+  its target from a glob, a variable, `xargs` or `find`
+
+##### v1.50.5
+
+###### Fixed
+
+- The bash guard no longer blocks a read-only call of dogma's own permission library: `source <dogma>/scripts/lib-permissions.sh && get_permission_mode "..." DOGMA-PERMISSIONS.md` (and the other read-only functions of that library) passes when the library is the installed one or a byte-identical copy and the command defines no function, alias or PATH of its own. The call must run in the same shell (a subshell or `$(...)` is fine, `bash -c` is not), the library path must contain a slash, and `unset` or a `DOGMA_DEBUG_LOG` setting in the command makes it a write again. Writing DOGMA-PERMISSIONS.md stays blocked, and so does an unknown command or script that receives it as an argument
+
+##### v1.50.4
+
+###### Fixed
+
+- The Bash guard no longer blocks credo's own plugin version resolver: `$(ls -d "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/plugins/cache/<marketplace>/<plugin>/*/ | sort -V | tail -1)`
+  (config dir quoted, unquoted or literal) followed by a literal `scripts/` or `hooks/` file is resolved at check
+  time to the newest installed version directory and then checked like a literal path; any other substitution
+  stays blocked
+
+##### v1.50.3
+
+###### Fixed
+
+- The default "Worktree files" list (`worktree-files.sh`) now also links `CLAUDE.local.md`,
+  so the private rules of a repo whose `CLAUDE.md` is a versioned team file reach new
+  worktrees; as for every entry, only when it exists in the main checkout and is ignored
+
+##### v1.50.2
+
+###### Changed
+
+- When the delete setting (`§0lgy`) asks for or denies a plain `rm`, `unlink` or `rmdir`, the message
+  names credo's cleanup helper (`credo-cleanup.py own-rm <literal path>`, with its resolved path) as
+  the way to delete the session's own material that is surely no longer needed; without credo the
+  message is unchanged. The helper itself stays no delete finding, also for targets in another
+  repository and after a `cd` there (#248).
+
+##### v1.50.1
+
+###### Fixed
+
+- The session-folder exemption for redirect truncations also knows the current Claude Code
+  scratchpad layout `/tmp/claude-<uid>/s/<id>/scratchpad` (`<id>` = first 8 bytes of
+  sha256 of the lowercased session id, big-endian, modulo 10^12, zero-padded to 12 digits, the
+  same derivation as credo). Before, a `>` into the session's own scratchpad in that layout fell
+  back to the delete setting (a false ask, a deny in an autonomous run). The older layout
+  `/tmp/claude-<uid>/<project>/<session_id>/scratchpad` keeps working; another session's pad or a
+  symlinked one still keeps the normal rules (#249).
+
 ## credo
 
 ### v0
@@ -1450,57 +1511,6 @@ Consolidated changelog of all plugins in this marketplace. Newest first. Months 
 - The statusline shows the credo project pin also when the pinned target is no git repo:
   instead of no line at all it shows `pin: <parent>/<folder>`. A pinned git repo keeps
   the `git:` line as before.
-
-## dogma
-
-### v1
-
-#### v1.50
-
-##### v1.50.5
-
-###### Fixed
-
-- The bash guard no longer blocks a read-only call of dogma's own permission library: `source <dogma>/scripts/lib-permissions.sh && get_permission_mode "..." DOGMA-PERMISSIONS.md` (and the other read-only functions of that library) passes when the library is the installed one or a byte-identical copy and the command defines no function, alias or PATH of its own. The call must run in the same shell (a subshell or `$(...)` is fine, `bash -c` is not), the library path must contain a slash, and `unset` or a `DOGMA_DEBUG_LOG` setting in the command makes it a write again. Writing DOGMA-PERMISSIONS.md stays blocked, and so does an unknown command or script that receives it as an argument
-
-##### v1.50.4
-
-###### Fixed
-
-- The Bash guard no longer blocks credo's own plugin version resolver: `$(ls -d "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"/plugins/cache/<marketplace>/<plugin>/*/ | sort -V | tail -1)`
-  (config dir quoted, unquoted or literal) followed by a literal `scripts/` or `hooks/` file is resolved at check
-  time to the newest installed version directory and then checked like a literal path; any other substitution
-  stays blocked
-
-##### v1.50.3
-
-###### Fixed
-
-- The default "Worktree files" list (`worktree-files.sh`) now also links `CLAUDE.local.md`,
-  so the private rules of a repo whose `CLAUDE.md` is a versioned team file reach new
-  worktrees; as for every entry, only when it exists in the main checkout and is ignored
-
-##### v1.50.2
-
-###### Changed
-
-- When the delete setting (`§0lgy`) asks for or denies a plain `rm`, `unlink` or `rmdir`, the message
-  names credo's cleanup helper (`credo-cleanup.py own-rm <literal path>`, with its resolved path) as
-  the way to delete the session's own material that is surely no longer needed; without credo the
-  message is unchanged. The helper itself stays no delete finding, also for targets in another
-  repository and after a `cd` there (#248).
-
-##### v1.50.1
-
-###### Fixed
-
-- The session-folder exemption for redirect truncations also knows the current Claude Code
-  scratchpad layout `/tmp/claude-<uid>/s/<id>/scratchpad` (`<id>` = first 8 bytes of
-  sha256 of the lowercased session id, big-endian, modulo 10^12, zero-padded to 12 digits, the
-  same derivation as credo). Before, a `>` into the session's own scratchpad in that layout fell
-  back to the delete setting (a false ask, a deny in an autonomous run). The older layout
-  `/tmp/claude-<uid>/<project>/<session_id>/scratchpad` keeps working; another session's pad or a
-  symlinked one still keeps the normal rules (#249).
 
 ## hydra
 
