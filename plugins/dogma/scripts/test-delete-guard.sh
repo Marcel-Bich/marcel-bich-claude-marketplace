@@ -188,6 +188,134 @@ expect deny  "$T" "cd /mnt/c/Windows && chmod -R 777 System32"
 expect deny  "$T" "cd ~ && chmod -R 777 .ssh"
 expect deny  "$T" "cd /home/u/proj/a && cd ../.. && chmod -R 777 .ssh"
 expect deny  "$T" "cd /home/u/proj/a && chmod -R 777 ../../.ssh"
+expect allow "$T" "make; cd /srv/data/app &&
+  chmod -R u+w build
+make"
+# after a pipe or "||" the cd may not count for the chmod, also across a line break or a comment
+expect deny  "$T" "true |
+cd /srv/data/app && chmod -R 777 etc"
+expect deny  "$T" "true | # c
+cd /srv/data/app && chmod -R 777 etc"
+expect deny  "$T" "echo \\
+cd /srv/data/app && chmod -R 777 etc"
+expect deny  "$T" "cd /home/u/proj/a
+chmod -R u+w build"
+expect deny  "$T" "cat <<E | sh
+cd /srv/data/app && chmod -R u+w build
+E"
+# only the understood forms pass: a longer command keeps the old rule
+expect deny  "$T" "cd /srv/data/app && chmod -R u+w build && echo $(printf 'x%.0s' {1..10000})"
+expect_lines() { # want, commands on stdin (one per line)
+    local line
+    while IFS= read -r line; do
+        case "$line" in ""|"#"*) ;; *) expect "$1" "$T" "$line" ;; esac
+    done
+}
+expect_lines deny <<'LINES'
+# Windows folders with a blank
+cd "/mnt/c/Program Files/Git" && chmod -R 777 x
+cd "/mnt/c/Program Files/Git" && chmod -R 777 .
+cd '/mnt/c/Program Files (x86)/App' && chmod -R 777 x
+cd "/mnt/c/Users/Max Muster/AppData/Roaming" && chmod -R 777 x
+cd "/mnt/c/Users/Max Muster/.ssh" && chmod -R 777 x
+D="/mnt/c/Program Files/Git"; cd $D && chmod -R 777 x
+env -C "/mnt/c/Program Files/Git" chmod -R 777 x
+ln -s "/mnt/c/Program Files/Git" l && chmod -R 777 l/x
+(cd "/mnt/c/Program Files/Git"; chmod -R 777 x)
+ssh box-1 'cd "/mnt/c/Program Files/Git" && chmod -R 777 x'
+# the Windows home, its parent and the system folders of a drive, whatever the case
+cd /mnt/c/Users && chmod -R 777 u
+cd /mnt/c/Users/u && chmod -R 777 .
+cd /mnt/c/Users/u && chmod -R 777 Documents
+cd '/mnt/c/Users/Max Muster' && chmod -R 777 AppData
+cd /mnt/c/Boot && chmod -R 777 x
+cd "/mnt/c/System Volume Information" && chmod -R 777 x
+cd /mnt/c/users/U/APPDATA/Local && chmod -R 777 x
+cd /mnt/c/WINDOWS/System32 && chmod -R 777 x
+cd /mnt/c/Windows.old/a && chmod -R 777 x
+cd /mnt/c/Users/u/Documents/WindowsPowerShell && chmod -R 777 Modules
+cd /home/u && chmod -R 777 proj
+# a double slash
+cd //etc && chmod -R 777 ssl
+cd ///etc && chmod -R 777 ssl
+cd //usr/lib && chmod -R 777 python3
+cd //home/u/.ssh && chmod -R 777 x
+# a path next to a colon or another suffix
+docker run -v /etc:/host img chmod -R 777 /host/ssl
+docker run --rm -v /home/u:/work/h img chown -R 1000:1000 /work/h
+docker run -v /root:/work/h img chown -R 1000:1000 /work/h
+docker run -v /home:/work/h img chown -R 1000:1000 /work/h
+docker run -v /lib64:/work/h img chown -R 1000:1000 /work/h
+docker run -v /mnt/c:/work/h img chown -R 1000:1000 /work/h
+docker run -v /mnt/c/Windows:/work/h img chown -R 1000:1000 /work/h
+docker run -v /:/srv/data/app img sh -c 'cd /srv/data/app && chmod -R 777 etc'
+CDPATH=/srv/a/b:/etc; cd ssl && chmod -R 777 private
+D=/etc:x; cd ${D%:x} && chmod -R 777 ssl
+D=/etc.x; cd ${D%.x} && chmod -R 777 ssl
+D=/etc-x; cd ${D%-x} && chmod -R 777 ssl
+# dot globs and another user's home
+cd /home/u/proj && chmod -R 777 .*
+cd /home/u/proj && chmod -R 777 .?
+cd /home/u/proj && chmod -R 777 ./.*
+cd /home/u/proj/a && chmod -R 777 ~root
+cd /home/u/proj/a && chmod -R 777 ~u
+cd /srv/data/app && ls; cd ~root && chmod -R 777 x
+# the cd is no command, may not have run, or does not link to the chmod
+echo cd /srv/data/app && chmod -R 777 etc
+echo \; cd /srv/data/app && chmod -R 777 etc
+echo 'a 'cd /srv/data/app && chmod -R 777 etc
+true || cd /srv/data/app && chmod -R 777 etc
+false | cd /srv/data/app && chmod -R 777 etc
+cd /srv/data/app; chmod -R 777 etc
+(cd /srv/data/app) && chmod -R 777 etc
+cd /srv/data/app && cd / && chmod -R 777 etc
+ssh box-1 cd /srv/data/app && chmod -R 777 etc
+ssh box-1 echo 'cd /srv/data/app && chmod -R 777 etc'
+# cd, ~ or a folder gets another meaning
+cd() { builtin cd /; }; cd /srv/data/app && chmod -R 777 etc
+alias cd=true; cd /srv/data/app && chmod -R 777 etc
+HOME=/; cd ~/proj/ssl && chmod -R 777 private
+ssh box-1 'cd ~/etc/ssl && chmod -R 777 private'
+ln -s / /srv/data/app/l; cd /srv/data/app && chmod -R 777 l
+mount --bind / /srv/data/app/m; cd /srv/data/app && chmod -R 777 m
+# targets and options that are not plain, a second chmod
+cd /srv/data/app && chmod -R 777 build'/../../../etc'
+cd /srv/data/app && chmod -R 777 build -L
+cd /srv/data/app && chmod -R 777 build; chmod -R 777 "$D"
+cd /srv/data/app && chmod -R 777 build | xargs chmod -R 777
+cd /srv/data/app && chmod -R 777 build && find . -exec chmod -R 777 {} +
+cd /home/u/proj && chmod -R 777 ./
+chmod -R 777 /srv/data/app
+# harmless, but outside the understood forms on purpose
+cd /home/u/my\ proj/a && chmod -R u+w build
+cd /home/u/proj/a && git commit -m 'chmod -R fix for /etc'
+cat /etc/hosts; cd /srv/data/app && chmod -R u+w build
+cd /srv/data/app && python3 x.py && chmod -R u+w build
+LINES
+expect_lines allow <<'LINES'
+cd /srv/data/app && chmod -R u+w build 2>/dev/null
+cd /srv/data/app && chmod -R u+w build >/dev/null 2>&1 || true
+chmod -R u+w /home/u/proj/a/build
+chmod -R a+rX /srv/data/app/build
+cd /srv/data/app && chown -R $USER build
+cd /srv/data/app && chown -R "$(id -u):$(id -g)" build
+cd /srv/data/app && /bin/chmod -R u+w build
+cd /srv/data/app && sudo chown -R u:u ./build src/lib
+cd /srv/data/app && mkdir -p b && tar -xf /tmp/x.tgz -C b && chmod -R a+rX b && chown -R u:u b
+cd /mnt/c/Users/u/work/proj && chmod -R u+w build
+(cd "/srv/data/app" && chmod -R u+w build)
+ssh -p 22 u@box-1 "cd /srv/data/app && chmod -R u+w build" 2>/dev/null
+bash -c 'cd /srv/data/app && chmod -R u+w build'
+LINES
+# a declared mount stays protected below /srv and /opt too, also when the target holds it
+PM="/srv/decl:/opt/decl:/srv/data/app/m/deep"
+expect_lines deny <<'LINES'
+cd /srv/decl/a && chmod -R 777 b
+cd /opt/decl/a/b/c && chmod -R 777 x
+cd /srv/data/app && chmod -R 777 m
+LINES
+expect allow "$T" "cd /srv/data/app && chmod -R u+w build"
+PM=""
 expect deny  "$T" "rsync -a --delete $T/plain/ ~/"
 
 # --- python under an import alias is the same call; the bare words stay no deletion
@@ -295,6 +423,16 @@ run_home() { # home command -> deny or allow
         HOME="$1" CLAUDE_MB_DOGMA_ENABLED=true CLAUDE_MB_DOGMA_PROTECTED_MOUNTS="" bash "$HOOK" 2>/dev/null)"
     case "$out" in *'"deny"'*) echo deny ;; *) echo allow ;; esac
 }
+# a recursive chmod below the home: the project folder passes, the home and its first level do not
+for cmd in "cd ~/proj && chmod -R u+w build" "cd \$HOME/proj/a && chmod -R u+w build" \
+        "cd \"\$HOME/proj/a\" && chmod -R u+w build" "chmod -R u+w ~/proj/a/build"; do
+    got="$(run_home /home/u "$cmd")"
+    if [ "$got" = allow ]; then PASS=$((PASS + 1)); else FAIL=$((FAIL + 1)); echo "FAIL want allow got $got: $cmd"; fi
+done
+for cmd in "chmod -R u+w ~/proj" "cd ~ && chmod -R u+w proj" "cd \"~/proj/a\" && chmod -R 777 etc"; do
+    got="$(run_home /home/u "$cmd")"
+    if [ "$got" = deny ]; then PASS=$((PASS + 1)); else FAIL=$((FAIL + 1)); echo "FAIL want deny got $got: $cmd"; fi
+done
 got="$(run_home /mnt/d/home-u "rm -rf /mnt/d/home-u/proj")"
 if [ "$got" = deny ]; then PASS=$((PASS + 1)); else FAIL=$((FAIL + 1)); echo "FAIL want deny got $got: home first level below /mnt"; fi
 got="$(run_home /mnt/d/home-u "rm -rf /mnt/d/home-u/proj/old")"

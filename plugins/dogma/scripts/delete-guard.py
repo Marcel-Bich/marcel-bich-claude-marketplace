@@ -948,34 +948,6 @@ def hard_word_in(text):
     return False
 
 
-PERMISSION_RE = re.compile(r"\b(?:chmod|chown)\s[^;&|\n]*")
-
-
-def permission_target_critical(cmd, crit):
-    """True when a recursive chmod or chown may hit a critical path.
-
-    Any critical path of the command counts, as the target may come from a cd, a variable or a pipe. Only one
-    kind of word outside the chmod part is no evidence: a folder whose content is ordinary data
-    (cd /home/u/project && chmod -R u+w build). The folder itself as target ("chmod -R 777 .") is judged by
-    bash-guard.py. With xargs or find, a ".." step, or a target that is a variable or a substitution, every
-    word counts."""
-    parts = PERMISSION_RE.findall(cmd)
-    if re.search(r"\b(xargs|parallel|find|fd)\b|(^|[\s/'\"=])\.\.(?![\w.])", cmd) or \
-            any(re.search(r"[$`{]", part) for part in parts):
-        return bool(crit.search(cmd))
-
-    def drop_ordinary(match):
-        word = match.group(1)
-        if re.search(r"[$`*?\[\\]", word):
-            return match.group(0)
-        if re.match(r"/(srv|opt)/", word) and depth(os.path.normpath(word)) >= 3:
-            return " "  # a project or tool below /srv or /opt, like /home/u/project
-        return match.group(0) if critical_redirect(word.rstrip("/") + "/x") else " "
-
-    return any(crit.search(part) for part in parts) or \
-        bool(crit.search(PATH_WORD_RE.sub(drop_ordinary, PERMISSION_RE.sub(" ", cmd))))
-
-
 def check_legacy(cmd):
     crit = re.compile(r"(%s|%s/|%s\b)" % (CRIT, r"~", r"\$\{?HOME\}?"))
     mask = quote_mask(cmd)
@@ -1370,6 +1342,140 @@ def critical_redirect(target, append=False, unknown=False):
         if first == "mnt" and windows_critical(parts, append):
             return True
     return False
+
+
+# --- recursive chmod/chown: the forms that are understood and harmless (everything else keeps the text rule)
+PLAIN = r"A-Za-z0-9_.@+/-"
+PLAIN_PATH_RE = re.compile(r"""(["']?)(~|\$HOME|\$\{HOME\})?(/[%s]+)\1""" % PLAIN)
+# a whole plain path word: a blank, a quote, = ; & | ) or the end of the text on both sides
+WHOLE_WORD_RE = re.compile(r"""(?<![^\s'"=;&|)])(?:~|\$HOME|\$\{HOME\})?/[%s]+(?![^\s'";&|)])""" % PLAIN)
+DEV_NULL_RE = re.compile(r"(?<![\w./-])/dev/null(?![\w./-])")
+SEPARATOR_RE = re.compile(r"&&|\|\||(?<![<>])&(?!>)|(?<!>)\||[;\n()]")
+SILENT = ("2>/dev/null", ">/dev/null", "&>/dev/null", "2>&1")
+# ssh <host> '...' or bash -c '...' with one literal string, which is a script of its own
+SHELL_STRING_RE = re.compile(
+    r"""([ \t]*(?:ssh(?:[ \t]+-[46AaCfKknqTtvXxYy]+|[ \t]+-[iJlop][ \t]+[\w.@:/~=-]+)*[ \t]+\w[\w.@-]*|(?:ba|da|z)?sh"""
+    r"""[ \t]+-l?c)[ \t]+)('[^']*'|"[^"\\$`]*")((?:[ \t]+(?:2>|&?>)(?:/dev/null|&1))*[ \t]*)""")
+# a longer command keeps the text rule: the check stays far below the hook timeout
+PERMISSION_MAX_LENGTH = 10000
+# commands between the cd and the chmod that do not change the working directory
+MIDDLE_RE = re.compile(r"[ \t]*(?:mkdir|git|npm|ls|cp|mv|tar|touch|unzip|echo)(?:[ \t][=:,~ \t%s]*)?" % PLAIN)
+# in the rest of the command: another chmod, whatever can give cd, ~ or $USER another meaning or put another folder
+# behind a name (function, link, mount), a ".." step, a root path that is not proven ordinary
+RISKY_REST_RE = re.compile(r"\b(?:chmod|chown|HOME|USER|function|alias|eval|trap|enable|ln|mount)\b|\(\s*\)|"
+                           r"(?<!\.)\.\.(?![\w.])|(?<![\w.:/-])[/~]|:/(?!/)")
+# below /mnt/<drive>: the Windows system folders and those of a mounted Linux system
+DRIVE_SYSTEM_DIRS = SYSTEM_TREES | {"home", "efi", "perflogs", "windows.old", "msocache"} | set(WIN_SYSTEM_DIRS)
+
+
+def ordinary_folder(path):
+    """True when the literal absolute path is deep enough to be a project folder: /home/<user>/<dir>,
+    /srv/<a>/<b>, /opt/<a>/<b>, /mnt/<drive>/<a>/<b> (below Users two levels under the user, never AppData)."""
+    parts = path.lower().removesuffix("/").split("/")[1:]
+    if len(parts) < 3 or any(not part or part[0] in ".-" or part[-1] == "." for part in parts):
+        return False
+    if parts[0] == "mnt":
+        return len(parts) > 3 and bool(re.fullmatch("[a-z]", parts[1])) and parts[2] not in DRIVE_SYSTEM_DIRS and \
+            (parts[2] != "users" or len(parts) > 5 and "appdata" not in parts)
+    return parts[0] in ("home", "srv", "opt")
+
+
+def ordinary_target(path, protected):
+    """True when a recursive change of path (also with its links resolved) stays in ordinary data: the path lies
+    in an ordinary folder, is not on the hard list, and neither holds nor lies in a protected mount or the home."""
+    for real in {path, os.path.realpath(path)}:
+        if not (ordinary_folder(os.path.dirname(real)) and ordinary_folder(real)) or on_hard_list(real):
+            return False
+        if not real.startswith(("/srv/", "/opt/")) and critical_redirect(real):
+            return False
+        inside = real.lower() + "/"
+        if (home().lower() + "/").startswith(inside) or \
+                any(mount.startswith(inside) or inside.startswith(mount) for mount in protected):
+            return False
+    return True
+
+
+def literal_path(word):
+    """The absolute path of a plain path word (~ and $HOME expanded), else None."""
+    match = PLAIN_PATH_RE.fullmatch(word)
+    if not match or match.group(2) and match.group(1) == "'" or match.group(2) == "~" and match.group(1):
+        return None  # a quoted ~ and a single-quoted $HOME are no home
+    if match.group(2) and match.group(3).split("/")[1].lower() in SYSTEM_TREES:
+        return None  # ~/etc is /etc for a user whose home is / (ssh to a small box)
+    return (home() if match.group(2) else "") + match.group(3)
+
+
+def ordinary_permission(command, folder, protected):
+    """True when command is a plain "chmod|chown -R <mode|owner> <target>..." and every target is ordinary.
+    Relative targets need the folder of a proven cd."""
+    words = re.split(r"[ \t]+", command.replace('"$(id -u):$(id -g)"', "$USER", 1).strip(" \t"))
+    while words and words[-1] in SILENT:
+        words.pop()
+    if words[:1] == ["sudo"]:
+        words = words[1:]
+    if len(words) < 4 or not re.fullmatch(r"(?:/bin/|/usr/bin/)?(?:chmod|chown)", words[0]) or \
+            not re.fullmatch(r"-R[vcf]*", words[1]) or \
+            not re.fullmatch(r'\$USER|"\$USER"|[A-Za-z0-9+=:][\w.,:+=-]*', words[2]):
+        return False
+    for word in words[3:]:
+        path = literal_path(word)
+        if path is None and folder and re.fullmatch(r"(?:\./)?[A-Za-z0-9_@+][%s]*" % PLAIN, word):
+            path = folder.removesuffix("/") + "/" + word.removeprefix("./")
+        if path is None or not ordinary_target(path.removesuffix("/"), protected):
+            return False
+    return True
+
+
+def without_ordinary_permissions(text, protected):
+    """The script text without its proven chmod and chown commands. Only "&&" links a cd to them: after ";" or
+    "||", or in a pipe, the chmod may run in the old folder."""
+    mask = quote_mask(text)
+    if "<<" in text or re.search(r"['\"\\]", text) and not any(mask):
+        return text  # a heredoc, or quotes that cannot be read
+    separators = [m for m in SEPARATOR_RE.finditer(text) if not mask[m.start()]]
+    rest, folder, before, start = [], None, "\n", 0
+    for separator in separators + [None]:
+        command = text[start:separator.start() if separator else len(text)]
+        after = separator.group() if separator else ""
+        start = separator.end() if separator else len(text)
+        if after == "\n" and re.match(r"\s*(?:#|$)", command):
+            rest += [command, after]  # an empty line or a comment: "foo |" and "cd x &&" go on below it
+            continue
+        if before != "&&":
+            folder = None
+        string = SHELL_STRING_RE.fullmatch(command)
+        if re.match(r"[ \t]*cd[ \t]", command):
+            folder = literal_path(command.strip(" \t")[2:].strip(" \t"))
+            if before not in ("\n", ";", "&&", "(") or not folder or not ordinary_folder(folder):
+                folder = None
+        elif string:
+            head, quoted, tail = string.groups()
+            command = head + quoted[0] + without_ordinary_permissions(quoted[1:-1], protected) + quoted[0] + tail
+            folder = None
+        elif after in ("", ";", "&&", "||", "\n", ")") and ordinary_permission(command, folder, protected):
+            command = " "
+        elif not MIDDLE_RE.fullmatch(command):
+            folder = None
+        rest += [command, after]
+        before = after
+    return "".join(rest)
+
+
+def permission_target_critical(cmd, crit):
+    """True when a recursive chmod or chown may hit a critical path.
+
+    Any critical path of the command counts, as the target may come from a cd, a variable, a link or a pipe. The
+    only way out is a command whose every chmod and chown is proven harmless (cd /home/u/project && chmod -R u+w
+    build; chmod -R u+w /srv/data/app/build) and whose rest names ordinary paths only."""
+    if not crit.search(cmd):
+        return False
+    if len(cmd) > PERMISSION_MAX_LENGTH:
+        return True
+    protected = [mount.lower().rstrip("/") + "/" for mount in declared_mounts()]
+    rest = DEV_NULL_RE.sub(" ", without_ordinary_permissions(cmd, protected))
+    rest = WHOLE_WORD_RE.sub(lambda m: " " if re.match(r"/tmp/(?!.*\.\.)", m.group()) or
+                             ordinary_folder(literal_path(m.group()) or "") else m.group(), rest)
+    return bool(crit.search(rest) or RISKY_REST_RE.search(rest))
 
 
 def check_command(cmd, ctx, nest=0):
