@@ -948,6 +948,34 @@ def hard_word_in(text):
     return False
 
 
+PERMISSION_RE = re.compile(r"\b(?:chmod|chown)\s[^;&|\n]*")
+
+
+def permission_target_critical(cmd, crit):
+    """True when a recursive chmod or chown may hit a critical path.
+
+    Any critical path of the command counts, as the target may come from a cd, a variable or a pipe. Only one
+    kind of word outside the chmod part is no evidence: a folder whose content is ordinary data
+    (cd /home/u/project && chmod -R u+w build). The folder itself as target ("chmod -R 777 .") is judged by
+    bash-guard.py. With xargs or find, a ".." step, or a target that is a variable or a substitution, every
+    word counts."""
+    parts = PERMISSION_RE.findall(cmd)
+    if re.search(r"\b(xargs|parallel|find|fd)\b|(^|[\s/'\"=])\.\.(?![\w.])", cmd) or \
+            any(re.search(r"[$`{]", part) for part in parts):
+        return bool(crit.search(cmd))
+
+    def drop_ordinary(match):
+        word = match.group(1)
+        if re.search(r"[$`*?\[\\]", word):
+            return match.group(0)
+        if re.match(r"/(srv|opt)/", word) and depth(os.path.normpath(word)) >= 3:
+            return " "  # a project or tool below /srv or /opt, like /home/u/project
+        return match.group(0) if critical_redirect(word.rstrip("/") + "/x") else " "
+
+    return any(crit.search(part) for part in parts) or \
+        bool(crit.search(PATH_WORD_RE.sub(drop_ordinary, PERMISSION_RE.sub(" ", cmd))))
+
+
 def check_legacy(cmd):
     crit = re.compile(r"(%s|%s/|%s\b)" % (CRIT, r"~", r"\$\{?HOME\}?"))
     mask = quote_mask(cmd)
@@ -975,6 +1003,8 @@ def check_legacy(cmd):
             continue
         if reason.startswith(LITERAL_RULES):
             judged = hard_word_in(cmd)
+        elif reason.startswith("recursive permission"):
+            judged = permission_target_critical(cmd, crit)
         else:
             judged = crit.search(cmd)
         if judged or re.search(r"(chmod|chown|rsync)\b.*\s/\s*$", cmd):
