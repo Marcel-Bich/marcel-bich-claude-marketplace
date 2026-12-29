@@ -922,7 +922,10 @@ ok("243 line: one timeout is a warning", L({"fails": 1, "first_fail": now - 30,
 LB = L({"fails": 7, "first_fail": now - 300, "last_request": now - 7200})
 ok("243 line: broken", LB.startswith("public path: BROKEN - 7 TLS handshakes timed out since ")
    and ", last public MCP request 2h ago (" in LB and "good request" not in LB
-   and LB.endswith("; see peer-remote.md Troubleshooting (MTU), run funnel-check"))
+   and LB.endswith("; " + rb.PUBLIC_PATH_HINT))
+ok("313 the hint names both causes and funnel-check", all(
+   x in rb.PUBLIC_PATH_HINT for x in ("Funnel entry", "Tailscale", "MTU", "funnel-check",
+                                      "peer-remote.md Troubleshooting")))
 ok("243 line: broken, never a request", "last public MCP request none recorded" in
    L({"fails": 2, "first_fail": now - 300}))
 # audit 6: the state is written only when a time moved by more than a minute or the count changed
@@ -966,6 +969,8 @@ ok("296 mixed kinds", pp.d.get("fails") == 2 and pp.d.get("inbound") == 1)
 ok("296 the first of the other kind logged too", len(logged) == 2 and "after the ClientHello" in logged[1])
 ok("296 broken: one push", [t for t, _ in pushed] == ["credo bridge: public path broken"]
    and "1 inbound" in pushed[0][1])
+ok("313 log lines and push name both causes", all(rb.PUBLIC_PATH_HINT in x
+   for x in logged + [pushed[0][1]]) and "likely an MTU blackhole" not in " ".join(logged))
 pp.hs_timeout(inbound=True)
 ok("296 still broken: no second push", len(pushed) == 1 and pp.d.get("inbound") == 2)
 L296 = L(dict(pp.d, last_request=now - 60))
@@ -1009,6 +1014,49 @@ ps.hs_timeout()
 ok("296 two timeouts within the window: BROKEN and one push", ps.d.get("fails") == 2
    and [t for t, _ in pushed] == ["credo bridge: public path broken"])
 rb.ntfy = ntfy_keep
+# #313: no bash (the mailbox image): one line at the first push, then silence
+del logged[:]
+path_keep, os.environ["PATH"] = os.environ["PATH"], os.path.join(d, "no-bin")
+for i in range(3):
+    rb.ntfy("t%d" % i, "b").join(10)
+os.environ["PATH"] = path_keep
+ok("313 no bash: one clear line, no line per event", len(logged) == 1
+   and "no push channel" in logged[0] and "bash" in logged[0] and "ntfy failed" not in logged[0])
+# #313: verdict of funnel-check from the results per address
+def fv(*rs):
+    rc, lines, mtu = rb.funnel_verdict([dict(zip(("ip", "state", "foreign"), r)) for r in rs])
+    return rc, " ".join(lines), mtu
+A, B, D = "203.0.113.10", "203.0.113.11", "2001:db8::1"
+ok("313 verdict: all ok", fv((A, "ok"), (B, "ok"))[::2] == (0, False))
+for name, rs in (("ok + silent", [(A, "ok"), (B, "hang", "silent")]),
+                 ("ok + answered", [(A, "ok"), (B, "hang", "answered")]),
+                 ("all silent", [(A, "hang", "silent"), (B, "hang", "silent")]),
+                 ("silent + answered", [(A, "hang", "answered"), (B, "hang", "silent")]),
+                 ("refused + silent", [(A, "failed"), (B, "hang", "silent")])):
+    rc, text, mtu = fv(*rs)
+    ok("313 verdict entry problem: " + name, rc == 1 and not mtu and B in text
+       and "Funnel entry" in text and "not of this machine" in text
+       and "status.tailscale.com" in text and "retry" in text and "MTU" not in text)
+ok("313 verdict: hanging, foreign name answered = MTU", fv((A, "hang", "answered"))[::2] == (1, True))
+ok("313 verdict: refused + answered = MTU", fv((A, "failed"), (B, "hang", "answered"))[::2] == (1, True))
+VU = fv((A, "hang", "unknown"))
+ok("313 verdict: second probe without a result names no single cause", VU[::2] == (1, False)
+   and "run funnel-check again" in VU[1] and "not of this machine" not in VU[1])
+ok("313 verdict: only refused", fv((A, "failed"))[::2] == (1, False) and "Funnel entry" not in fv((A, "failed"))[1])
+ok("313 verdict: ok + refused is broken", fv((A, "ok"), (B, "failed"))[::2] == (1, False)
+   and "1 of 2" in fv((A, "ok"), (B, "failed"))[1])
+ok("313 verdict: an address without a route here does not count", fv((A, "ok"), (D, "skipped"))[::2] == (0, False))
+ok("313 verdict: only addresses without a route", fv((D, "skipped"))[::2] == (1, False)
+   and "no address could be tested" in fv((D, "skipped"))[1])
+# an IPv6 address on a machine without IPv6 is skipped, an unreachable IPv4 address is a failure
+import errno
+conn_keep = rb.socket.create_connection
+def no_route(*a, **k):
+    raise OSError(errno.ENETUNREACH, "Network is unreachable")
+rb.socket.create_connection = no_route
+ok("313 no IPv6 route: skipped", rb.probe_entry("box-1.example.ts.net", D, 443, 1, None)["state"] == "skipped")
+ok("313 no IPv4 route: failed", rb.probe_entry("box-1.example.ts.net", A, 443, 1, None)["state"] == "failed")
+rb.socket.create_connection = conn_keep
 # #296: the handshake deadline: default 10 s, config key, env override, clamped
 env_keep = os.environ.pop("CREDO_REMOTE_BRIDGE_HS_DEADLINE", None)
 cfg({})
@@ -1440,7 +1488,7 @@ has "296 the first inbound timeout is logged" "public path: a connection from th
 has "296 the inbound drop names the deadline" "connection dropped: no TLS ClientHello within the handshake deadline" "$(cat "$TMP/server3.log" "$TMP/state3/bridge.log" 2>/dev/null)"
 check "296 one push when the public path turns BROKEN" 1 "$(grep -c '^credo bridge: public path broken$' "$NTFY_LOG")"
 has "243 status: names the last public request" ", last public MCP request " "$L243"
-has "243 status: points at the MTU troubleshooting" "see peer-remote.md Troubleshooting (MTU), run funnel-check" "$L243"
+has "243 status: points at funnel-check" "run funnel-check" "$L243"
 check "243 state file 0600" 600 "$(stat -c %a "$TMP/state3/public-path.json")"
 check "243 state file holds no address" 0 "$(grep -c '198\.51\.100\|100\.64\.0' "$TMP/state3/public-path.json")"
 has "243 the first timeout is logged once" "public path: a TLS handshake from the internet timed out" "$(cat "$TMP/server3.log" "$TMP/state3/bridge.log" 2>/dev/null)"
@@ -1475,20 +1523,27 @@ PIDS="$PIDS $!"
 wait_serve "$!" "$TMP/state5"
 cat > "$TMP/dns243.py" <<'EOF'
 import socket, sys
-# a stub public resolver: every A query gets 127.0.0.1, AAAA gets no answer
+# a stub public resolver: A queries get the IPv4 and AAAA queries the IPv6 addresses listed
+# in the file argv[2] (default 127.0.0.1)
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 s.bind(("127.0.0.1", 0))
 open(sys.argv[1], "w").write(str(s.getsockname()[1]))
 while True:
     q, a = s.recvfrom(512)
     qtype = q[-4:-2]
-    hdr = q[:2] + b"\x81\x80" + q[4:6] + (b"\x00\x01" if qtype == b"\x00\x01" else b"\x00\x00") + b"\x00\x00\x00\x00"
+    try:
+        ips = open(sys.argv[2]).read().split()
+    except OSError:
+        ips = ["127.0.0.1"]
+    v6 = qtype == b"\x00\x1c"
+    rds = [socket.inet_pton(socket.AF_INET6 if v6 else socket.AF_INET, i) for i in ips if (":" in i) == v6]
+    hdr = q[:2] + b"\x81\x80" + q[4:6] + len(rds).to_bytes(2, "big") + b"\x00\x00\x00\x00"
     body = q[12:]
-    if qtype == b"\x00\x01":
-        body += b"\xc0\x0c\x00\x01\x00\x01\x00\x00\x00\x3c\x00\x04\x7f\x00\x00\x01"
+    for rd in rds:
+        body += b"\xc0\x0c" + qtype + b"\x00\x01\x00\x00\x00\x3c" + len(rd).to_bytes(2, "big") + rd
     s.sendto(hdr + body, a)
 EOF
-python3 "$TMP/dns243.py" "$TMP/dns243.port" &
+python3 "$TMP/dns243.py" "$TMP/dns243.port" "$TMP/dns243.ips" &
 PIDS="$PIDS $!"
 for _ in $(seq 1 50); do [ -s "$TMP/dns243.port" ] && break; sleep 0.1; done
 FC() { CREDO_REMOTE_BRIDGE_DIR="$TMP/state5" CREDO_REMOTE_BRIDGE_PROBE_CA="$C/test-ca.crt" \
@@ -1500,7 +1555,7 @@ has "243 funnel-check names host and public resolver" "funnel-check: box-1.examp
 has "243 funnel-check ok line" "funnel-check: ok - TLS handshake" "$OUT243"
 has "243 funnel-check got the HTTP answer" "HTTP 200" "$OUT243"
 hasnt "243 funnel-check ok has no MTU hint" "MTU blackhole" "$OUT243"
-# a listener that accepts and never answers: the TLS handshake times out (the MTU symptom)
+# a listener that accepts and never answers, whatever the server name (#313: a hanging entry)
 cat > "$TMP/mute243.py" <<'EOF'
 import socket, sys, time
 s = socket.socket()
@@ -1522,8 +1577,79 @@ OUT243="$(FC env CREDO_REMOTE_BRIDGE_PROBE_PORT="$(cat "$TMP/mute243.port")" CRE
     CREDO_REMOTE_BRIDGE_SYS_NET="$TMP/sysnet243" python3 "$BRIDGE" funnel-check 2>&1)"; RC243=$?
 check "243 funnel-check timeout (rc)" 1 "$RC243"
 has "243 funnel-check timeout line" "funnel-check: TIMEOUT - TCP connected, but the TLS handshake got no answer within 1 s" "$OUT243"
-has "243 funnel-check hint with measured MTU" "eth0 MTU 1280, tailscale0 MTU 1280" "$OUT243"
-has "243 funnel-check hint names the cause" "MTU blackhole on a direct UDP path" "$OUT243"
+has "313 all hanging, foreign name silent: the entry is named" "a problem of the Funnel entry on Tailscale's side, not of this machine" "$OUT243"
+has "313 all hanging, foreign name silent: status page" "status.tailscale.com" "$OUT243"
+hasnt "313 all hanging, foreign name silent: no MTU hint" "MTU" "$OUT243"
+# #313: listeners on further loopback addresses: "foreign" holds the bridge's name and closes
+# on any other one (the entry works, the path behind it does not), "mute" never answers,
+# "cert" serves TLS with a certificate for another name
+cat > "$TMP/entry313.py" <<'EOF'
+import socket, ssl, sys, threading
+mode, ip, port, ready = sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4]
+s = socket.socket()
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind((ip, port))
+s.listen(16)
+open(ready, "w").write(str(s.getsockname()[1]))
+held = []
+def serve(c):
+    held.append(c)
+    if mode == "foreign" and b"box-1.example.ts.net" not in c.recv(8192):
+        c.close()
+    elif mode == "cert":
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(sys.argv[5], sys.argv[6])
+        try:
+            ctx.wrap_socket(c, server_side=True)
+        except OSError:
+            pass
+while True:
+    threading.Thread(target=serve, args=(s.accept()[0],), daemon=True).start()
+EOF
+entry313() { # mode ip port ready-file [cert key]
+    python3 "$TMP/entry313.py" "$@" &
+    PIDS="$PIDS $!"
+    for _ in $(seq 1 50); do [ -s "$4" ] && break; sleep 0.1; done
+}
+FC313() { # port: funnel-check with a 1 s limit per step
+    FC env CREDO_REMOTE_BRIDGE_PROBE_PORT="$1" CREDO_REMOTE_BRIDGE_PROBE_TIMEOUT=1 \
+        CREDO_REMOTE_BRIDGE_SYS_NET="$TMP/sysnet243" python3 "$BRIDGE" funnel-check 2>&1
+}
+entry313 foreign 127.0.0.1 0 "$TMP/foreign313.port"
+OUT313="$(FC313 "$(cat "$TMP/foreign313.port")")"; RC313=$?
+check "313 hanging, foreign name answered (rc)" 1 "$RC313"
+has "313 hanging, foreign name answered: measured MTU" "eth0 MTU 1280, tailscale0 MTU 1280" "$OUT313"
+has "313 hanging, foreign name answered: MTU cause" "MTU blackhole on a direct UDP path" "$OUT313"
+hasnt "313 hanging, foreign name answered: no entry problem" "Tailscale's side" "$OUT313"
+# several entries on the bridge's port: 127.0.0.1 is the bridge itself
+entry313 mute 127.0.0.2 "$PORT5" "$TMP/m2.port"
+entry313 mute 127.0.0.3 "$PORT5" "$TMP/m3.port"
+entry313 mute 127.0.0.4 "$PORT5" "$TMP/m4.port"
+entry313 mute 127.0.0.5 "$PORT5" "$TMP/m5.port"
+entry313 cert 127.0.0.6 "$PORT5" "$TMP/m6.port" "$C/server.crt" "$C/server.key"
+echo "127.0.0.1 127.0.0.2" > "$TMP/dns243.ips"
+OUT313="$(FC313 "$PORT5")"; RC313=$?
+check "313 one hanging among several (rc)" 1 "$RC313"
+has "313 one hanging: header lists every address" "funnel-check: box-1.example.ts.net -> 127.0.0.1, 127.0.0.2 (public resolver" "$OUT313"
+check "313 one hanging: ok line of the working address" 1 "$(grep -c '^funnel-check: ok - TLS handshake .*127\.0\.0\.1' <<<"$OUT313")"
+check "313 one hanging: TIMEOUT line of the hanging address" 1 "$(grep -c '^funnel-check: TIMEOUT - .*127\.0\.0\.2' <<<"$OUT313")"
+has "313 one hanging: the entry is named" "127.0.0.2: a problem of the Funnel entry on Tailscale's side, not of this machine" "$OUT313"
+hasnt "313 one hanging: no MTU hint" "MTU" "$OUT313"
+# in parallel: four hanging addresses need 1 + 1 s each, 8 s one after the other
+echo "127.0.0.2 127.0.0.3 127.0.0.4 127.0.0.5" > "$TMP/dns243.ips"
+T313=$(date +%s%N)
+OUT313="$(FC313 "$PORT5")"
+T313=$(( ($(date +%s%N) - T313) / 1000000 ))
+check "313 four hanging: one line each" 4 "$(grep -c '^funnel-check: TIMEOUT - ' <<<"$OUT313")"
+check "313 four hanging: probed in parallel (took $T313 ms)" 1 "$([ "$T313" -lt 6000 ] && echo 1)"
+# nothing listens on 127.0.0.7; a wrong certificate on 127.0.0.6
+echo "127.0.0.1 127.0.0.6 127.0.0.7" > "$TMP/dns243.ips"
+OUT313="$(FC313 "$PORT5")"; RC313=$?
+check "313 refused and wrong certificate (rc)" 1 "$RC313"
+check "313 wrong certificate: FAILED with the reason" 1 "$(grep -c '^funnel-check: FAILED - TLS error .*CERTIFICATE_VERIFY_FAILED.*127\.0\.0\.6' <<<"$OUT313")"
+check "313 refused: FAILED with the reason" 1 "$(grep -c '^funnel-check: FAILED - no TCP connection (ConnectionRefusedError).*127\.0\.0\.7' <<<"$OUT313")"
+has "313 refused and wrong certificate: how many work" "1 of 3" "$OUT313"
+echo "127.0.0.1" > "$TMP/dns243.ips"
 # status --probe runs the same check after the status lines
 OUT243="$(FC env CREDO_REMOTE_BRIDGE_PROBE_PORT="$PORT5" python3 "$BRIDGE" status --probe 2>&1)"
 has "243 status --probe prints the public path line" "public path: " "$OUT243"
