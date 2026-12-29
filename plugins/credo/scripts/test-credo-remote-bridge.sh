@@ -1022,6 +1022,23 @@ for i in range(3):
 os.environ["PATH"] = path_keep
 ok("313 no bash: one clear line, no line per event", len(logged) == 1
    and "no push channel" in logged[0] and "bash" in logged[0] and "ntfy failed" not in logged[0])
+# #313: a lost DNS packet does not drop a whole address family: the first query of each type
+# gets no answer here, the second one does
+def lossy_dns(sock, seen):
+    while len(seen) < 4:
+        q, a = sock.recvfrom(512)
+        seen.append(q[-3])
+        if seen.count(q[-3]) == 2:
+            rd = socket.inet_pton(*((socket.AF_INET6, "2001:db8::1") if q[-3] == 28
+                                    else (socket.AF_INET, "203.0.113.10")))
+            sock.sendto(q[:2] + b"\x81\x80\x00\x01\x00\x01\x00\x00\x00\x00" + q[12:] + b"\xc0\x0c"
+                        + q[-4:-2] + b"\x00\x01\x00\x00\x00\x3c" + len(rd).to_bytes(2, "big") + rd, a)
+ds, seen = socket.socket(socket.AF_INET, socket.SOCK_DGRAM), []
+ds.bind(("127.0.0.1", 0))
+rb.threading.Thread(target=lossy_dns, args=(ds, seen), daemon=True).start()
+ok("313 dns: a lost query is asked again, both families come back",
+   rb.dns_resolve("box-1.example.ts.net", "127.0.0.1:%d" % ds.getsockname()[1], 0.5)
+   == ["203.0.113.10", "2001:db8::1"] and seen == [1, 1, 28, 28])
 # #313: verdict of funnel-check from the results per address
 def fv(*rs):
     rc, lines, mtu = rb.funnel_verdict([dict(zip(("ip", "state", "foreign"), r)) for r in rs])

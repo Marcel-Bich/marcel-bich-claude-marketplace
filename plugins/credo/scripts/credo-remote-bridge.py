@@ -1185,7 +1185,7 @@ def ntfy(title, body):
                 NO_PUSH_CHANNEL.set()
             if first:
                 log("no push channel on this host (bash is missing): ntfy pushes are skipped, "
-                    "the events are only in this log")
+                    "the events are only in this log and in audit.log")
         except (OSError, subprocess.SubprocessError):
             log("ntfy failed: %s" % title)
     t = threading.Thread(target=run, daemon=True)
@@ -3805,15 +3805,18 @@ def resolver_addr(server):
     return host, port
 
 
-def dns_resolve(name, server, timeout=3.0):
+def dns_resolve(name, server, timeout=2.0):
     """A and AAAA records of name from one resolver (resolver_addr forms), [] on any
-    failure. Bounded: one UDP query per type, timeout seconds each."""
+    failure. Bounded: at most two UDP queries per type, timeout seconds each. The second one
+    is for a lost packet: without it a whole address family would silently go untested."""
     addr = resolver_addr(server)
     if addr is None:
         return []
     host, port = addr
     out = []
-    for qtype in (1, 28):
+    pending = [1, 1, 28, 28]
+    while pending:
+        qtype = pending.pop(0)
         qid = secrets.randbelow(65536)
         try:
             fam = socket.AF_INET6 if ":" in host else socket.AF_INET
@@ -3824,6 +3827,7 @@ def dns_resolve(name, server, timeout=3.0):
         except (OSError, ValueError, UnicodeError):
             continue
         out += dns_parse_answers(data, qid, qtype)
+        pending = [t for t in pending if t != qtype]     # answered, no second query
     return list(dict.fromkeys(out))
 
 
@@ -11807,8 +11811,8 @@ def main(argv=None):
     sub.add_parser("stop")
     s = sub.add_parser("status")
     s.add_argument("--probe", action="store_true", help="also run funnel-check")
-    s = sub.add_parser("funnel-check", help="connect to the bridge through its public Funnel "
-                       "address (public DNS) and report ok or timeout (#243)")
+    s = sub.add_parser("funnel-check", help="connect to the bridge through every public Funnel "
+                       "address (public DNS), one result each, and name the cause (#243, #313)")
     s.add_argument("--host", help="the public name (default: the running bridge's name)")
     sub.add_parser("ensure")
     s = sub.add_parser("pair")
