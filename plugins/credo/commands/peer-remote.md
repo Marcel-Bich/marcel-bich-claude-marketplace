@@ -658,16 +658,30 @@ steps and the paste text the script prints in English.
   handshake deadline (`hs_deadline`). A connection that closes early or sends something
   else than TLS is a scanner and does not count. When the count reaches 2 (`BROKEN`), one
   ntfy push goes out (at most one per hour), and one more when a public handshake works
-  again. `status --probe` also runs `funnel-check`. Only when the MTU check
+  again. The line, the log and the push name both possible causes (a hanging Funnel entry on
+  Tailscale's side, or an MTU problem); `funnel-check` tells them apart. A host without
+  `bash` (the mailbox container) has no push channel: the log says so once, at the first
+  push. `status --probe` also runs `funnel-check`. Only when the MTU check
   (see `start`) finds a problem, `status` adds an `mtu: WARNING` line with the fix lines.
   Its `modules:` line is `ok`, or `MISSING <files>` when a credo module the bridge imports
   is missing or not importable (an incomplete scripts copy: copy the whole `credo/` folder).
-- `funnel-check [--host <name>]`: connect to the bridge through its PUBLIC Funnel address
-  the way ChatGPT does (the name resolved by the public resolver `probe_resolver`, then TLS
-  and one HTTP request) and print `ok` with the timings, or `TIMEOUT` with a hint and the
-  measured MTU of the default-route interface (usually `eth0`) and `tailscale0`, plus the
-  MTU check's fix lines when it finds a problem. Exit 0 ok, 1 broken, 2 no verdict (no host, or
-  only a tailnet address: then the probe would go over the tailnet and prove nothing).
+- `funnel-check [--host <name>]`: connect to the bridge through EVERY public Funnel entry
+  address of its name, all at the same time, the way ChatGPT does (the name resolved by the
+  public resolver `probe_resolver`, then TLS and one HTTP request). It prints one line per
+  address: `ok` with the timings (marked `SLOW` when the TLS handshake took more than 3 s),
+  `TIMEOUT`, `FAILED` with the reason, or `SKIPPED` (an IPv6 address on a machine without
+  IPv6; it does not count). An address whose TLS handshake gets no answer is asked again
+  with a foreign server name (`example.com`). The verdict follows:
+  - Some addresses work and others hang, or a hanging one is silent for the foreign name
+    too: a problem of the Funnel entry on Tailscale's side, not of this machine. Look at
+    status.tailscale.com and retry (clients pick an address at random).
+  - No address works and the hanging ones answer the foreign name: the MTU hint with the
+    measured MTU of the default-route interface (usually `eth0`) and `tailscale0`, plus the
+    MTU check's fix lines when it finds a problem.
+
+  Exit 0 all addresses ok, 1 at least one broken, 2 no verdict (no host, no address
+  this machine has a route to, or only a tailnet address: then the probe would go over the
+  tailnet and prove nothing).
 - `start` / `stop`: switch the bridge on (enabled marker, certificate, server, Funnel) or
   off. While on, every Claude Code session start keeps it running (SessionStart hook,
   `ensure`), also after plugin updates. `start` (and `status`) also run the MTU check. The
@@ -1220,12 +1234,21 @@ that failed before the bridge could answer. `agent-setup` tells the agent to ret
 lines in `bridge.log`.
 
 Check:
-Run `funnel-check` (or `status --probe`). It connects through the public Funnel address
-like ChatGPT does; `TIMEOUT - TCP connected, but the TLS handshake got no answer` confirms
-it. `start` and `status` already check the most common cause (an outer MTU below the
+Run `funnel-check` (or `status --probe`). It connects through every public Funnel entry
+address like ChatGPT does; `TIMEOUT - TCP connected, but the TLS handshake got no answer`
+confirms the symptom, and the lines below it name the cause.
+
+- `a problem of the Funnel entry on Tailscale's side`: one or more entry addresses hang.
+  Typical sign: calls fail only sometimes, because clients pick an address at random.
+  Nothing on this machine is wrong and no MTU change helps. Look at
+  https://status.tailscale.com, retry, and run `funnel-check` again later.
+- `likely an MTU blackhole`: the entries answer, but the path from them to this machine
+  loses packets. The rest of this section is about that case.
+
+`start` and `status` already check the most common cause (an outer MTU below the
 tailscale MTU plus 80) and print an `mtu: WARNING` line with the exact fix commands.
 
-Cause:
+Cause (MTU):
 The Funnel ingress reaches this machine over a DIRECT UDP (WireGuard) path, and that
 path loses packets above a certain size. Small packets (the ClientHello, pings) pass; the
 full-size TLS segments with the certificate are lost, so the handshake stalls. A typical
