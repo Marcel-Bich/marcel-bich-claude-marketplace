@@ -203,6 +203,19 @@ chmod -R u+w build"
 expect deny  "$T" "cat <<E | sh
 cd /srv/data/app && chmod -R u+w build
 E"
+# a backslash, a comment after ")" or a carriage return can hide the pipe or the line end from the guard
+expect deny  "$T" $'cd; mkdir x || \\\n# go on\ncd /srv/data/app && chmod -R go+w Documents'
+expect deny  "$T" $'cd; true | \\\n\ncd /srv/data/app && chmod -R 777 Documents'
+expect deny  "$T" $'cd; echo \\>|\ncd /srv/data/app && chmod -R 777 Documents'
+expect deny  "$T" $'cd; echo \\ #|\ncd /srv/data/app && chmod -R 777 Documents'
+expect deny  "$T" $'cd; echo \\;#|\ncd /srv/data/app && chmod -R 777 Documents'
+expect deny  "$T" $'cd(\\\n){ :; }\ncd\ncd /srv/data/app && chmod -R 777 Documents'
+expect deny  "$T" $'(true)#; cd /srv/data/app &&\nchmod -R 777 etc'
+expect deny  "$T" $'cd /srv/data/app &&\r\nchmod -R 777 etc'
+expect deny  "$T" "BASH_ALIASES[cd]=true; cd /srv/data/app && chmod -R 777 etc"
+expect deny  "$T" "ssh box-1 'chmod -R 777 ~/mnt/c/Windows/System32'"
+expect deny  "$T" "ssh box-1 'chmod -R 777 ~/home/u'"
+expect deny  "$T" "cd /mnt/c/Config.Msi/a && chmod -R 777 b"
 # only the understood forms pass: a longer command keeps the old rule
 expect deny  "$T" "cd /srv/data/app && chmod -R u+w build && echo $(printf 'x%.0s' {1..10000})"
 expect_lines() { # want, commands on stdin (one per line)

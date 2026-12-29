@@ -1362,10 +1362,11 @@ PERMISSION_MAX_LENGTH = 10000
 MIDDLE_RE = re.compile(r"[ \t]*(?:mkdir|git|npm|ls|cp|mv|tar|touch|unzip|echo)(?:[ \t][=:,~ \t%s]*)?" % PLAIN)
 # in the rest of the command: another chmod, whatever can give cd, ~ or $USER another meaning or put another folder
 # behind a name (function, link, mount), a ".." step, a root path that is not proven ordinary
-RISKY_REST_RE = re.compile(r"\b(?:chmod|chown|HOME|USER|function|alias|eval|trap|enable|ln|mount)\b|\(\s*\)|"
+RISKY_REST_RE = re.compile(r"\b(?:chmod|chown|HOME|USER|function|alias|BASH_ALIASES|eval|trap|enable|ln|mount)\b|\(\s*\)|"
                            r"(?<!\.)\.\.(?![\w.])|(?<![\w.:/-])[/~]|:/(?!/)")
 # below /mnt/<drive>: the Windows system folders and those of a mounted Linux system
-DRIVE_SYSTEM_DIRS = SYSTEM_TREES | {"home", "efi", "perflogs", "windows.old", "msocache"} | set(WIN_SYSTEM_DIRS)
+DRIVE_SYSTEM_DIRS = SYSTEM_TREES | {"home", "efi", "perflogs", "windows.old", "msocache",
+                                     "config.msi"} | set(WIN_SYSTEM_DIRS)
 
 
 def ordinary_folder(path):
@@ -1400,7 +1401,7 @@ def literal_path(word):
     match = PLAIN_PATH_RE.fullmatch(word)
     if not match or match.group(2) and match.group(1) == "'" or match.group(2) == "~" and match.group(1):
         return None  # a quoted ~ and a single-quoted $HOME are no home
-    if match.group(2) and match.group(3).split("/")[1].lower() in SYSTEM_TREES:
+    if match.group(2) and match.group(3).split("/")[1].lower() in SYSTEM_TREES | {"home", "mnt", "media", "dev"}:
         return None  # ~/etc is /etc for a user whose home is / (ssh to a small box)
     return (home() if match.group(2) else "") + match.group(3)
 
@@ -1430,8 +1431,8 @@ def without_ordinary_permissions(text, protected):
     """The script text without its proven chmod and chown commands. Only "&&" links a cd to them: after ";" or
     "||", or in a pipe, the chmod may run in the old folder."""
     mask = quote_mask(text)
-    if "<<" in text or re.search(r"['\"\\]", text) and not any(mask):
-        return text  # a heredoc, or quotes that cannot be read
+    if re.search(r"<<|\\|\)#|[^\S \t\n]", text) or re.search("['\"]", text) and not any(mask):
+        return text  # a heredoc, a backslash (may join lines), an odd comment or blank, quotes that cannot be read
     separators = [m for m in SEPARATOR_RE.finditer(text) if not mask[m.start()]]
     rest, folder, before, start = [], None, "\n", 0
     for separator in separators + [None]:
@@ -1466,7 +1467,8 @@ def permission_target_critical(cmd, crit):
 
     Any critical path of the command counts, as the target may come from a cd, a variable, a link or a pipe. The
     only way out is a command whose every chmod and chown is proven harmless (cd /home/u/project && chmod -R u+w
-    build; chmod -R u+w /srv/data/app/build) and whose rest names ordinary paths only."""
+    build; chmod -R u+w /srv/data/app/build) and whose rest names ordinary paths only. A link
+    that this machine cannot show (on the ssh host, or made by the same command) is not seen."""
     if not crit.search(cmd):
         return False
     if len(cmd) > PERMISSION_MAX_LENGTH:
