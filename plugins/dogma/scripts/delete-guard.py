@@ -1401,7 +1401,7 @@ def literal_path(word):
     match = PLAIN_PATH_RE.fullmatch(word)
     if not match or match.group(2) and match.group(1) == "'" or match.group(2) == "~" and match.group(1):
         return None  # a quoted ~ and a single-quoted $HOME are no home
-    if match.group(2) and match.group(3).split("/")[1].lower() in SYSTEM_TREES | {"home", "mnt", "media", "dev"}:
+    if match.group(2) and match.group(3).split("/")[1].lower() in SYSTEM_TREES | {"home", "mnt", "media"}:
         return None  # ~/etc is /etc for a user whose home is / (ssh to a small box)
     return (home() if match.group(2) else "") + match.group(3)
 
@@ -1433,6 +1433,8 @@ def without_ordinary_permissions(text, protected):
     mask = quote_mask(text)
     if re.search(r"<<|\\|\)#|[^\S \t\n]", text) or re.search("['\"]", text) and not any(mask):
         return text  # a heredoc, a backslash (may join lines), an odd comment or blank, quotes that cannot be read
+    if any("#" in line and "|" in line for line in text.split("\n")):
+        return text  # a "#" that is no comment (in backticks, nested quotes, arithmetic) would hide the pipe
     separators = [m for m in SEPARATOR_RE.finditer(text) if not mask[m.start()]]
     rest, folder, before, start = [], None, "\n", 0
     for separator in separators + [None]:

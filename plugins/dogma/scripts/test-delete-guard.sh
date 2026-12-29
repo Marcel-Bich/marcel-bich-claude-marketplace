@@ -216,6 +216,11 @@ expect deny  "$T" "BASH_ALIASES[cd]=true; cd /srv/data/app && chmod -R 777 etc"
 expect deny  "$T" "ssh box-1 'chmod -R 777 ~/mnt/c/Windows/System32'"
 expect deny  "$T" "ssh box-1 'chmod -R 777 ~/home/u'"
 expect deny  "$T" "cd /mnt/c/Config.Msi/a && chmod -R 777 b"
+# a "#" that is no comment does not hide the pipe behind it
+expect deny  "$T" $'cd; echo `ls # x` |\ncd /srv/data/app && chmod -R 777 Documents'
+expect deny  "$T" $'cd; test -n "${x%%" #"*}" ||\ncd /srv/data/app && chmod -R 777 Documents'
+expect deny  "$T" $'cd; ((x=1 #2)) |\ncd /srv/data/app && chmod -R 777 Documents'
+expect deny  "$T" $'cd; echo "${x:-"\'"}" | # \'\ncd /srv/data/app && chmod -R 777 Documents'
 # only the understood forms pass: a longer command keeps the old rule
 expect deny  "$T" "cd /srv/data/app && chmod -R u+w build && echo $(printf 'x%.0s' {1..10000})"
 expect_lines() { # want, commands on stdin (one per line)
@@ -437,7 +442,7 @@ run_home() { # home command -> deny or allow
     case "$out" in *'"deny"'*) echo deny ;; *) echo allow ;; esac
 }
 # a recursive chmod below the home: the project folder passes, the home and its first level do not
-for cmd in "cd ~/proj && chmod -R u+w build" "cd \$HOME/proj/a && chmod -R u+w build" \
+for cmd in "cd ~/proj && chmod -R u+w build" "cd ~/dev/app && chmod -R u+w build" "cd \$HOME/proj/a && chmod -R u+w build" \
         "cd \"\$HOME/proj/a\" && chmod -R u+w build" "chmod -R u+w ~/proj/a/build"; do
     got="$(run_home /home/u "$cmd")"
     if [ "$got" = allow ]; then PASS=$((PASS + 1)); else FAIL=$((FAIL + 1)); echo "FAIL want allow got $got: $cmd"; fi
