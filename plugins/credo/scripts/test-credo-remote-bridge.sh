@@ -1046,7 +1046,7 @@ ok("313 verdict: only refused", fv((A, "failed"))[::2] == (1, False) and "Funnel
 ok("313 verdict: ok + refused is broken", fv((A, "ok"), (B, "failed"))[::2] == (1, False)
    and "1 of 2" in fv((A, "ok"), (B, "failed"))[1])
 ok("313 verdict: an address without a route here does not count", fv((A, "ok"), (D, "skipped"))[::2] == (0, False))
-ok("313 verdict: only addresses without a route", fv((D, "skipped"))[::2] == (1, False)
+ok("313 verdict: only addresses without a route", fv((D, "skipped"))[::2] == (2, False)
    and "no address could be tested" in fv((D, "skipped"))[1])
 # an IPv6 address on a machine without IPv6 is skipped, an unreachable IPv4 address is a failure
 import errno
@@ -1056,6 +1056,7 @@ def no_route(*a, **k):
 rb.socket.create_connection = no_route
 ok("313 no IPv6 route: skipped", rb.probe_entry("box-1.example.ts.net", D, 443, 1, None)["state"] == "skipped")
 ok("313 no IPv4 route: failed", rb.probe_entry("box-1.example.ts.net", A, 443, 1, None)["state"] == "failed")
+ok("313 a slow handshake is marked, a normal one is not", "SLOW" in rb.slow_note(6.0) and rb.slow_note(0.4) == "")
 rb.socket.create_connection = conn_keep
 # #296: the handshake deadline: default 10 s, config key, env override, clamped
 env_keep = os.environ.pop("CREDO_REMOTE_BRIDGE_HS_DEADLINE", None)

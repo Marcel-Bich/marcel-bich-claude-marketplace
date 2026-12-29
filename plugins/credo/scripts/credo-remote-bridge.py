@@ -3734,6 +3734,7 @@ def public_path_line(d):
 # ---------------------------------------------------------------------------
 PROBE_RESOLVER = "1.1.1.1"
 PROBE_TIMEOUT = 8.0
+PROBE_SLOW = 3.0             # seconds: a working entry whose TLS handshake takes longer is marked
 PROBE_FOREIGN_NAME = "example.com"       # reserved (RFC 2606), never served by a Funnel entry
 
 
@@ -4044,6 +4045,12 @@ def probe_foreign(ip, port, timeout):
     return "answered"
 
 
+def slow_note(secs):
+    """The mark behind an ok result whose TLS handshake was slow, "" for a normal one."""
+    return "; SLOW - the TLS handshake normally takes well under a second" \
+        if secs > PROBE_SLOW else ""
+
+
 def probe_entry(host, ip, port, timeout, ctx):
     """Connect to one Funnel entry address the way ChatGPT does: TCP, TLS, one HTTP request.
     Returns {"ip", "state", "text"}: state is "ok", "hang" (no answer after the TCP
@@ -4095,8 +4102,8 @@ def probe_entry(host, ip, port, timeout, ctx):
     m = re.match(rb"HTTP/1\.[01] (\d{3})", data)
     if not m:
         return res("failed", "FAILED - no HTTP answer after the TLS handshake")
-    return res("ok", "ok - TLS handshake %.2f s, HTTP %s after %.2f s over the public Funnel path"
-               % (t2 - t1, m.group(1).decode(), time.monotonic() - t0))
+    return res("ok", "ok - TLS handshake %.2f s, HTTP %s after %.2f s over the public Funnel path%s"
+               % (t2 - t1, m.group(1).decode(), time.monotonic() - t0, slow_note(t2 - t1)))
 
 
 def funnel_verdict(results):
@@ -4124,14 +4131,14 @@ def funnel_verdict(results):
         lines.append("the second probe could not connect, so the cause is open (a hanging Funnel "
                      "entry on Tailscale's side or the path to this machine); run funnel-check "
                      "again")
-    return (0 if ok and len(ok) == len(tried) else 1), lines, \
-        bool(hang) and not entry and not unclear
+    rc = 2 if not tried else 0 if len(ok) == len(tried) else 1
+    return rc, lines, bool(hang) and not entry and not unclear
 
 
 def run_funnel_check(args):
     """Probe every public address of the bridge's name at the same time. Exit 0: all of them
     work; 1: at least one does not (timeout or error); 2: no verdict (no host, no public
-    address, or only a tailnet address)."""
+    address, only a tailnet address, or none this machine has a route to)."""
     host = getattr(args, "host", None) or probe_host()
     if not host:
         print("funnel-check: no public host (is Tailscale up? or set remote.bridge.host)")

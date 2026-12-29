@@ -668,7 +668,7 @@ steps and the paste text the script prints in English.
 - `funnel-check [--host <name>]`: connect to the bridge through EVERY public Funnel entry
   address of its name, all at the same time, the way ChatGPT does (the name resolved by the
   public resolver `probe_resolver`, then TLS and one HTTP request). It prints one line per
-  address: `ok` with the timings, `TIMEOUT`, `FAILED` with the reason, or `SKIPPED` (an IPv6
+  address: `ok` with the timings (marked `SLOW` when the TLS handshake took more than 3 s), `TIMEOUT`, `FAILED` with the reason, or `SKIPPED` (an IPv6
   address on a machine without IPv6; it does not count). An address whose TLS handshake gets
   no answer is asked again with a foreign server name (`example.com`). The verdict follows:
   - Some addresses work and others hang, or a hanging one is silent for the foreign name
@@ -678,8 +678,9 @@ steps and the paste text the script prints in English.
     measured MTU of the default-route interface (usually `eth0`) and `tailscale0`, plus the
     MTU check's fix lines when it finds a problem.
 
-  Exit 0 all addresses ok, 1 at least one broken, 2 no verdict (no host, or only a tailnet
-  address: then the probe would go over the tailnet and prove nothing).
+  Exit 0 all addresses ok, 1 at least one broken, 2 no verdict (no host, no address
+  this machine has a route to, or only a tailnet address: then the probe would go over the
+  tailnet and prove nothing).
 - `start` / `stop`: switch the bridge on (enabled marker, certificate, server, Funnel) or
   off. While on, every Claude Code session start keeps it running (SessionStart hook,
   `ensure`), also after plugin updates. `start` (and `status`) also run the MTU check. The
