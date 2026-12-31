@@ -1957,6 +1957,7 @@ o="$(helper own-rm "$ST/extracted")"
 contains "mtime older than birth refused" "modification time older than its birth" "$o"
 mkdir -p "$ST/sockdir"
 # bind by a relative name inside the dir: a long TMPDIR would exceed the 108-byte socket path limit
+# (such a name counts on the whole machine, so it carries the pid: a second run must not match it)
 cat > "$TMP/sock.py" <<'EOF'
 import os, socket, sys, time
 os.chdir(sys.argv[1])
@@ -1970,15 +1971,15 @@ if "stay" in sys.argv:
     open(sys.argv[3], "w").close()
     time.sleep(60)
 EOF
-python3 "$TMP/sock.py" "$ST/sockdir" daemon.sock
-check "socket fixture created" yes "$([ -S "$ST/sockdir/daemon.sock" ] && echo yes || echo no)"
+python3 "$TMP/sock.py" "$ST/sockdir" daemon$$.sock
+check "socket fixture created" yes "$([ -S "$ST/sockdir/daemon$$.sock" ] && echo yes || echo no)"
 # #306: a live socket (listening, only bound, datagram) stays refused, a dead one is no obstacle
 for kind in listen bound dgram; do
-    python3 "$TMP/sock.py" "$ST/sockdir" "$kind.sock" "$TMP/ready-$kind" stay "$kind" &
+    python3 "$TMP/sock.py" "$ST/sockdir" "$kind$$.sock" "$TMP/ready-$kind" stay "$kind" &
     SP=$!
     for _ in $(seq 1 50); do [ -e "$TMP/ready-$kind" ] && break; sleep 0.1; done
     o="$(helper own-rm "$ST/sockdir")"
-    contains "live socket ($kind) refused" "holds a socket, fifo or device ($ST/sockdir/$kind.sock)" "$o"
+    contains "live socket ($kind) refused" "holds a socket, fifo or device ($ST/sockdir/$kind$$.sock)" "$o"
     kill "$SP" 2>/dev/null; wait "$SP" 2>/dev/null
 done
 # the same name in use elsewhere is no obstacle, a bind through a symlinked folder is found
@@ -1995,7 +1996,7 @@ for _ in $(seq 1 50); do [ -e "$TMP/ready-sym" ] && break; sleep 0.1; done
 o="$(helper own-rm "$ST/sockdir")"
 contains "live socket bound through a symlinked folder refused" "holds a socket, fifo or device ($ST/sockdir/sym.sock)" "$o"
 kill "$SP" 2>/dev/null; wait "$SP" 2>/dev/null
-python3 "$TMP/abs.py" "$TMP/othersock/daemon.sock" "$TMP/ready-other" & SPO=$!
+python3 "$TMP/abs.py" "$TMP/othersock/daemon$$.sock" "$TMP/ready-other" & SPO=$!
 for _ in $(seq 1 50); do [ -e "$TMP/ready-other" ] && break; sleep 0.1; done
 mkfifo "$ST/sockdir/pipe"
 o="$(helper own-rm "$ST/sockdir")"

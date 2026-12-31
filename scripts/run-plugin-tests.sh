@@ -73,9 +73,16 @@ for p in $plugins; do
             continue
         fi
         # in the background + wait, so a signal reaches the trap at once
-        TMPDIR="$RUN_TMP" bash "$t" >/dev/null 2>&1 </dev/null &
+        TMPDIR="$RUN_TMP" bash "$t" >"$RUN_TMP/.suite.log" 2>&1 </dev/null &
         child=$!
-        wait "$child" || { child=""; echo "FAIL $t"; exit 1; }
+        wait "$child" || {
+            child=""
+            echo "FAIL $t"
+            # the output of a failed suite, else a failure that does not come back stays unexplained
+            grep -aE '^ *(FAIL|not ok)' "$RUN_TMP/.suite.log" | cut -c1-300 | head -n 20
+            tail -n 15 "$RUN_TMP/.suite.log" | cut -c1-300
+            exit 1
+        }
         child=""
         count=$((count + 1))
     done
