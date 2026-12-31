@@ -48,12 +48,16 @@ esac
 # One temp root per run: every suite gets TMPDIR below it, so whatever a suite leaves
 # behind is removed with it. The cleanup stops a still running suite first (its own trap
 # then stops its child processes) and removes only this root.
-RUN_TMP="$(mktemp -d "${TMPDIR:-/tmp}/pt.XXXXXX")" || exit 1
+# A long TMPDIR (e.g. the temp dir of a session) goes to /tmp instead: the suites bind unix
+# sockets below it, and a socket path may have at most 107 characters.
+TMP_ROOT="${TMPDIR:-/tmp}"
+[ "${#TMP_ROOT}" -le 40 ] || TMP_ROOT=/tmp
+RUN_TMP="$(mktemp -d "$TMP_ROOT/pt.XXXXXX")" || exit 1
 child=""
 cleanup() {
     if [ -n "$child" ]; then kill -TERM "$child" 2>/dev/null; wait "$child" 2>/dev/null; fi
     case "$RUN_TMP" in
-        "${TMPDIR:-/tmp}"/pt.??????) rm -rf -- "$RUN_TMP" ;;
+        "$TMP_ROOT"/pt.??????) rm -rf -- "$RUN_TMP" ;;
         *) echo "refusing to remove unexpected temp root: '$RUN_TMP'" >&2 ;;
     esac
 }
