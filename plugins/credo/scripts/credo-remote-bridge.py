@@ -4698,6 +4698,16 @@ class Bridge(object):
                 and reg.holder(name) in (None, key)
         return name if ok else None
 
+    def still_paired(self, msg_id, name):
+        """#315 mailbox: is the client that sent the queued message msg_id still paired for
+        agent `name`? A message can wait for hours (pc off); after a revoke it no longer
+        carries the agent's name. The conversation's binding may have moved on meanwhile."""
+        key = self.replies.owners.get(msg_id)
+        if not isinstance(key, str):
+            return False
+        self.store.refresh()
+        return (self.store.clients.get(key.split(":", 1)[0]) or {}).get("agent") == name
+
     def single(self):
         """True when at most one remote identity is live (nothing to keep apart then)."""
         return len(self.identities.live(PEERS_LIVE_HOURS)) <= 1
@@ -8593,6 +8603,10 @@ class MailboxFed(object):
         for m in out:
             if "text" in m:
                 m["text"] = defang(m.get("text") or "")
+            frm = m.get("from")
+            if isinstance(frm, dict) and frm.get("paired_agent") \
+                    and not self.bridge.still_paired(m.get("fid"), frm["paired_agent"]):
+                m["from"] = {k: v for k, v in frm.items() if k != "paired_agent"}
         resp["messages"] = fed_fit(out, FED_BODY_MAX - jlen(resp) - FED_MARGIN)
         return resp
 
@@ -8731,7 +8745,7 @@ POST_KEYS = ("fid", "type", "to_handle", "from", "session", "kind", "at")
 FED_ITEM_KEYS = ("fid", "type", "to_handle", "from", "session", "kind", "at", "text", "code",
                  "req", "ok", "reason", "link", "receipts", "target", "from_handle",
                  "superseded_by", "state", "delivered_at", "recipient", "agent", "ids",
-                 "stamped")
+                 "stamped", "cut")
 POST_FINAL = ("delivered", "dropped", "full", "expired", "retracted", "pc")
 #             pc (#315): a post to an agent that went to the pc queue instead
 
@@ -8994,30 +9008,33 @@ class PcFed(object):
         federation queue (own cap queue_max, lifetime queue_ttl_hours) and crosses
         defanged and unstamped. None when the queue is full. agent: a post --to <agent> the
         mailbox gets (#315, queue_agent_post)."""
-        text = mask_pair_codes(text)[:MAX_REPLY]
+        text = mask_pair_codes(text)
+        cut = {"cut": True} if len(text) > MAX_REPLY else {}   # the chat has to see that
+        text = text[:MAX_REPLY]
         if agent is not None:
-            return self.queue_agent_post(session, handle, text, kind, at, fid, agent)
+            return self.queue_agent_post(session, handle, text, kind, at, fid, agent, cut)
         with self.lock:
             self.post_meta.pop(fid, None)
             self.post_meta[fid] = {"session": session, "to_handle": handle,
                                    "at": at if isinstance(at, str) and AT_RE.match(at)
                                    else iso_now()}
-        entry = self.queue({"type": "post", "fid": fid, "to_handle": handle,
-                            "session": session, "kind": kind, "at": at, "text": text},
-                           post_fid=fid)
+        entry = self.queue(dict({"type": "post", "fid": fid, "to_handle": handle,
+                                 "session": session, "kind": kind, "at": at, "text": text},
+                                **cut), post_fid=fid)
         if entry is None:
             self.post_status(fid, "full")
         audit("post_fed_peer", session=session[:8], target=handle, length=len(text),
               queued=entry is not None)
         return entry
 
-    def queue_agent_post(self, session, handle, text, kind, at, fid, agent):
+    def queue_agent_post(self, session, handle, text, kind, at, fid, agent, cut):
         """#315: a post --to <agent> for the agent's conversation on the mailbox: stamped here
         like a post on the pc and sent as it is. raw (never sent) is kept, so the post goes to
         the pc queue instead whenever the mailbox does not get it (agent_posts_sweep, a
         refusal in apply) - at once when that is already clear. None then, else the entry."""
         e = {"type": "post", "fid": fid, "to_handle": handle, "session": session,
              "kind": kind, "at": at, "agent": agent, "raw": text}
+        e.update(cut)
         a = paired_agent_entry(agent)
         with self.lock:
             known = [p["handle"] for p in agent_mailbox_rows(
@@ -9056,7 +9073,8 @@ class PcFed(object):
                 there = any(i.get("message_id") == fid for i in r.items)
             if not there:
                 r.add(e.get("session") or "", e.get("raw") or "", None, e.get("at"),
-                      e.get("kind"), to=e["agent"], item_id=fid, posted=True, authored=True)
+                      e.get("kind"), to=e["agent"], item_id=fid, posted=True, authored=True,
+                      cut=e.get("cut") is True)
             self.outbox = [x for x in self.outbox if x.get("fid") != fid]
             self.post_meta.pop(fid, None)
             self._set_status(fid, "pc")
@@ -9148,6 +9166,12 @@ class PcFed(object):
                 if "text" in w and not w.get("stamped"):
                     w["text"] = defang(w["text"])
                 waiting.append(w)
+            if any(w.get("type") == "post" and w.get("agent") for w in waiting) \
+                    and not self._save():
+                # #315: "it may be on the mailbox" has to survive a crash during this call,
+                # else the post would go to the pc queue as well after the restart
+                self.not_sent(set(w["fid"] for w in waiting))
+                raise StateNotWritten()
             since, epoch = self.mailbox_seq, self.epoch
         for e in old:
             if e.get("type") == "post":
@@ -10634,10 +10658,7 @@ def _run_post(args):
     # #315: the agent polls the mailbox and not the pc: the post goes out there
     route, no_route = None, ""
     if agent is not None and not args.in_reply_to and kind != "ack":
-        reg = Identities()
-        holder = reg.holder(agent["name"])
-        route, no_route = agent_mailbox_route(
-            agent, reg.get(holder).get("polled") if holder else None)
+        route, no_route = agent_mailbox_route(agent, agent_pc_polled(agent["name"]))
         if route:
             fpeer = route
             ev["event"]["to_agent"] = agent["name"]
@@ -10847,6 +10868,19 @@ def agent_route_mailbox(mbx_polled, pc_polled, now=None):
     except (TypeError, ValueError):
         return False
     return 0 < m <= now and now - m <= AGENT_MBX_FRESH and m - q >= AGENT_MBX_LEAD
+
+
+def agent_pc_polled(name):
+    """#315: when the agent last polled the pc (0: never): its bound conversation, or a client
+    without conversation ids that is paired for it (that one is the agent without a binding)."""
+    reg = Identities()
+    clients = Store(sp("oauth-state.json")).clients
+    holder, best = reg.holder(name), 0.0
+    for k, e in reg.ids.items():
+        if k == holder or (not e.get("hash") and k in clients
+                           and (clients[k].get("agent") or agents()[0]["name"]) == name):
+            best = max(best, time_field(e.get("polled")))
+    return best
 
 
 def agent_mailbox_route(agent, pc_polled):

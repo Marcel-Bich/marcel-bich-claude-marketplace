@@ -973,12 +973,14 @@ Federation (when the pc bridge is linked and both run):
   defanged; only posts and answers to an agent cross as signed blocks.
 - The agent through the mailbox (#315), for the time its pc connector fails:
   - Who it is. The mailbox names the agent (`paired_agent`) only for a conversation whose
-    connector was paired there for exactly this agent (`pair --agent <name>`), that is bound to
+    connector was paired there for exactly this agent (`pair --agent <name>`; a plain `pair`
+    pairs for the first configured agent), that is bound to
     it and whose calls have the shape of the ChatGPT agent with a known client, which the
     platform sets. A normal or work chat that takes the agent's name gets the binding, but
     never this statement. The same holds for a connector paired for another agent or before any
     agent was configured. An MCP client other than ChatGPT that sends no conversation ids counts
     by its pairing alone. Without the statement (also from an older mailbox) nothing changes.
+    A message that still waits for the pc loses the statement when its connector is revoked.
   - What it is worth. The pc alone decides, with `mailbox_as_owner` in its own config. When
     it is on, the message gets the same owner note and bound-agent mark as on the pc
     connector, an own request stays an own request, and the header says `(through the

@@ -2795,6 +2795,7 @@ p("unknown_client", rank(send("own", "conv-unk", dict(DOTM, client_name=""), "x"
 for cid in ("old", "none"):
     mb.tool(cid, "conv-" + cid, DOTM, "rename", {"name": "Nova"})
     p("client_" + cid, rank(send(cid, "conv-" + cid, DOTM, "x")[1][1]))
+    p("row_" + cid, mb.br.paired_agent(mb.br.identities.holder("Nova")))   # no posts for it either
 r = mb.tool("rob", "conv-rob", DOTM, "rename", {"name": "Nova"})
 p("rob_takeover", r.get("code"))
 rb = mb.tool("rob", "conv-rob", DOTM, "list_sessions", {})["you"]
@@ -3128,6 +3129,25 @@ pc.br.replies.add(SID, "restart 2", to="Nova", item_id="e000000000000002")   # c
 pc.boot(); hook_pc()
 sync(2)
 p("restart_half", len(pc_items("e000000000000002")), len(mb_items("e000000000000002")))
+# the pc dies after the mailbox stored the post, before its answer; then no network: the
+# state on disk says the post may be there, so it is never offered on the pc too
+FC = "e0000000000000c1"
+pc.br.fed.queue_post(SID, b.identity_handle(dkey), "crash window", "message", None, FC, agent="Nova")
+sync(answer=False)
+pc.boot(); hook_pc()
+pc.br.fed.failed(OSError("down"))
+pc.br.agent_posts_sweep()
+p("pc_crash", len(pc_items(FC)), len(mb_items(FC)))
+sync(2)
+p("pc_crash_later", len(pc_items(FC)), len(mb_items(FC)), pc.br.fed.posts.get(FC))
+# a post cut at the size limit says so on both ways
+FC = "e0000000000000c2"
+pc.br.fed.queue_post(SID, b.identity_handle(dkey), "x" * (b.MAX_REPLY + 1), "message", None, FC, agent="Nova")
+sync()
+p("post_cut", [i.get("cut") for i in mb_items(FC)], verified(mb_items(FC)[0]["text"]) if mb_items(FC) else None)
+FC = "e0000000000000c3"
+pc.br.fed.queue_post(SID, "00000000", "x" * (b.MAX_REPLY + 1), "message", None, FC, agent="Nova")
+p("post_cut_pc", [i.get("cut") for i in pc_items(FC)])
 # the mailbox is unlinked while a post waits
 pc.br.fed.queue_post(SID, b.identity_handle(dkey), "unlinked", "message", None, "e000000000000003", agent="Nova")
 os.rename(b.sp("fed-link.json"), b.sp("fed-link.off"))
@@ -3171,6 +3191,18 @@ with pc.br.identities.lock:
     pc.br.identities.bindings.pop("Nova"); pc.br.identities._save()
 rc, out, mid = post({"to": "Nova", "text": ["mailbox only"]})
 p("mbx_only", len(pc_items(mid)), len(mb_items(mid)), rank(send("own", "conv-dot", DOTM, "x")[1][1]))
+# the agent on the pc is a client without conversation ids (no binding): its poll counts
+clients(pc, pleg="Nova", pother="Robin")
+pc.tool("pother", None, LEG, "wait_replies", {"timeout": 0})
+rc, out, mid = post({"to": "Nova", "text": ["other client polls"]})
+p("pc_other_client", len(pc_items(mid)), len(mb_items(mid)))
+pc.tool("pleg", None, LEG, "wait_replies", {"timeout": 0})
+rc, out, mid = post({"to": "Nova", "text": ["legacy client polls"]})
+p("pc_legacy_client", len(pc_items(mid)), len(mb_items(mid)))
+with pc.br.identities.lock:
+    for k in ("pleg", "pother"):
+        pc.br.identities.ids.pop(k)
+    pc.br.identities._save()
 # clocks: the mailbox clock runs an hour ahead; its poll was before the pc's
 pc.tool("own", "conv-pdot", DOTM, "rename", {"name": "Nova"}); polled(pc, pkey, 60)
 req, resp = sync()
@@ -3195,6 +3227,24 @@ pc.set(agents=[dict(AG[0], mailbox_as_owner=False)])
 p("status_off", *b.agent_trust_lines())
 pc.set(agents=AG)
 p("context", "always-on mailbox" in b.context_line(SID).split("Robin")[0], b.context_line(SID).count("That holds also when they come"))
+
+# 9. orders that wait for the pc: a moved binding keeps their rank, a revoke on the mailbox
+# (another process writes the file) takes it
+def waiting(change):
+    r = mb.tool("own", "conv-dot", DOTM, "send_message", {"session": SID, "text": "waits"})
+    n = len(pc.frames)
+    change()
+    sync()
+    return rank(pc.frames[-1][1]) if len(pc.frames) > n else r
+def move():
+    mb.tool("own", "conv-dot2", DOTM, "rename", {"name": "Nova"})
+def revoke():
+    mb.env()
+    mb.b.Store(mb.b.sp("oauth-state.json")).revoke_all()
+mb.tool("own", "conv-dot", DOTM, "rename", {"name": "Nova"})
+a = waiting(move)
+mb.tool("own", "conv-dot", DOTM, "rename", {"name": "Nova"})
+p("waiting", a, waiting(revoke))
 EOF
 mkdir -p "$TMP/u315/pc"
 CREDO_REMOTE_BRIDGE_DIR="$TMP/u315/pc" CREDO_REMOTE_BRIDGE_CONFIG_JSON='{"agents": [{"name": "Nova", "kind": "ChatGPT dot"}]}' \
@@ -3216,6 +3266,8 @@ u315 renamed_workchat none
 u315 unknown_client none
 u315 client_old none
 u315 client_none none
+u315 row_old None
+u315 row_none None
 u315 rob_takeover invalid_argument
 u315 as_owner_false Robin,none,True
 u315 dot_no_client owner
@@ -3266,6 +3318,10 @@ u315 lost_answer_renewed 0,1,1
 u315 mailbox_crash 0,1
 u315 restart 0,1
 u315 restart_half 1,0
+u315 pc_crash 0,1
+u315 pc_crash_later 0,1,delivered
+u315 post_cut "[True],True"
+u315 post_cut_pc "[True]"
 u315 unlinked 1
 u315 full 1
 u315 old_mailbox_post 1,True
@@ -3274,7 +3330,10 @@ u315 no_bridge_post 0,1
 u315 post_robin 1,0,True
 u315 pc_only 1,0
 u315 mbx_only 0,1,owner
+u315 pc_other_client 0,1
+u315 pc_legacy_client 1,0
 u315 clock_skew 1
+u315 waiting owner,none
 u315 list "[('Nova', True, True), ('Robin', False, False)]"
 check "315 status names the setting per agent" 1 "$(printf '%s\n' "$U315" | grep -c '^status=.*Nova: .*through the mailbox: yes.*Robin: .*through the mailbox: no')"
 check "315 status off" 1 "$(printf '%s\n' "$U315" | grep -c '^status_off=.*Nova: .*through the mailbox: no (mailbox_as_owner is off)')"
