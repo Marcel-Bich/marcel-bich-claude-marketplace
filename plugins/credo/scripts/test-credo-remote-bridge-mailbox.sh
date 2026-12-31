@@ -3339,6 +3339,671 @@ check "315 status names the setting per agent" 1 "$(printf '%s\n' "$U315" | grep
 check "315 status off" 1 "$(printf '%s\n' "$U315" | grep -c '^status_off=.*Nova: .*through the mailbox: no (mailbox_as_owner is off)')"
 u315 context True,1
 
+# --- 12e2. #316: answers to the agent's pc messages follow it to the mailbox ----------------
+# The harness of 12e (both roles in one process) without its cases, plus `post` and the outages.
+{
+    sed '/^# 1\. the allowed agent/,$d' "$TMP/unit315.py"
+    sed -n '/^signer = /,/^replies("own"/p' "$TMP/unit315.py" | sed '$d'
+    sed -n '/^class Clock/,/^dkey = /p' "$TMP/unit315.py"
+    sed -n '/^def down(exc)/,/^    return run$/p' "$TMP/unit315.py"
+    cat <<'EOF'
+import urllib.error
+pc.tool("own", "conv-pdot", DOTM, "list_sessions", {})
+pkey = pc.br.identities.holder("Nova")
+sync()
+OLD = 3000
+hooks = [0]
+
+
+def ask(text="how is the build?", client="own", conv="conv-pdot", shape=DOTM, age=OLD):
+    """A message of the agent (or a chat) over the pc connector, sent `age` seconds ago."""
+    mid = pc.tool(client, conv, shape, "send_message", {"session": SID, "text": text})["message_id"]
+    pc.br.replies.sent[mid]["t"] = time.time() - age
+    pc.br.replies._save()
+    return mid
+
+
+def hook(mid, text, kind=None):
+    """The Stop hook's file for the final reply to message mid, taken in by the bridge."""
+    hooks[0] += 1
+    pc.env()
+    rec = {"type": "bridge_reply", "session_id": SID, "chat_id": mid, "text": text, "ts": "2001-02-03T04:05:06Z"}
+    if kind:
+        rec["kind"] = kind
+    b.write_json(b.sp("inbox", "%05d.json" % hooks[0]), rec)
+    pc.br.replies.ingest()
+
+
+def held(side, mid):
+    return [i for i in side.br.replies.items if i.get("in_reply_to") == mid and i["kind"] != "ack"]
+
+
+def both(mid):
+    return "%d/%d" % (len(held(pc, mid)), len(held(mb, mid)))
+
+
+def box(mid):
+    return [e for e in pc.br.fed.outbox if e.get("in_reply_to") == mid]
+
+
+def away():
+    """The agent polls the mailbox and not the pc."""
+    polled(pc, pkey, 4000), polled(mb, dkey, 30)
+    sync()
+
+
+def home():
+    polled(pc, pkey, 20), polled(mb, dkey, 30)
+    sync()
+
+
+def sweep():
+    pc.env()
+    return pc.br.agent_posts_sweep()
+
+
+def waits(text="waits", mid=None):
+    """An answer that waits on the pc while the agent then turns to the mailbox."""
+    home()
+    mid = mid or ask()
+    hook(mid, text)
+    away()
+    return mid
+
+
+def fetch(mid=None, side=mb, conv=None, client="own", shape=DOTM):
+    a = {"timeout": 0}
+    if mid:
+        a["in_reply_to"] = mid
+    return side.tool(client, conv or ("conv-dot" if side is mb else "conv-pdot"), shape, "wait_replies", a)
+
+
+# 1. the automatic reply of the Stop hook: through the mailbox at once, stamped, for its message
+away()
+m = ask()
+n = len(pc.wakes)
+hook(m, "the build is green \U0001f600")
+sync(2)
+p("hook", both(m), len(pc.wakes) - n)
+g = fetch(m)["replies"]
+p("hook_item", len(g), g and g[0]["in_reply_to"] == m, g and g[0]["kind"], g and g[0].get("via"), g and verified(g[0]["text"]),
+  g and "kind: result\n" in g[0]["text"] and "to: Nova\n" in g[0]["text"] and "in-reply-to: %s\n" % m in g[0]["text"],
+  g and g[0]["session_id"] == SID, g and mb.wakes.count(g[0]["message_id"]))
+p("hook_once", len(fetch()["replies"]), len(fetch(side=pc, mid=m)["replies"]))
+polled(pc, pkey, 4000)
+sync()
+pc.env()
+p("hook_receipt", any(g[0]["message_id"] in json.dumps(e) for e in b.read_receipts()["items"]))
+p("ack_stays", [i["kind"] for i in pc.br.replies.items if i.get("in_reply_to") == m],
+  [i for i in mb.br.replies.items if i.get("in_reply_to") == m and i["kind"] == "ack"])
+
+# 2. `post --in-reply-to`: every kind, the way is named, the wake is the mailbox's
+away()
+for kind in ("result", "error", "question", "progress"):
+    m = ask()
+    n = len(pc.wakes)
+    rc, out, aid = post({"in_reply_to": m, "kind": kind, "text": [kind + " text"]})
+    p("post_" + kind, rc, both(m), held(mb, m) and held(mb, m)[0]["message_id"] == aid and held(mb, m)[0]["kind"] == kind,
+      "delivered to Nova through the mailbox" in out, len(pc.wakes) - n, mb.wakes.count(aid), "wake: none" in out)
+m = ask()
+rc, out, aid = post({"to": "Nova", "in_reply_to": m, "text": ["with --to"]})
+p("post_to", both(m), "delivered to Nova through the mailbox" in out)
+rc, out, _ = post({"in_reply_to": m, "kind": "ack", "text": ["seen"]})
+p("post_ack", [len([i for i in s.br.replies.items if i.get("in_reply_to") == m and i["text"] == "seen"]) for s in (pc, mb)])
+fetch()
+
+# 3. an answer that waits on the pc already follows: same id, same bytes, never on both
+m = waits("waiting answer")
+it = dict(held(pc, m)[0])
+p("wait_before", both(m))
+pc.br.wake.settled = []
+real_fetched = pc.br.wake.fetched
+pc.br.wake.fetched = lambda a=None, **k: pc.br.wake.settled.append((a, k.get("clean", True)))
+sweep()
+p("wait_between", both(m), len(box(m)), len(fetch(m, side=pc)["replies"]), ("Nova", False) in pc.br.wake.settled)
+pc.br.wake.fetched = real_fetched
+polled(pc, pkey, 4000)
+sync(2)
+g = held(mb, m)
+p("wait_after", both(m), g and g[0]["message_id"] == it["message_id"], g and g[0]["text"] == it["text"], g and g[0]["at"] == it["at"],
+  mb.wakes.count(it["message_id"]))
+sweep(); sync(2)
+p("wait_again", both(m), len(fetch(m)["replies"]), len(fetch(m)["replies"]))
+
+# 4. it stays: read on the pc, the agent polls the pc, sent after the last mailbox poll, the ack
+home()
+m = ask()
+hook(m, "read here")
+fetch(side=pc)
+it = held(pc, m)[0]
+away(); sweep()
+pc.br.fed.answer_out(it)   # a reader was faster than the move
+sync(2)
+p("stay_read", both(m))
+home()
+m = ask()
+hook(m, "pc is up")
+sweep(); sync(2)
+p("stay_pc", both(m))
+fetch(side=pc)
+away()
+m = ask(age=0)   # the pc connector just worked, the poll on the mailbox was before that
+hook(m, "just sent")
+sweep(); sync(2)
+p("stay_newer_message", both(m))
+polled(mb, dkey, 0)
+sync(); sweep(); sync(2)
+p("stay_newer_message_later", both(m))
+fetch()
+
+# 5. never an answer to an ordinary chat, also not one that took the agent's name
+away()
+got = []
+pc.tool("own", "conv-pchat", CHATM, "rename", {"name": "Papa"})
+for name, conv, shape in (("chat", "conv-pchat", CHATM), ("work", "conv-pwork", WORKM)):
+    if name == "work":
+        pc.tool("own", conv, shape, "rename", {"name": "Worker"})
+    m = ask(client="own", conv=conv, shape=shape)
+    hook(m, "for the " + name)
+    sweep(); sync(2)
+    got += [both(m), "BEGIN CREDO" in held(pc, m)[0]["text"]]
+    pc.tool("own", conv, shape, "rename", {"name": "Nova"})
+    m = ask(client="own", conv=conv, shape=shape)
+    hook(m, "for the renamed " + name)
+    sweep(); sync(2)
+    got.append(both(m))
+    pc.tool("own", conv, shape, "rename", {"name": "Other " + name})
+p("chats", *got)
+pc.tool("own", "conv-pdot", DOTM, "rename", {"name": "Nova"})
+# the agent's answer is not visible to another chat on the mailbox
+mb.tool("own", "conv-chat", CHATM, "rename", {"name": "Alpha"})
+away()
+m = ask()
+hook(m, "private")
+sync(2)
+p("other_chat", len(fetch(m, conv="conv-chat", shape=CHATM)["replies"]), len(fetch(m)["replies"]))
+
+# 6. the switch mailbox_as_owner does not matter; an autonomous agent; a pc connector paired
+# before agents were configured; a connector paired for another agent
+pc.set(agents=[dict(AG[0], mailbox_as_owner=False), AG[1]])
+away()
+m = ask()
+hook(m, "switch off")
+sync(2)
+p("switch_off", both(m), held(mb, m) and verified(held(mb, m)[0]["text"]))
+pc.set(agents=AG)
+clients(pc, rob="Robin", old="agent", none=None)
+pc.tool("rob", "conv-prob", DOTM, "list_sessions", {})
+mb.tool("rob", "conv-rob", DOTM, "list_sessions", {})
+polled(mb, mb.br.identities.holder("Robin"), 20)
+sync()
+m = ask(client="rob", conv="conv-prob")
+hook(m, "for robin")
+sync(2)
+p("robin", both(m), held(mb, m) and held(mb, m)[0]["owner"].startswith("rob:"))
+for cid in ("old", "none"):
+    pc.tool(cid, "conv-" + cid, DOTM, "rename", {"name": "Nova"})
+    away()
+    m = ask(client=cid, conv="conv-" + cid)
+    hook(m, "for " + cid)
+    sync(2)
+    p("client_" + cid, both(m))
+pc.tool("own", "conv-pdot", DOTM, "rename", {"name": "Nova"})
+
+# 7. the mailbox does not confirm the agent, does not know the feature, has no poll; allowlist
+mb.tool("own", "conv-chat", CHATM, "rename", {"name": "Nova"})
+polled(mb, mb.br.identities.holder("Nova"), 20)
+polled(pc, pkey, 4000)
+sync()
+m = ask()
+rc, out, _ = post({"in_reply_to": m, "text": ["not confirmed"]})
+sweep(); sync(2)
+p("unconfirmed", both(m), "queued for Nova" in out, "pair --agent Nova" in out)
+mb.tool("own", "conv-dot", DOTM, "rename", {"name": "Nova"})
+away(); sweep(); sync(2)
+p("confirmed_later", both(m))
+fetch()
+away()
+
+
+def old_caps():
+    pc.br.fed.mb_caps = [c for c in b.FED_CAPS if c != b.AGENT_ANSWER_CAP]
+    pc.br.fed._save()
+
+
+old_caps()
+m = ask()
+n = len(pc.wakes)
+rc, out, aid = post({"in_reply_to": m, "text": ["old mailbox"]}, bridge=lambda: None)
+sweep()
+p("old_mailbox", both(m), len(box(m)), "queued for Nova" in out, "older credo" in out, len(pc.wakes) - n)
+rc, out, mid = post({"to": "Nova", "text": ["a post still crosses"]}, bridge=lambda: (old_caps(), sync(), old_caps()))
+p("old_mailbox_post", len(mb_items(mid)), len(pc_items(mid)))
+sync()
+sweep(); sync(2)
+p("updated_mailbox", both(m))
+pc.set(sessions=["bbbbbbbb-1111-2222-3333-cccccccccccc"])
+b.exposed_sessions = lambda: []
+m = "f316000000000001"
+pc.br.replies.own(m, pkey)
+hook(m, "not exposed")
+sweep(); sync(2)
+p("allowlist", both(m))
+pc.set(sessions="all")
+hook_pc()
+sweep(); sync(2)
+p("allowlist_open", both(m))
+fetch()
+
+# 8. crashes and lost answers
+m = waits("crash in the middle")   # stored in both files, the reply queue not yet written
+keep = json.loads(json.dumps(pc.br.replies.items))
+sweep()
+pc.br.replies.items = keep
+pc.br.replies._save()
+pc.boot(); hook_pc()
+p("crash_half", both(m), len(box(m)))
+away(); sweep(); sync(2)
+p("crash_half_later", both(m))
+m = waits("crash before the call")
+sweep()
+pc.boot(); hook_pc()
+p("crash_moved", both(m), len(box(m)))
+sync(2)
+p("crash_moved_later", both(m))
+m = waits("crash after the call")
+sweep()
+sync(answer=False)
+pc.boot(); hook_pc()
+pc.br.fed.failed(OSError("down"))
+sweep(); sweep()
+p("crash_sent", both(m), len(fetch(m, side=pc)["replies"]), len(box(m)))
+polled(pc, pkey, 4000)
+sync(2)
+p("crash_sent_later", both(m), len(box(m)))
+m = waits("mailbox state renewed")
+sweep()
+sync(answer=False)
+mb.br.fed.seen, mb.br.fed.epoch = [], "0123456789abcdee"
+sync(2)
+p("renewed", both(m), len(box(m)))
+m = waits("read, then renewed")
+sweep()
+sync(answer=False)
+n = len(fetch(m)["replies"])
+mb.br.fed.seen, mb.br.fed.epoch = [], "0123456789abcdef"
+sync(2)
+p("renewed_read", n, both(m), len(fetch(m)["replies"]))
+m = waits("mailbox crashed")
+sweep()
+sync(answer=False)
+mb.br.fed.failed.append(box(m)[0]["fid"])
+mb.boot()
+sync(2)
+p("mailbox_crash", both(m), len(box(m)))
+
+# 9. the mailbox does not get it: back on the pc, once, with its stamp, message and wake
+m = waits("never left")
+sweep()
+n = len(pc.wakes)
+down(urllib.error.URLError("refused"))()
+g = held(pc, m)
+p("back", both(m), len(box(m)), g and verified(g[0]["text"]), g and g[0]["in_reply_to"] == m, len(pc.wakes) - n)
+sync(); sweep(); sync(2)
+p("back_rests", both(m))
+g = fetch(m, side=pc)["replies"]
+p("back_read", len(g), g and verified(g[0]["text"]))
+m = waits("rests")
+sweep()
+down(urllib.error.URLError("refused"))()
+away()
+held(pc, m)[0]["back"] -= b.ANSWER_REST + 1
+sweep(); sync(2)
+p("back_moves_again", both(m))
+m = waits("refused there")
+sweep()
+mb.tool("own", "conv-chat", CHATM, "rename", {"name": "Nova"})
+n = len(pc.wakes)
+sync(2); sweep(); sync()
+g = held(pc, m)
+p("refused", both(m), len(box(m)), g and verified(g[0]["text"]), len(pc.wakes) - n)
+mb.tool("own", "conv-dot", DOTM, "rename", {"name": "Nova"})
+fetch(side=pc)
+# refused once, taken at the next attempt: the mailbox does not repeat the old outcome for ever
+def rested(mid):
+    i = held(pc, mid)[0]
+    i["back"] -= pc.br.fed.answer_rest(i) + 1
+
+
+m = waits("refused once")
+sweep()
+mb.tool("own", "conv-chat", CHATM, "rename", {"name": "Nova"})
+sync(2)
+a = both(m)
+mb.tool("own", "conv-dot", DOTM, "rename", {"name": "Nova"})
+pc.boot(); hook_pc()
+away(); sweep()
+n = len(box(m))   # the rest survives a restart
+rested(m)
+sweep()
+sync(answer=False); sync(2)
+p("refused_once", a, n, both(m), len(fetch(m)["replies"]))
+# the mailbox stopped while it was applying the answer
+m = waits("stopped while applying")
+sweep()
+fid = box(m)[0]["fid"]
+mb.br.fed.seen.append(fid)
+mb.br.fed.applying.add(fid)
+mb.env()
+mb.br.fed._save()
+mb.boot()
+sync(2)
+a = both(m)
+away(); rested(m); sweep(); sync(2)
+p("mailbox_stopped", a, both(m), len(fetch(m)["replies"]))
+p("rest_grows", *[pc.br.fed.answer_rest({"tries": t}) for t in (1, 2, 3, 4, 50)])
+# the mailbox cannot store the answer: it is not readable there and on the pc
+m = waits("mailbox disk full")
+sweep()
+rs = mb.br.replies._save
+mb.br.replies._save = lambda: (_ for _ in ()).throw(OSError(28, "full"))
+sync()
+mb.br.replies._save = rs
+p("mailbox_disk", both(m), len(fetch(m)["replies"]), len(fetch(m, side=pc)["replies"]))
+big = "\U0001f600" * 60000   # over AGENT_POST_BYTES as JSON
+m = waits(big)
+sweep(); sync(2)
+p("too_big", both(m), len(held(pc, m)[0]["text"]) > 60000)
+fetch(side=pc)
+m = waits("word " * 40000)
+sweep(); sync(2)
+p("long", both(m), held(mb, m) and verified(held(mb, m)[0]["text"]))
+m = waits("word " * 40000)
+it = dict(held(pc, m)[0])
+sweep()
+down(urllib.error.URLError("refused"))()
+p("long_back", both(m), held(pc, m)[0]["text"] == it["text"])
+fetch(side=pc)
+fetch()
+
+# 10. the state cannot be written, the queue is full
+m = waits("disk full")
+real = pc.br.fed._write
+pc.br.fed._write = lambda: (_ for _ in ()).throw(OSError(28, "full"))
+sweep()
+a = both(m), len(box(m))
+pc.br.fed._write = real
+rs = pc.br.replies._save
+pc.br.replies._save = lambda: (_ for _ in ()).throw(OSError(28, "full"))
+try:
+    sweep()
+except OSError:
+    pass
+pc.br.replies._save = rs
+p("disk", a, both(m), len(box(m)))
+b.FED_QUEUE_MAX = 1
+pc.br.fed._ready()
+pc.br.fed.queue_post(SID, "00000001", "takes the room", "message", None, "f316000000000002")
+sweep()
+p("full", both(m), len(box(m)))
+b.FED_QUEUE_MAX = 200
+sync(); sweep(); sync(2)
+p("full_later", both(m))
+fetch()
+
+# the pc queue cannot be written on the way back: offered nowhere on the pc, never lost
+m = waits("no way back")
+sweep()
+pc.br.fed.failed(OSError("down"))
+pc.br.replies._save = lambda: (_ for _ in ()).throw(OSError(28, "full"))
+sweep()
+pc.br.replies._save = rs
+a = both(m), len(box(m))
+sweep()
+p("disk_back", a, both(m), len(box(m)))
+fetch(side=pc)
+sync()
+m = waits("refused, no way back")
+sweep()
+mb.tool("own", "conv-chat", CHATM, "rename", {"name": "Nova"})
+pc.br.replies._save = lambda: (_ for _ in ()).throw(OSError(28, "full"))
+sync()
+pc.br.replies._save = rs
+a = both(m), len(box(m))
+sync()
+p("disk_refused", a, both(m), len(box(m)))
+mb.tool("own", "conv-dot", DOTM, "rename", {"name": "Nova"})
+fetch(side=pc)
+
+# 11. retract and supersede on every step
+def answer_id(mid):
+    return (held(pc, mid) + held(mb, mid) + [{"message_id": e["fid"]} for e in box(mid)])[0]["message_id"]
+
+
+m = waits("retract unsent")
+sweep()
+aid = answer_id(m)
+rc, out, _ = post({"retract": aid}, bridge=lambda: None)
+sync(2)
+p("retract_unsent", rc, both(m), len(box(m)), "before delivery" in out)
+m = waits("retract sent")
+sweep()
+sync(answer=False)
+aid = answer_id(m)
+rc, out, _ = post({"retract": aid})
+sync(2)
+p("retract_sent", rc, both(m), len(box(m)))
+m = waits("retract read")
+sweep(); sync(2)
+aid = answer_id(m)
+fetch(m)
+rc, out, _ = post({"retract": aid})
+g = fetch()["replies"]
+p("retract_read", rc, [r["kind"] for r in g if r.get("retracts") == aid])
+away()
+m = ask()
+rc, out, aid = post({"in_reply_to": m, "text": ["old answer"]})
+rc, out, new = post({"in_reply_to": m, "text": ["new answer"], "supersede": aid})
+sync(2)
+g = fetch(m)["replies"]
+p("supersede", rc, [r["message_id"] == new for r in g])
+# the retraction meets the way back to the pc: it finds the pc copy
+m = waits("retract race")
+sweep()
+aid = answer_id(m)
+rw = pc.br.fed.withdraw
+
+
+def late(fid, only_unsent=False):
+    pc.br.fed.withdraw = rw
+    pc.br.fed.agent_post_to_pc(box(m)[0], "test")
+    return rw(fid, only_unsent)
+
+
+pc.br.fed.withdraw = late
+st = pc.br.retract(aid, {"session": SID})["state"]
+p("retract_race", st, both(m), len(box(m)))
+
+# 12. the agent comes back to the pc in the middle: one side only, and the pc says where it is
+m = waits("back in the middle")
+sweep()
+sync(answer=False)
+n = len(fetch(m, side=pc)["replies"])
+sweep(); sync(2)
+r = fetch(m, side=pc)
+p("comes_back", n, both(m), len(r["replies"]), r["unread"]["other_connector"], "credo-mailbox" in r["unread"]["other_note"])
+fetch(side=pc)
+r = fetch(side=pc)   # also without a filter
+p("comes_back_all", len(r["replies"]), (r.get("unread") or {}).get("other_connector"))
+p("comes_back_there", len(fetch(m)["replies"]))
+sync()
+p("hint_gone", "unread" in fetch(m, side=pc), "unread" in fetch(side=pc))
+r = pc.tool("own", "conv-pchat", CHATM, "wait_replies", {"timeout": 0, "in_reply_to": m})
+p("hint_only_agent", (r.get("unread") or {}).get("other_connector"))
+# an agent whose binding moves to another conversation on the mailbox: the reader stays
+m = waits("binding moves")
+sweep(); sync(2)
+mb.tool("own", "conv-dot2", DOTM, "rename", {"name": "Nova"})
+n = len(fetch(m, conv="conv-dot2")["replies"])
+mb.tool("own", "conv-dot", DOTM, "rename", {"name": "Nova"})
+p("moved_binding", n, len(fetch(m)["replies"]))
+sync()
+# the message id left the capped owner list while its answer was on the way
+m = waits("owner list")
+sweep()
+pc.br.replies.owners.pop(m)
+down(urllib.error.URLError("refused"))()
+p("owner_kept", both(m), len(fetch(m, side=pc)["replies"]))
+
+# 13. what `post` says when the outcome is open
+os.environ["CREDO_REMOTE_BRIDGE_POST_WAIT"] = "0.3"
+lost = []
+
+
+def lose():
+    if not lost:
+        lost.append(1)
+        sync(answer=False)
+        pc.br.fed.failed(OSError("reset"))
+    pc.br.agent_posts_sweep()
+
+
+for name, a in (("answer", {}), ("post", {"to": "Nova"})):
+    away()
+    lost[:] = []
+    if name == "answer":
+        m = ask()
+        a = {"in_reply_to": m}
+    rc, out, aid = post(dict(a, text=["lost"]), bridge=lose)
+    p("open_" + name, rc, "has not confirmed" in out, "may already be there" in out, "instead" in out)
+    sync(2)
+away()
+m = ask()
+rc, out, aid = post({"in_reply_to": m, "text": ["slow bridge"]}, bridge=lambda: None)
+p("open_unsent", "has not confirmed" in out, "certainly" in out, "may already be there" in out)
+sync(2)
+del os.environ["CREDO_REMOTE_BRIDGE_POST_WAIT"]
+away()
+m = ask()
+rc, out, aid = post({"in_reply_to": m, "text": ["goes down"]}, bridge=down(urllib.error.URLError("refused")))
+p("open_down", both(m), "queued for Nova on the pc connector" in out)
+sync()
+fetch(side=pc)
+# `post` expected the mailbox, the bridge keeps it on the pc (the agent polled there meanwhile)
+away()
+m = ask()
+real = pc.br.fed.answer_way
+pc.br.fed.answer_way = lambda *a, **k: None
+rc, out, aid = post({"in_reply_to": m, "text": ["bridge knows better"]}, bridge=lambda: None)
+pc.br.fed.answer_way = real
+p("kept_by_bridge", both(m), "queued for Nova on the pc connector" in out)
+fetch(side=pc)
+
+# 14. never confirmed within the queue lifetime, also after the mailbox was unlinked: the
+# session hears that it may have arrived
+notes = []
+pc.br.notify_session = lambda sid, text: notes.append(text) or True
+for name in ("ttl", "unlinked"):
+    m = waits("never confirmed")
+    sweep()
+    sync(answer=False)
+    box(m)[0]["t"] -= 90000
+    if name == "unlinked":
+        os.rename(b.sp("fed-link.json"), b.sp("fed-link.off"))
+        sweep()
+        os.rename(b.sp("fed-link.off"), b.sp("fed-link.json"))
+    else:
+        pc.br.fed.build()
+    p("expired_" + name, both(m), len(box(m)), len(notes), notes and "may have got it" in notes[-1],
+      notes and "Nothing reached" in notes[-1])
+EOF
+} > "$TMP/unit316.py"
+mkdir -p "$TMP/u316/pc"
+CREDO_REMOTE_BRIDGE_DIR="$TMP/u316/pc" CREDO_REMOTE_BRIDGE_CONFIG_JSON='{"agents": [{"name": "Nova", "kind": "ChatGPT dot"}]}' \
+    python3 "$BRIDGE" sign-setup >/dev/null 2>&1
+U316="$(CREDO_REMOTE_BRIDGE_FED_STALE=90 CREDO_REMOTE_BRIDGE_RETRACT_WAIT=0 CREDO_REMOTE_BRIDGE_POST_WAIT=5 \
+    python3 "$TMP/unit316.py" "$BRIDGE" "$TMP/u316" 2>"$TMP/u316.err")"
+grep -q Traceback "$TMP/u316.err" && { fail=$((fail + 1)); echo "FAIL: unit316 crashed"; tail -n 12 "$TMP/u316.err"; }
+u316() { check "316 $1" "$2" "$(printf '%s\n' "$U316" | sed -n "s/^$1=//p")"; }
+# "a/b": copies of the answer on the pc / on the mailbox
+u316 hook 0/1,0
+u316 hook_item 1,True,result,pc,True,True,True,1
+u316 hook_once 0,0
+u316 hook_receipt True
+u316 ack_stays "['ack'],[]"
+u316 post_result 0,0/1,True,True,0,1,False
+u316 post_error 0,0/1,True,True,0,1,False
+u316 post_question 0,0/1,True,True,0,1,False
+u316 post_progress 0,0/1,True,True,0,0,True
+u316 post_to 0/1,True
+u316 post_ack "[1, 0]"
+u316 wait_before 1/0
+u316 wait_between 0/0,1,0,True
+u316 wait_after 0/1,True,True,True,1
+u316 wait_again 0/1,1,0
+u316 stay_read 1/0
+u316 stay_pc 1/0
+u316 stay_newer_message 1/0
+u316 stay_newer_message_later 0/1
+u316 chats 1/0,False,1/0,1/0,False,1/0
+u316 other_chat 0,1
+u316 switch_off 0/1,True
+u316 robin 0/1,True
+u316 client_old 0/1
+u316 client_none 0/1
+u316 unconfirmed 1/0,True,True
+u316 confirmed_later 0/1
+u316 old_mailbox 1/0,0,True,True,1
+u316 old_mailbox_post 1,0
+u316 updated_mailbox 0/1
+u316 allowlist 1/0
+u316 allowlist_open 0/1
+u316 crash_half 1/0,0
+u316 crash_half_later 0/1
+u316 crash_moved 0/0,1
+u316 crash_moved_later 0/1
+u316 crash_sent 0/1,0,1
+u316 crash_sent_later 0/1,0
+u316 renewed 0/1,0
+u316 renewed_read 1,0/1,0
+u316 mailbox_crash 0/1,0
+u316 back 1/0,0,True,True,1
+u316 back_rests 1/0
+u316 back_read 1,True
+u316 back_moves_again 0/1
+u316 refused 1/0,0,True,1
+u316 refused_once 1/0,0,0/1,1
+u316 mailbox_stopped 1/0,0/1,1
+u316 rest_grows 120,240,480,960,960
+u316 mailbox_disk 1/0,0,1
+u316 too_big 1/0,True
+u316 long 0/1,True
+u316 long_back 1/0,True
+u316 disk "('1/0', 0),1/0,0"
+u316 disk_back "('0/0', 1),1/0,0"
+u316 disk_refused "('0/0', 1),1/0,0"
+u316 full 1/0,0
+u316 full_later 0/1
+u316 retract_unsent 0,0/0,0,True
+u316 retract_sent 0,0/0,0
+u316 retract_read "0,['retracted']"
+u316 supersede "0,[True]"
+u316 retract_race before,0/0,0
+u316 comes_back 0,0/1,0,1,True
+u316 comes_back_all 0,1
+u316 comes_back_there 1
+u316 hint_gone False,False
+u316 hint_only_agent None
+u316 moved_binding 0,1
+u316 owner_kept 1/0,1
+u316 open_answer 0,True,True,False
+u316 open_post 0,True,True,False
+u316 open_unsent True,True,False
+u316 open_down 1/0,True
+u316 kept_by_bridge 1/0,True
+u316 expired_ttl 0/1,0,1,True,False
+u316 expired_unlinked 0/1,0,2,True,False
+
 # --- 12f. #315 live: two running bridges, the agent works through the mailbox only ----------
 kill "$PCPID" "$MBPID" 2>/dev/null; wait "$PCPID" "$MBPID" 2>/dev/null
 PCST="$TMP/pc315" MBST="$TMP/mbx315"
@@ -3412,6 +4077,20 @@ ssh-keygen -Y verify -f "$TMP/signers315" -I credo -n credo-order -s "$TMP/order
 check "315 live: the signature verifies on the received bytes" 0 "$?"
 has "315 live: status" "agent:     Nova: counts as the owner yes, through the mailbox: yes" "$(pcb status 2>&1)"
 hasnt "315 live: status sees the confirmed chat" "does not confirm" "$(pcb status 2>&1)"
+# #316 live: the agent asks over the pc connector, then only its mailbox connector works
+TP316="$(pair pc pcb Nova)"
+pdot316() { callas pc "$TP316" conv-pdot openai-mcp '{"sessionId":"s","windowId":"w"}' "$@"; }
+check "316 live: the dot is bound on the pc" Nova "$(js "$(pdot316 list_sessions '{}')" .you.agent)"
+MID316="$(js "$(pdot316 send_message '{"session":"acme-task","text":"live question 316"}')" .message_id)"
+jq -n --arg s "$SID" --arg m "$MID316" '{type: "bridge_reply", session_id: $s, chat_id: $m, text: "live answer 316", ts: "2001-02-03T04:05:06Z"}' > "$PCST/inbox/2.json"
+on_pc316() { jq -e --arg m "$MID316" '.items[] | select(.in_reply_to == $m and .kind == "result")' "$PCST/replies.json" >/dev/null; }
+wait_for 10 on_pc316; check "316 live: it waits on the pc while the agent did not poll the mailbox" 0 "$?"
+R="$(dot315 wait_replies "{\"in_reply_to\":\"$MID316\",\"timeout\":30}")"
+check "316 live: it follows the agent to the mailbox" "$MID316 result pc" "$(js "$R" '.replies[0] | "\(.in_reply_to) \(.kind) \(.via)"')"
+has "316 live: stamped" "in-reply-to: $MID316" "$(js "$R" '.replies[0].text')"
+on_pc316 && HELD=yes || HELD=no
+check "316 live: the pc no longer holds it" no "$HELD"
+check "316 live: and does not offer it" 0 "$(js "$(pdot316 wait_replies "{\"in_reply_to\":\"$MID316\",\"timeout\":0}")" '.replies | length')"
 # the mailbox dies: the post stays on the pc
 kill "$MBPID" 2>/dev/null; wait "$MBPID" 2>/dev/null
 OUT="$(pcb post --to Nova --session "$SID" "after the mailbox died 315" 2>&1)"; RC=$?
