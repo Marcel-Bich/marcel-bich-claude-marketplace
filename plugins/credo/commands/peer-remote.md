@@ -68,7 +68,7 @@ configured agent (the dot, also when bound automatically) counts as named throug
 agent's name; a client without conversation ids keeps its agent's name as before. A call
 without a conversation id from a client that sends them cannot have a name and is refused.
 
-Fetch first: every tool result except `wait_replies` (also the `name_required` refusal)
+Fetch first: every tool result except a `wait_replies` without a filter (also the `name_required` refusal)
 carries a compact `unread` block while items wait for the chat: `count`, `senders`
 (handle and a short cleaned name, or the session), `oldest` and the instruction "Call
 wait_replies (without a filter) first and read these messages before you continue." -
@@ -1004,14 +1004,15 @@ Federation (when the pc bridge is linked and both run):
     this version; with an older mailbox the answer waits on the pc.
   - `post` names the way: `delivered to <agent> through the mailbox` or `queued for <agent> on
     the pc connector`. When the mailbox does not take the post or answer (unreachable, or the
-    agent is no longer bound there), the bridge puts it into the pc queue under the same id (an
-    answer stays there for at least 2 minutes). One that may already have reached the mailbox is
+    agent is no longer bound there), the bridge puts it into the pc queue under the same id. An
+    answer stays there for at least 2 minutes (longer after every further return, at most 16)
+    and then follows the agent again. One that may already have reached the mailbox is
     only repeated there, never offered on the pc too, and `post` says so. Without a confirmation
     within `queue_ttl_hours` the session gets a notice that the mailbox may have got it all the
     same. Retract, supersede and read receipts follow the message.
   - An agent that comes back to the pc connector reads what already crossed on the mailbox. The
-    `unread` block on the pc counts it under `other_connector` (in every tool result except an
-    unfiltered `wait_replies`).
+    `unread` block on the pc counts it under `other_connector`, for the agent also in the
+    result of a `wait_replies` without a filter.
 - No duplicates: every message and item has an id; the mailbox drops what the pc confirmed
   (`since`) and ignores item ids it applied before, the pc ignores message ids it applied
   before (at most once each way). Size caps: 1 MiB per sync call and 100 items per

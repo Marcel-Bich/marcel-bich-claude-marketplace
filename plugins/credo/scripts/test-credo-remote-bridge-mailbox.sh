@@ -3669,6 +3669,47 @@ g = held(pc, m)
 p("refused", both(m), len(box(m)), g and verified(g[0]["text"]), len(pc.wakes) - n)
 mb.tool("own", "conv-dot", DOTM, "rename", {"name": "Nova"})
 fetch(side=pc)
+# refused once, taken at the next attempt: the mailbox does not repeat the old outcome for ever
+def rested(mid):
+    i = held(pc, mid)[0]
+    i["back"] -= pc.br.fed.answer_rest(i) + 1
+
+
+m = waits("refused once")
+sweep()
+mb.tool("own", "conv-chat", CHATM, "rename", {"name": "Nova"})
+sync(2)
+a = both(m)
+mb.tool("own", "conv-dot", DOTM, "rename", {"name": "Nova"})
+pc.boot(); hook_pc()
+away(); sweep()
+n = len(box(m))   # the rest survives a restart
+rested(m)
+sweep()
+sync(answer=False); sync(2)
+p("refused_once", a, n, both(m), len(fetch(m)["replies"]))
+# the mailbox stopped while it was applying the answer
+m = waits("stopped while applying")
+sweep()
+fid = box(m)[0]["fid"]
+mb.br.fed.seen.append(fid)
+mb.br.fed.applying.add(fid)
+mb.env()
+mb.br.fed._save()
+mb.boot()
+sync(2)
+a = both(m)
+away(); rested(m); sweep(); sync(2)
+p("mailbox_stopped", a, both(m), len(fetch(m)["replies"]))
+p("rest_grows", *[pc.br.fed.answer_rest({"tries": t}) for t in (1, 2, 3, 4, 50)])
+# the mailbox cannot store the answer: it is not readable there and on the pc
+m = waits("mailbox disk full")
+sweep()
+rs = mb.br.replies._save
+mb.br.replies._save = lambda: (_ for _ in ()).throw(OSError(28, "full"))
+sync()
+mb.br.replies._save = rs
+p("mailbox_disk", both(m), len(fetch(m)["replies"]), len(fetch(m, side=pc)["replies"]))
 big = "\U0001f600" * 60000   # over AGENT_POST_BYTES as JSON
 m = waits(big)
 sweep(); sync(2)
@@ -3791,9 +3832,12 @@ n = len(fetch(m, side=pc)["replies"])
 sweep(); sync(2)
 r = fetch(m, side=pc)
 p("comes_back", n, both(m), len(r["replies"]), r["unread"]["other_connector"], "credo-mailbox" in r["unread"]["other_note"])
+fetch(side=pc)
+r = fetch(side=pc)   # also without a filter
+p("comes_back_all", len(r["replies"]), (r.get("unread") or {}).get("other_connector"))
 p("comes_back_there", len(fetch(m)["replies"]))
 sync()
-p("hint_gone", "unread" in fetch(m, side=pc))
+p("hint_gone", "unread" in fetch(m, side=pc), "unread" in fetch(side=pc))
 r = pc.tool("own", "conv-pchat", CHATM, "wait_replies", {"timeout": 0, "in_reply_to": m})
 p("hint_only_agent", (r.get("unread") or {}).get("other_connector"))
 # an agent whose binding moves to another conversation on the mailbox: the reader stays
@@ -3928,6 +3972,10 @@ u316 back_rests 1/0
 u316 back_read 1,True
 u316 back_moves_again 0/1
 u316 refused 1/0,0,True,1
+u316 refused_once 1/0,0,0/1,1
+u316 mailbox_stopped 1/0,0/1,1
+u316 rest_grows 120,240,480,960,960
+u316 mailbox_disk 1/0,0,1
 u316 too_big 1/0,True
 u316 long 0/1,True
 u316 long_back 1/0,True
@@ -3942,8 +3990,9 @@ u316 retract_read "0,['retracted']"
 u316 supersede "0,[True]"
 u316 retract_race before,0/0,0
 u316 comes_back 0,0/1,0,1,True
+u316 comes_back_all 0,1
 u316 comes_back_there 1
-u316 hint_gone False
+u316 hint_gone False,False
 u316 hint_only_agent None
 u316 moved_binding 0,1
 u316 owner_kept 1/0,1

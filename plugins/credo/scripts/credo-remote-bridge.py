@@ -383,7 +383,9 @@ AGENT_POST_BYTES = 256 * 1024   # a bigger stamped post stays on the pc (a sync 
 AGENT_POST_WAIT = 30         # seconds an agent post may wait unsent before it goes to the pc
 # item #316: an answer to a message the agent sent over the pc connector takes the same way
 AGENT_ANSWER_CAP = "agent_answer"
-ANSWER_REST = 120            # seconds an answer that came back to the pc queue stays there
+ANSWER_REST = 120            # seconds an answer that came back to the pc queue stays there,
+#                              doubled with every further return, at most ANSWER_REST_MAX
+ANSWER_REST_MAX = 960
 FED_LATE = 600               # seconds: an owner message older than this says when it was sent
 CLOCK_SKEW_MIN = 5           # seconds: smaller clock differences of the mailbox are ignored
 # item #290: a message a mailbox chat sends to an agent's identity on the mailbox is also
@@ -2264,14 +2266,15 @@ class Replies(object):
 
     def add(self, session, text, msg_id=None, at=None, kind=None, to=None, owner=None,
             via=None, unstamped=False, cut=False, item_id=None, posted=False, authored=False,
-            signed=False, answers=None, stay=False):
+            signed=False, answers=None, stay=None):
         """Store one item durably FIRST; only then (and only for kinds that need the
         agent: result, error, question and spontaneous messages) the wake signal. Every
         item except an ack is stamped (credo-order v1) when a stamp key exists - after all
         masking and the length cut, so the signature covers exactly what the agent gets.
         signed (mailbox, #315): text is a block the pc signed, kept byte for byte.
         #316 answers (mailbox): the id of the message it answers, which this bridge does not
-        know (the item belongs to `owner`); stay (pc): never hand it to the mailbox now."""
+        know (the item belongs to `owner`); stay (pc): it came back from there, so it is not
+        handed over again now (fields stored with the item: back, tries)."""
         if not signed:
             text = mask_pair_codes(text)
         if kind not in KINDS:
@@ -2315,8 +2318,15 @@ class Replies(object):
                     item["in_reply_to"] = answers
             if via:
                 item["via"] = via       # arrived through the federation (item #232)
+            item.update(stay or {})
             self.items.append(item)
-            self._save()
+            try:
+                self._save()
+            except OSError:
+                if owner and via == "pc":
+                    # a post the mailbox now reports as dropped: not readable here as well
+                    self.items.remove(item)
+                raise
             waiting = self.waiters
             self.cond.notify_all()
         audit("reply_queued", session=session[:8], length=len(text), in_reply_to=msg_id,
@@ -5689,10 +5699,12 @@ class Bridge(object):
             changed = True
         args = args if isinstance(args, dict) else {}
         # an unfiltered wait_replies returned everything; a filtered one (in_reply_to or
-        # session) says what it left waiting
-        if name != "wait_replies" or args.get("in_reply_to") or args.get("session"):
+        # session) says what it left waiting, and an agent back on the pc hears here too that
+        # its posts and answers wait on the mailbox (#316)
+        full = name == "wait_replies" and not (args.get("in_reply_to") or args.get("session"))
+        if not full or (not is_mailbox() and self.paired_agent(who["key"])):
             unread = self.unread(who)
-            if unread:
+            if unread and (not full or unread.get("other_connector")):
                 obj["unread"] = unread
                 changed = True
         if changed:
@@ -5843,7 +5855,8 @@ class Bridge(object):
                                  since=self.base_since(who))
 
     def unread(self, who, unnamed=False):
-        """The compact unread block for every tool result except wait_replies (#238 D):
+        """The compact unread block for every tool result except wait_replies (#238 D; there
+        only for an agent on the pc while something waits on the mailbox, #316):
         count, senders (handle and a short cleaned name, or the session), oldest time and the
         instruction to fetch first. Metadata only, never content. For a linked chat it also
         counts what waits for its identity on the other connector. None when nothing waits."""
@@ -8055,7 +8068,8 @@ def housekeeping_loop(srv):
 # the mailbox's clock.
 # #316 (cap "agent_answer"): such a post may carry in_reply_to, the id of a message the agent
 # sent over the pc connector. The mailbox does not know that id; the item belongs to the
-# conversation of to_handle and shows the id to it.
+# conversation of to_handle and shows the id to it. attempt says how often it went back to the
+# pc queue: the mailbox keeps the outcome of an id, and a new attempt is a new try.
 def fed_class(entry):
     """The queue class of a federation entry; each class has its own cap (queue_max):
     session posts, control messages (receipts, links) and everything else."""
@@ -8540,6 +8554,14 @@ class MailboxFed(object):
             fed_expired_error(self.bridge, e, "the pc")
         return len(old)
 
+    @staticmethod
+    def seen_key(it):
+        """What an item is remembered by: its id, plus the number of a later attempt of an
+        answer (#316). The pc starts one only after the attempt before was refused here or
+        certainly never arrived."""
+        n = int_field(it.get("attempt"), 0, 10 ** 6)
+        return "%s.%d" % (it["fid"], n) if n else it["fid"]
+
     def exchange(self, req, wait):
         """One sync call of the pc (see the protocol above)."""
         now = time.time()
@@ -8576,17 +8598,18 @@ class MailboxFed(object):
                 fid = it.get("fid") if isinstance(it, dict) else None
                 if not isinstance(fid, str) or not FED_ID_RE.match(fid):
                     continue
-                if fid in self.seen:
+                key = self.seen_key(it)
+                if key in self.seen:
                     # a repeated send (concurrent calls, or a lost answer): the outcome of
                     # the first one, never a fresh "applied"
-                    if fid in self.applying:
+                    if key in self.applying:
                         pending.append(fid)
-                    elif fid in self.failed and not (it.get("type") == "post"
+                    elif key in self.failed and not (it.get("type") == "post"
                                                      and self.holds(fid)):
                         dropped.append(fid)
                     continue
-                self.seen.append(fid)
-                self.applying.add(fid)
+                self.seen.append(key)
+                self.applying.add(key)
                 fresh.append(it)
             self.seen = self.seen[-FED_SEEN_KEEP:]
             self._save()
@@ -8622,9 +8645,9 @@ class MailboxFed(object):
                         applied += 1
                     else:
                         dropped.append(it["fid"])
-                        self.failed = (self.failed + [it["fid"]])[-FED_SEEN_KEEP:]
+                        self.failed = (self.failed + [self.seen_key(it)])[-FED_SEEN_KEEP:]
                 finally:
-                    self.applying.discard(it["fid"])
+                    self.applying.discard(self.seen_key(it))
                 self._save()
         deadline = time.time() + wait
         with self.cond:
@@ -8796,7 +8819,7 @@ POST_KEYS = ("fid", "type", "to_handle", "from", "session", "kind", "at")
 FED_ITEM_KEYS = ("fid", "type", "to_handle", "from", "session", "kind", "at", "text", "code",
                  "req", "ok", "reason", "link", "receipts", "target", "from_handle",
                  "superseded_by", "state", "delivered_at", "recipient", "agent", "ids",
-                 "stamped", "cut", "in_reply_to")
+                 "stamped", "cut", "in_reply_to", "attempt")
 POST_FINAL = ("delivered", "dropped", "full", "expired", "retracted", "pc")
 #             pc (#315): a post to an agent that went to the pc queue instead
 
@@ -9133,11 +9156,11 @@ class PcFed(object):
                     # #316: an answer comes back as it was, still for its message alone
                     with r.cond:
                         r.owners.setdefault(e["in_reply_to"], e.get("asker"))
-                    item = r.add(e.get("session") or "", e.get("text") or "", e["in_reply_to"],
-                                 e.get("at"), e.get("kind"), item_id=fid, authored=True,
-                                 posted=e.get("posted") is True, cut=e.get("cut") is True,
-                                 unstamped=True, signed=True, stay=True)
-                    item["back"] = time.time()
+                    r.add(e.get("session") or "", e.get("text") or "", e["in_reply_to"],
+                          e.get("at"), e.get("kind"), item_id=fid, authored=True,
+                          posted=e.get("posted") is True, cut=e.get("cut") is True,
+                          unstamped=True, signed=True,
+                          stay={"back": time.time(), "tries": int(e.get("attempt") or 0) + 1})
                 else:
                     r.add(e.get("session") or "", e.get("raw") or "", None, e.get("at"),
                           e.get("kind"), to=e["agent"], item_id=fid, posted=True, authored=True,
@@ -9224,6 +9247,8 @@ class PcFed(object):
                  "kind": i["kind"], "at": i["at"], "agent": agent, "in_reply_to": irt,
                  "asker": asker, "text": i["text"]}
             e.update((k, True) for k in ("cut", "posted") if i.get(k))
+            if i.get("tries"):
+                e["attempt"] = i["tries"]
             if is_one_signed_block(i["text"]):
                 e["stamped"] = True
             self.posts.pop(fid, None)
@@ -9242,7 +9267,8 @@ class PcFed(object):
                 self.outbox = [x for x in self.outbox if x.get("fid") != fid]
                 self.posts.pop(fid, None)
                 self.post_meta.pop(fid, None)
-                self._save()
+                if entry is not None:
+                    self._save()
                 return False
         audit("answer_agent_mailbox", message_id=fid, target=handle, agent=agent[:40])
         try:
@@ -9261,16 +9287,23 @@ class PcFed(object):
                 self._set_status(fid, "pc")
                 self._save()
 
+    @staticmethod
+    def answer_rest(i):
+        """Seconds an answer that came back stays on the pc: longer each time, so a mailbox
+        that keeps failing does not wake the agent every two minutes."""
+        return min(ANSWER_REST * 2 ** min(int(i.get("tries") or 1) - 1, 10), ANSWER_REST_MAX)
+
     def answers_sweep(self):
         """Answers that wait on the pc follow the agent when it polls the mailbox instead. One
-        that came back from there rests for ANSWER_REST first."""
+        that came back from there rests first (answer_rest)."""
         if not (self.takes_agent_posts() and self.can(AGENT_ANSWER_CAP)):
             return 0
         r = self.bridge.replies
         now = time.time()
         with r.cond:
             todo = [i for i in r.items if self.is_answer(i) and r.is_unread(i)
-                    and not 0 <= now - float(i.get("back") or 0) < ANSWER_REST]
+                    and not 0 <= now - float(i.get("back") or 0) < self.answer_rest(i)]
+        todo = [i for i in todo if self.answer_way(i["in_reply_to"])]
         if not todo:
             return 0
         allowed = allowed_sids()
