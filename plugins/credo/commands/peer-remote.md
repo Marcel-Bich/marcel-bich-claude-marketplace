@@ -994,12 +994,24 @@ Federation (when the pc bridge is linked and both run):
     last one on the pc. In every other case, also with missing or equal times, the pc
     connector stays the way. This does not depend on `mailbox_as_owner`, but it needs the
     statement above, so a renamed chat never gets the agent's posts.
+  - Answers to messages the agent sent over the pc connector follow it too (#316): a session's
+    final reply and its `result`, `error`, `question` and `progress` go out through the mailbox
+    under the same poll rule, if the agent's poll there came after it sent the message. The
+    agent sees the id of its own message in `in_reply_to`; stamp and wake are as for a post.
+    An answer that already waits on the pc moves (usually within seconds) once the agent polls
+    the mailbox instead, and is then no longer offered on the pc. An `ack` never moves, nor does
+    an answer to any other chat, also not to one that took the agent's name. Both sides need
+    this version; with an older mailbox the answer waits on the pc.
   - `post` names the way: `delivered to <agent> through the mailbox` or `queued for <agent> on
-    the pc connector`. When the mailbox does not take the post (unreachable, or the agent is no
-    longer bound there), the bridge puts it into the pc queue under the same id. A post that
-    may already have reached the mailbox is only repeated there, never offered on the pc too.
-    Retract, supersede and read receipts follow the message.
-  - An answer to a message the agent sent over the pc connector still waits on the pc.
+    the pc connector`. When the mailbox does not take the post or answer (unreachable, or the
+    agent is no longer bound there), the bridge puts it into the pc queue under the same id (an
+    answer stays there for at least 2 minutes). One that may already have reached the mailbox is
+    only repeated there, never offered on the pc too, and `post` says so. Without a confirmation
+    within `queue_ttl_hours` the session gets a notice that the mailbox may have got it all the
+    same. Retract, supersede and read receipts follow the message.
+  - An agent that comes back to the pc connector reads what already crossed on the mailbox. The
+    `unread` block on the pc counts it under `other_connector` (in every tool result except an
+    unfiltered `wait_replies`).
 - No duplicates: every message and item has an id; the mailbox drops what the pc confirmed
   (`since`) and ignores item ids it applied before, the pc ignores message ids it applied
   before (at most once each way). Size caps: 1 MiB per sync call and 100 items per
