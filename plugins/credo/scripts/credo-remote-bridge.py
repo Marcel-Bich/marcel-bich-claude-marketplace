@@ -366,9 +366,10 @@ NETNS_EXIT_SECONDS = 60      # mailbox: exit after the network namespace was orp
 FED_POSTS_KEEP = 500         # pc: outcomes of session posts to mailbox chats remembered
 POST_WAIT = 10               # seconds `post` waits for the outcome of a post to a mailbox chat
 # item #238: one name per chat across pc and mailbox, read receipts
-FED_CAPS = ("links", "receipts", "wakes", "retract", "expiry", "agent_fwd", "agent_post")
+FED_CAPS = ("links", "receipts", "wakes", "retract", "expiry", "agent_fwd", "agent_post",
+            "agent_answer")
 #            understood beyond #234 (#250: retract, #253: expiry, #290: agent_fwd, #315:
-#            agent_post)
+#            agent_post, #316: agent_answer)
 # item #315: the mailbox as a full fallback for an agent. The mailbox names the agent whose
 # paired connector and binding a conversation has (paired_agent); it then takes stamped posts
 # and answers for that agent.
@@ -380,6 +381,9 @@ AGENT_MBX_LEAD = 120         # ... and at least this much newer than its last po
 #                              the pc saves a poll time at most once a minute)
 AGENT_POST_BYTES = 256 * 1024   # a bigger stamped post stays on the pc (a sync could cut it)
 AGENT_POST_WAIT = 30         # seconds an agent post may wait unsent before it goes to the pc
+# item #316: an answer to a message the agent sent over the pc connector takes the same way
+AGENT_ANSWER_CAP = "agent_answer"
+ANSWER_REST = 120            # seconds an answer that came back to the pc queue stays there
 FED_LATE = 600               # seconds: an owner message older than this says when it was sent
 CLOCK_SKEW_MIN = 5           # seconds: smaller clock differences of the mailbox are ignored
 # item #290: a message a mailbox chat sends to an agent's identity on the mailbox is also
@@ -826,6 +830,33 @@ def paired_agent_entry(name):
         return None
     hits = [a for a in agents() if a["name"] == name]
     return hits[0] if len(hits) == 1 else None
+
+
+def paired_agent_of(reg, clients, key):
+    """#315: the configured agent the conversation `key` provably is, else None. Never by a
+    name: the OAuth client has to be paired for exactly that agent (`pair --agent <name>`; the
+    placeholder of a pairing without configured agents names none), and
+    - the conversation is bound to it and its calls have the shape of the ChatGPT agent with a
+      known client, which the platform sets - a normal or work chat of the same account that
+      takes the agent's name gets the binding, but not this; or
+    - the client (not ChatGPT) never sends conversation ids: it is that agent as a whole,
+      unless another conversation holds the agent.
+    On the pc (#316) a connector paired before agents were configured counts by the binding
+    alone, as everywhere on the pc; the shape is still needed."""
+    e = reg.get(key)
+    client = e.get("client") or key
+    c = clients.get(client)
+    name = (c or {}).get("agent")
+    if c is not None and not is_mailbox() and paired_agent_entry(name) is None:
+        name = reg.agent_of(key)
+    if not name or not e or paired_agent_entry(name) is None:
+        return None
+    if e.get("hash"):
+        ok = e["hash"] != NO_SESSION and reg.agent_of(key) == name and e.get("shape") == "dot"
+    else:
+        ok = e.get("platform") == "mcp" and not reg.client_has_ids(client) \
+            and reg.holder(name) in (None, key)
+    return name if ok else None
 
 
 def agents():
@@ -1911,6 +1942,16 @@ class Replies(object):
         self.pushed_upto = None  # pc: () -> highest seq pushed to the mailbox (#253: a reply
         #                          for a mailbox chat above it counts as unread)
         self.fwd_live = None    # mailbox: () -> does the pc sync now? (#290, held)
+        # #316, pc: item -> did this answer move to the mailbox (then nothing wakes here);
+        # and fid -> an answer `post` expected to move stays here
+        self.answer_out = None
+        self.answer_kept = None
+
+    def item_owner(self, i):
+        """The identity key an item belongs to: its own owner (#316: also an answer to a
+        message the agent sent on the other bridge), else the sender of the message it
+        answers."""
+        return i.get("owner") or self.owners.get(i.get("in_reply_to"))
 
     def held(self, i):
         """#290: an item its reader does not get here: read on the other bridge (read_on), or
@@ -1970,9 +2011,8 @@ class Replies(object):
         unaddressed item from before #230), FED_OWNER + handle (pc: an answer for a mailbox
         chat that is not pushed to the mailbox yet), or None (such an answer once pushed -
         the mailbox keeps it from then on - or one nobody can read any more)."""
-        irt = i.get("in_reply_to")
-        if irt or i.get("owner"):
-            o = self.owners.get(irt) if irt else i.get("owner")
+        if i.get("in_reply_to") or i.get("owner"):
+            o = self.item_owner(i)
             if not isinstance(o, str) or not o:
                 return None
             if o.startswith(FED_OWNER):
@@ -2224,12 +2264,14 @@ class Replies(object):
 
     def add(self, session, text, msg_id=None, at=None, kind=None, to=None, owner=None,
             via=None, unstamped=False, cut=False, item_id=None, posted=False, authored=False,
-            signed=False):
+            signed=False, answers=None, stay=False):
         """Store one item durably FIRST; only then (and only for kinds that need the
         agent: result, error, question and spontaneous messages) the wake signal. Every
         item except an ack is stamped (credo-order v1) when a stamp key exists - after all
         masking and the length cut, so the signature covers exactly what the agent gets.
-        signed (mailbox, #315): text is a block the pc signed, kept byte for byte."""
+        signed (mailbox, #315): text is a block the pc signed, kept byte for byte.
+        #316 answers (mailbox): the id of the message it answers, which this bridge does not
+        know (the item belongs to `owner`); stay (pc): never hand it to the mailbox now."""
         if not signed:
             text = mask_pair_codes(text)
         if kind not in KINDS:
@@ -2269,6 +2311,8 @@ class Replies(object):
                 item["to"] = to
             elif owner and not msg_id:
                 item["owner"] = owner   # a session's post to one remote conversation
+                if answers:
+                    item["in_reply_to"] = answers
             if via:
                 item["via"] = via       # arrived through the federation (item #232)
             self.items.append(item)
@@ -2277,6 +2321,12 @@ class Replies(object):
             self.cond.notify_all()
         audit("reply_queued", session=session[:8], length=len(text), in_reply_to=msg_id,
               kind=kind, via=via)
+        if msg_id and authored and not stay and self.answer_out is not None:
+            try:
+                if self.answer_out(item):
+                    return item   # #316: the mailbox wakes the agent
+            except Exception as exc:
+                log("answer to the mailbox failed: %s" % exc_label(exc))
         self._wake(item, waiting)
         self._added(item)
         return item
@@ -2393,9 +2443,12 @@ class Replies(object):
                     audit("post_peer_unknown", session=sess[:8])
                     continue
                 to = None
-            self.add(sess, text, mid, rec.get("ts") if isinstance(rec.get("ts"), str) else None,
-                     kind, to, owner, item_id=rec.get("item_id"),
-                     posted=rec.get("type") == "bridge_post", authored=kind != "ack")
+            item = self.add(sess, text, mid,
+                            rec.get("ts") if isinstance(rec.get("ts"), str) else None,
+                            kind, to, owner, item_id=rec.get("item_id"),
+                            posted=rec.get("type") == "bridge_post", authored=kind != "ack")
+            if rec.get("way") == "mailbox" and self.answer_kept:
+                self.answer_kept(item["message_id"])   # #316: `post` waits for the outcome
             n += 1
         return n
 
@@ -2437,9 +2490,8 @@ class Replies(object):
         reads only its own items and those addressed to its own agent, never the posts
         and stamped orders meant for the owner's agent or chats."""
         auto = who.get("autonomous")
-        irt = i.get("in_reply_to")
-        if irt or i.get("owner"):
-            owner = self.owners.get(irt) if irt else i.get("owner")
+        if i.get("in_reply_to") or i.get("owner"):
+            owner = self.item_owner(i)
             if not owner:
                 return False
             if owner == who["key"]:
@@ -3487,15 +3539,18 @@ class Wake(object):
                     w2.pop("outstanding", None)
                     self.save(w2)
 
-    def fetched(self, agent=None):
-        """`agent`'s chat fetched: its outstanding wake is done, its wake comments go."""
+    def fetched(self, agent=None, clean=True):
+        """`agent`'s chat fetched: its outstanding wake is done, its wake comments go. clean
+        False (#316): the comments stay, because the mailbox may use the same PR and is about
+        to wake the agent there."""
         with self.lock:
             w = self.conf(agent)
             if not w or not w.get("outstanding"):
                 return False
             w.pop("outstanding", None)
             self.save(w)
-        threading.Thread(target=self.cleanup, args=(w,), daemon=True).start()
+        if clean:
+            threading.Thread(target=self.cleanup, args=(w,), daemon=True).start()
         return True
 
     def cleanup(self, w):
@@ -4458,6 +4513,8 @@ class Bridge(object):
             self.replies.fed_post = self.fed.queue_post
             self.replies.retract_req = self.retract_session
             self.replies.pushed_upto = lambda: self.fed.pushed_seq
+            self.replies.answer_out = self.fed.answer_out     # #316
+            self.replies.answer_kept = self.fed.answer_kept
         self.waiting = collections.Counter()   # identity key -> calls waiting in wait_replies
         self.takeover_pushed = 0.0             # last ntfy about a taken-over agent name
         self.rate = Rate()
@@ -4675,28 +4732,9 @@ class Bridge(object):
                 "created": e.get("created")}
 
     def paired_agent(self, key):
-        """#315: the configured agent this conversation provably is, else None. Mailbox: what
-        it states about a sender or a chat (paired_agent). Never by a name: the OAuth client
-        has to be paired for exactly that agent (`pair --agent <name>`; the placeholder of a
-        pairing without configured agents names none), and
-        - the conversation is bound to it and its calls have the shape of the ChatGPT agent
-          with a known client, which the platform sets - a normal or work chat of the same
-          account that takes the agent's name gets the binding, but not this; or
-        - the client (not ChatGPT) never sends conversation ids: it is that agent as a
-          whole, unless another conversation holds the agent."""
-        reg = self.identities
-        e = reg.get(key)
-        client = e.get("client") or key
-        name = (self.store.clients.get(client) or {}).get("agent")
-        if not name or not e or paired_agent_entry(name) is None:
-            return None
-        if e.get("hash"):
-            ok = e["hash"] != NO_SESSION and reg.agent_of(key) == name \
-                and e.get("shape") == "dot"
-        else:
-            ok = e.get("platform") == "mcp" and not reg.client_has_ids(client) \
-                and reg.holder(name) in (None, key)
-        return name if ok else None
+        """#315: the configured agent this conversation provably is, else None
+        (paired_agent_of). Mailbox: what it states about a sender or a chat."""
+        return paired_agent_of(self.identities, self.store.clients, key)
 
     def still_paired(self, msg_id, name):
         """#315 mailbox: is the client that sent the queued message msg_id still paired for
@@ -4728,10 +4766,8 @@ class Bridge(object):
 
     def item_owner(self, item):
         """The identity key an item is for (None: no single owner)."""
-        if item.get("in_reply_to"):
-            return self.replies.owners.get(item["in_reply_to"])
-        if item.get("owner"):
-            return item["owner"]
+        if item.get("in_reply_to") or item.get("owner"):
+            return self.replies.item_owner(item)
         if item.get("to"):
             return self.identities.holder(item["to"])
         return None
@@ -5362,9 +5398,11 @@ class Bridge(object):
         return True
 
     def agent_posts_sweep(self):
-        """Pc (housekeeping, #315): posts to an agent the mailbox does not get go to the pc
-        queue instead."""
-        return 0 if is_mailbox() else self.fed.agent_posts_sweep()
+        """Pc (housekeeping, #315): posts and answers to an agent the mailbox does not get go
+        to the pc queue instead; answers that wait here follow the agent there (#316)."""
+        if is_mailbox():
+            return 0
+        return self.fed.agent_posts_sweep() + self.fed.answers_sweep()
 
     def linked_fed_row(self, key):
         """Pc: the mailbox row of the chat `key` is linked with, while the mailbox is
@@ -5818,6 +5856,10 @@ class Bridge(object):
         if partner:
             row = next((r for r in self.remote_rows() if r["handle"] == partner), None)
             other = int(row.get("unread") or 0) if row else 0
+        elif who.get("key") and not is_mailbox():
+            # #316: an answer may have followed the agent to the mailbox before it came back
+            other = sum(int(r.get("unread") or 0) for r in agent_mailbox_rows(
+                self.paired_agent(who["key"]), self.remote_rows()))
         # only real messages call for fetching; acks and receipts are a side note
         minor = sum(1 for i in items if i.get("kind") in NOTICE_KINDS)
         retr = sum(1 for i in items if i.get("kind") == "retracted")
@@ -6706,6 +6748,9 @@ class Bridge(object):
         it, else let the retraction follow it to the other bridge (the queue entry goes only
         once the retraction is queued)."""
         state = self.fed.withdraw(target, only_unsent=True)
+        if state == "pc":
+            # it went to the pc queue since the caller looked: that copy is retracted
+            return self.retract(target, req, superseded_by, cli)
         if state in ("unsent", "never"):
             with self.replies.cond:
                 self._retract_mark(target, req, "before", sent=sent, sup=superseded_by, cli=cli)
@@ -8008,6 +8053,9 @@ def housekeeping_loop(srv):
 # that still is that agent (else dropped, the pc then keeps the post itself). stamped (post,
 # reply): the text is one signed credo-order block and crosses as it is. now in the response is
 # the mailbox's clock.
+# #316 (cap "agent_answer"): such a post may carry in_reply_to, the id of a message the agent
+# sent over the pc connector. The mailbox does not know that id; the item belongs to the
+# conversation of to_handle and shows the id to it.
 def fed_class(entry):
     """The queue class of a federation entry; each class has its own cap (queue_max):
     session posts, control messages (receipts, links) and everything else."""
@@ -8221,6 +8269,7 @@ def fed_local_peers(bridge):
         partner = reg.partner(k)
         if partner:
             row["link"] = partner
+        if partner or paired:
             try:
                 if allowed is False:
                     allowed = allowed_sids()
@@ -8684,10 +8733,12 @@ class MailboxFed(object):
         at = it.get("at") if isinstance(it.get("at"), str) and \
             re.fullmatch(r"[0-9T:.+Z-]{10,40}", it["at"]) else None
         signed = it.get("agent") is not None and self.signed_for(owner, it)
+        irt = it.get("in_reply_to") if it.get("agent") is not None else None   # #316
+        irt = irt if isinstance(irt, str) and MSG_ID_RE.match(irt) else None
         item = self.bridge.replies.add(sess, text if signed else defang(text)[:MAX_REPLY], None,
                                        at, kind, owner=owner, via="pc", unstamped=True,
                                        cut=it.get("cut") is True, item_id=it.get("fid"),
-                                       posted=True, signed=signed)
+                                       posted=True, signed=signed, answers=irt)
         # #242: the wake outcome goes back with the answer, so `post` on the pc can say it
         it["_wake"] = wake_outcome(item["message_id"])
         return True
@@ -8745,7 +8796,7 @@ POST_KEYS = ("fid", "type", "to_handle", "from", "session", "kind", "at")
 FED_ITEM_KEYS = ("fid", "type", "to_handle", "from", "session", "kind", "at", "text", "code",
                  "req", "ok", "reason", "link", "receipts", "target", "from_handle",
                  "superseded_by", "state", "delivered_at", "recipient", "agent", "ids",
-                 "stamped", "cut")
+                 "stamped", "cut", "in_reply_to")
 POST_FINAL = ("delivered", "dropped", "full", "expired", "retracted", "pc")
 #             pc (#315): a post to an agent that went to the pc queue instead
 
@@ -8891,7 +8942,8 @@ class PcFed(object):
         """#250: take a queued entry back. "unsent": it never left (removed, a post is
         recorded as retracted); "never": a post that ended undelivered anyway; "sent": it
         was handed to a sync call (it may be on the mailbox; removed unless only_unsent);
-        "gone": not queued here any more (delivered, or never queued)."""
+        "pc": it went to the pc queue instead (#315); "gone": not queued here any more
+        (delivered, or never queued)."""
         with self.lock:
             e = next((x for x in self.outbox if x.get("fid") == fid), None)
             if e is not None and not e.get("sending"):
@@ -8902,6 +8954,8 @@ class PcFed(object):
                 return "unsent"
             if e is None and self.posts.get(fid) in ("dropped", "full", "expired"):
                 return "never"
+            if e is None and self.posts.get(fid) == "pc":
+                return "pc"
             if only_unsent:
                 return "sent" if e is not None else "gone"
             if e is not None:
@@ -9065,35 +9119,179 @@ class PcFed(object):
         """#315: put a post to an agent the mailbox did not get into the pc queue, under the
         same id (stamped and woken there like any post on the pc). The item is stored before
         the queue entry goes, both under the lock the sync takes; __init__ drops an entry
-        whose item exists, so a crash in between never doubles it."""
+        whose item exists, so a crash in between never doubles it. False when the pc queue
+        cannot be written: the entry stays, and nothing is offered here."""
         fid = e.get("fid")
         with self.lock:
             r = self.bridge.replies
             with r.cond:
                 there = any(i.get("message_id") == fid for i in r.items)
-            if not there:
-                r.add(e.get("session") or "", e.get("raw") or "", None, e.get("at"),
-                      e.get("kind"), to=e["agent"], item_id=fid, posted=True, authored=True,
-                      cut=e.get("cut") is True)
+            try:
+                if there:
+                    pass
+                elif e.get("in_reply_to"):
+                    # #316: an answer comes back as it was, still for its message alone
+                    with r.cond:
+                        r.owners.setdefault(e["in_reply_to"], e.get("asker"))
+                    item = r.add(e.get("session") or "", e.get("text") or "", e["in_reply_to"],
+                                 e.get("at"), e.get("kind"), item_id=fid, authored=True,
+                                 posted=e.get("posted") is True, cut=e.get("cut") is True,
+                                 unstamped=True, signed=True, stay=True)
+                    item["back"] = time.time()
+                else:
+                    r.add(e.get("session") or "", e.get("raw") or "", None, e.get("at"),
+                          e.get("kind"), to=e["agent"], item_id=fid, posted=True, authored=True,
+                          cut=e.get("cut") is True)
+            except OSError as exc:
+                log("post not moved to the pc queue: %s" % exc_label(exc))
+                with r.cond:
+                    r.items = [x for x in r.items if x.get("message_id") != fid]
+                return False
             self.outbox = [x for x in self.outbox if x.get("fid") != fid]
             self.post_meta.pop(fid, None)
             self._set_status(fid, "pc")
             self._save()
         audit("post_agent_pc", message_id=fid, reason=why)
+        return True
 
     def agent_posts_sweep(self):
         """#315: posts to an agent that certainly never left (no sync call carries them) and
         cannot leave now go to the pc queue. One a sync call may have brought over stays and
         is sent again (the mailbox applies an id once): never on both sides."""
         now = time.time()
+        if not self.linked():
+            self.expire()   # no sync call does it any more
         with self.lock:
-            ok = self.takes_agent_posts()
-            todo = [e for e in self.outbox if e.get("type") == "post" and e.get("agent")
-                    and not e.get("sending")
-                    and (not ok or now - float(e.get("t") or 0) > AGENT_POST_WAIT)]
-            for e in todo:
-                self.agent_post_to_pc(e, "mailbox not reachable" if not ok else "not sent")
-        return len(todo)
+            posts = self.takes_agent_posts()
+            answers = posts and self.can(AGENT_ANSWER_CAP)
+            todo = []
+            for e in self.outbox:
+                ok = answers if e.get("in_reply_to") else posts
+                if e.get("type") == "post" and e.get("agent") and not e.get("sending") \
+                        and (not ok or now - float(e.get("t") or 0) > AGENT_POST_WAIT):
+                    todo.append((e, "not sent" if ok else "mailbox not reachable"))
+            return sum(1 for e, why in todo if self.agent_post_to_pc(e, why))
+
+    # #316: a session's answer to a message the agent sent over the pc connector goes out
+    # through the mailbox while the agent polls there and not on the pc, like a post (#315).
+    # It is stored in the pc queue first and then moved: the queue entry is on disk before
+    # the item leaves the pc queue, both under the locks a sync, a reader and a retraction
+    # take, so exactly one side has it (a crash in between: __init__ drops the entry).
+    @staticmethod
+    def is_answer(i):
+        """An answer a session wrote (never an ack or another side note)."""
+        return bool(i.get("in_reply_to") and i.get("authored") and i.get("session")) \
+            and i.get("kind") not in NOTICE_KINDS
+
+    def answer_way(self, msg_id):
+        """(agent, its handle on the mailbox) when an answer to message msg_id goes there:
+        the agent sent it (never a chat that took its name), the mailbox confirms the agent's
+        chat and takes answers, and the agent polls there and not on the pc. A poll before
+        the message was sent does not count: the pc connector worked after it."""
+        if not (self.takes_agent_posts() and self.can(AGENT_ANSWER_CAP)):
+            return None
+        br = self.bridge
+        asker = br.replies.owners.get(msg_id)
+        if not isinstance(asker, str) or asker.startswith(FED_OWNER):
+            return None
+        br.store.refresh()
+        name = br.paired_agent(asker)
+        rows = agent_mailbox_rows(name, self.name_rows())
+        if len(rows) != 1 or not agent_answer_mailbox(
+                rows[0].get("polled"), agent_pc_polled(name, br.identities, br.store.clients),
+                br.replies.sent.get(msg_id)):
+            return None
+        return name, rows[0]["handle"]
+
+    def answer_out(self, item, allowed=False):
+        """Move one waiting answer to the mailbox queue when it goes there; True when moved.
+        allowed: allowed_sids() when the caller has it."""
+        way = self.answer_way(item["in_reply_to"]) if self.is_answer(item) else None
+        if way is None:
+            return False
+        allowed = allowed_sids() if allowed is False else allowed
+        if allowed is not None and item["session"] not in allowed:
+            return False   # not readable on the pc either
+        agent, handle = way
+        fid, irt = item["message_id"], item["in_reply_to"]
+        r = self.bridge.replies
+        with self.lock, r.cond:
+            i = next((x for x in r.items if x.get("message_id") == fid), None)
+            if i is None or not r.is_unread(i) or jlen(i["text"]) > AGENT_POST_BYTES:
+                return False
+            asker = r.owners.get(irt)
+            e = {"type": "post", "fid": fid, "to_handle": handle, "session": i["session"],
+                 "kind": i["kind"], "at": i["at"], "agent": agent, "in_reply_to": irt,
+                 "asker": asker, "text": i["text"]}
+            e.update((k, True) for k in ("cut", "posted") if i.get(k))
+            if is_one_signed_block(i["text"]):
+                e["stamped"] = True
+            self.posts.pop(fid, None)
+            self.post_meta[fid] = {"session": i["session"], "to_handle": handle, "at": i["at"]}
+            entry = self.queue(e, post_fid=fid)
+            ok = entry is not None and not self.save_failed
+            if ok:
+                r.items.remove(i)
+                try:
+                    r._save()
+                except OSError as exc:
+                    log("answer stays on the pc: %s" % exc_label(exc))
+                    r.items = sorted(r.items + [i], key=lambda x: x["seq"])
+                    ok = False
+            if not ok:
+                self.outbox = [x for x in self.outbox if x.get("fid") != fid]
+                self.posts.pop(fid, None)
+                self.post_meta.pop(fid, None)
+                self._save()
+                return False
+        audit("answer_agent_mailbox", message_id=fid, target=handle, agent=agent[:40])
+        try:
+            br = self.bridge
+            if not any(x.get("kind") not in NOTICE_KINDS
+                       for x in br.unread_items(br.who_key(asker), allowed)):
+                br.wake.fetched(agent, clean=False)   # nothing to fetch here any more
+        except Exception as exc:
+            log("wake not settled: %s" % exc_label(exc))
+        return True
+
+    def answer_kept(self, fid):
+        """`post` expected this answer to go out through the mailbox; it stays on the pc."""
+        with self.lock:
+            if fid not in self.posts:
+                self._set_status(fid, "pc")
+                self._save()
+
+    def answers_sweep(self):
+        """Answers that wait on the pc follow the agent when it polls the mailbox instead. One
+        that came back from there rests for ANSWER_REST first."""
+        if not (self.takes_agent_posts() and self.can(AGENT_ANSWER_CAP)):
+            return 0
+        r = self.bridge.replies
+        now = time.time()
+        with r.cond:
+            todo = [i for i in r.items if self.is_answer(i) and r.is_unread(i)
+                    and not 0 <= now - float(i.get("back") or 0) < ANSWER_REST]
+        if not todo:
+            return 0
+        allowed = allowed_sids()
+        return sum(1 for i in todo if self.answer_out(i, allowed))
+
+    def expire(self):
+        """Entries the mailbox did not confirm within the queue lifetime leave the queue."""
+        cut = time.time() - fed_queue_ttl()
+        with self.lock:
+            old = [e for e in self.outbox if float(e.get("t") or 0) < cut]
+            if not old:
+                return
+            self.outbox = [e for e in self.outbox if float(e.get("t") or 0) >= cut]
+            self._save()
+        for e in old:
+            if e.get("type") == "post":
+                self.post_status(e.get("fid"), "expired")
+                log("federation: a session post to a mailbox chat expired undelivered")
+            fed_expired_error(self.bridge, e, "the mailbox")
+        self.post_failed([e for e in old if e.get("type") == "post"],
+                         post_expiry_reason(self.mb_posts, self.fails))
 
     def post_failed(self, entries, why):
         """A post that ends undelivered after `post` stopped waiting for it: one notice
@@ -9113,12 +9311,19 @@ class PcFed(object):
             name = "handle %s%s" % (h, ' ("%s")' % disp if disp else "")
             at = e.get("at") if isinstance(e.get("at"), str) and \
                 re.fullmatch(r"[0-9T:.+Z-]{10,40}", e["at"]) else "earlier"
+            what = "post"
+            if e.get("in_reply_to"):
+                what = "answer to message %s" % e["in_reply_to"]
+            res = "delivered: %s. Nothing reached the chat; post it again if it is still " \
+                "needed." % why
+            if e.get("agent") and e.get("sending"):
+                res = "confirmed: %s. The mailbox may have got it all the same; post it again " \
+                    "only if the agent does not know it." % why
             try:
                 self.bridge.notify_session(
                     e.get("session") or "",
-                    "credo remote bridge notice: your post to the mailbox chat %s (posted %s) "
-                    "was not delivered: %s. Nothing reached the chat; post it again if it is "
-                    "still needed." % (name, at, why))
+                    "credo remote bridge notice: your %s to the mailbox chat %s (posted %s) "
+                    "was not %s" % (what, name, at, res))
             except Exception as exc:
                 log("post notice failed: %s" % exc_label(exc))
 
@@ -9148,12 +9353,8 @@ class PcFed(object):
                 if i.get("posted"):
                     it["posted"] = True
                 cands.append((i["seq"], it))
-        cut = time.time() - fed_queue_ttl()
+        self.expire()
         with self.lock:
-            old = [e for e in self.outbox if float(e.get("t") or 0) < cut]
-            self.outbox = [e for e in self.outbox if float(e.get("t") or 0) >= cut]
-            if old:
-                self._save()
             # session posts wait until the mailbox has said it takes them (an older one
             # would drop them)
             ready = [e for e in self.outbox if e.get("type") != "post" or self.mb_posts is True]
@@ -9173,13 +9374,6 @@ class PcFed(object):
                 self.not_sent(set(w["fid"] for w in waiting))
                 raise StateNotWritten()
             since, epoch = self.mailbox_seq, self.epoch
-        for e in old:
-            if e.get("type") == "post":
-                self.post_status(e.get("fid"), "expired")
-                log("federation: a session post to a mailbox chat expired undelivered")
-            fed_expired_error(self.bridge, e, "the mailbox")
-        self.post_failed([e for e in old if e.get("type") == "post"],
-                         post_expiry_reason(self.mb_posts, self.fails))
         sessions = [{"name": s["name"], "session": s["session"], "status": s["status"],
                      "caption": s.get("caption") or "",
                      "machine": "this" if s["kind"] == "local" else "lan"}
@@ -9257,7 +9451,8 @@ class PcFed(object):
                     and e["fid"] in dropped]
             for e in back:
                 # #315: the mailbox has no such agent chat any more: the pc keeps the post
-                self.agent_post_to_pc(e, "refused by the mailbox")
+                if not self.agent_post_to_pc(e, "refused by the mailbox"):
+                    done.discard(e["fid"])   # kept here until the pc queue can be written
             sent = [e for e in sent if e not in back]
             self.outbox = [e for e in self.outbox if e.get("fid") not in done]
             failed = []
@@ -10657,7 +10852,13 @@ def _run_post(args):
     post_id = None
     # #315: the agent polls the mailbox and not the pc: the post goes out there
     route, no_route = None, ""
-    if agent is not None and not args.in_reply_to and kind != "ack":
+    answer_to = None   # #316: the agent whose pc message this answers
+    if args.in_reply_to and kind != "ack":
+        answer_to, route, no_route = answer_route(args.in_reply_to)
+        if route:
+            peer, fpeer = None, route
+            ev["event"]["way"] = "mailbox"   # the bridge decides again and says so
+    elif agent is not None and kind != "ack":
         route, no_route = agent_mailbox_route(agent, agent_pc_polled(agent["name"]))
         if route:
             fpeer = route
@@ -10726,8 +10927,9 @@ def _run_post(args):
     note = "post: note - secret-like text was masked as *** before %s" \
         % ("sending" if (fpeer or post_id) and not route else "signing")
     if route:
-        rc = report_agent_post(agent["name"], fpeer, session, post_id, kind, e["text"])
-        args.sent_id = post_id
+        rc = report_agent_post(answer_to or agent["name"], fpeer, session, item_id, kind,
+                               e["text"])
+        args.sent_id = item_id
         if masked_note:
             print(note)
         return rc
@@ -10760,7 +10962,7 @@ def _run_post(args):
         polled = fpeer.get("polled")
     elif agent is not None:
         reg = Identities()
-        h = reg.holder(agent["name"])
+        h = reg.holder(answer_to or agent["name"])
         polled = reg.get(h).get("polled") if h else None
         if not args.in_reply_to:
             # #243: the post waits on the pc (dot pc first, owner Q465); if the agent polled
@@ -10772,6 +10974,8 @@ def _run_post(args):
                 pc_polled = 0.0
             if mbx_polled <= pc_polled:
                 mbx_polled = 0
+        elif no_route:
+            mbx_polled = agent_mailbox_polled(answer_to, fed_peer_snapshot())   # #316
     if peer:
         target = to_name = peer[1]
         if fallback:
@@ -10870,33 +11074,60 @@ def agent_route_mailbox(mbx_polled, pc_polled, now=None):
     return 0 < m <= now and now - m <= AGENT_MBX_FRESH and m - q >= AGENT_MBX_LEAD
 
 
-def agent_pc_polled(name):
+def agent_answer_mailbox(mbx_polled, pc_polled, sent):
+    """#316: does an answer to a pc message of the agent go to the mailbox? The rule of a post
+    (agent_route_mailbox), and the poll there came after the message was sent (its sent
+    record; a message sent over the pc shows that the agent was there)."""
+    t = time_field(sent.get("t")) if isinstance(sent, dict) else 0
+    return agent_route_mailbox(mbx_polled, pc_polled) and float(mbx_polled) > t
+
+
+def answer_route(msg_id):
+    """#316 for `post --in-reply-to`: (agent that sent message msg_id over the pc connector or
+    None, mailbox row when the answer goes there, why not - "" unless it polls there)."""
+    d = read_json(sp("replies.json"), {}) or {}
+    asker = (d.get("owners") or {}).get(msg_id)
+    if not isinstance(asker, str) or asker.startswith(FED_OWNER):
+        return None, None, ""
+    reg, clients = Identities(), Store(sp("oauth-state.json")).clients
+    name = paired_agent_of(reg, clients, asker)
+    if name is None:
+        return None, None, ""
+    row, why = agent_mailbox_route({"name": name}, agent_pc_polled(name, reg, clients),
+                                   AGENT_ANSWER_CAP, (d.get("sent") or {}).get(msg_id))
+    return name, row, why
+
+
+def agent_pc_polled(name, reg=None, clients=None):
     """#315: when the agent last polled the pc (0: never): its bound conversation, or a client
     without conversation ids that is paired for it (that one is the agent without a binding)."""
-    reg = Identities()
-    clients = Store(sp("oauth-state.json")).clients
+    reg = Identities() if reg is None else reg
+    clients = Store(sp("oauth-state.json")).clients if clients is None else clients
     holder, best = reg.holder(name), 0.0
-    for k, e in reg.ids.items():
+    with reg.lock:
+        ids = list(reg.ids.items())
+    for k, e in ids:
         if k == holder or (not e.get("hash") and k in clients
                            and (clients[k].get("agent") or agents()[0]["name"]) == name):
             best = max(best, time_field(e.get("polled")))
     return best
 
 
-def agent_mailbox_route(agent, pc_polled):
+def agent_mailbox_route(agent, pc_polled, cap=AGENT_POST_CAP, sent=None):
     """#315: (mailbox row, "") when a post --to <agent> goes out through the mailbox, else
-    (None, why not - only when the agent's chat polls there, else "")."""
+    (None, why not - only when the agent's chat polls there, else ""). An answer (#316): cap
+    AGENT_ANSWER_CAP and the sent record of the message it answers."""
     rows = fed_peer_snapshot()
     hits = agent_mailbox_rows(agent["name"], rows)
     polled = hits[0].get("polled") if len(hits) == 1 else agent_mailbox_polled(agent["name"], rows)
-    if not agent_route_mailbox(polled, pc_polled):
+    if not agent_answer_mailbox(polled, pc_polled, sent):
         return None, ""
     d = read_json(sp("fed-pc.json"), {}) or {}
     caps = d.get("mailbox_caps") if isinstance(d.get("mailbox_caps"), list) else []
     rec = daemon_record()
     if rec is None or rec.get("version") != VERSION:
         return None, "the bridge is not running this credo version"
-    if AGENT_POST_CAP not in caps:
+    if cap not in caps:
         return None, "the mailbox runs an older credo, update it"
     if len(hits) != 1:
         return None, ("the mailbox does not confirm that this chat is %s; pair its connector "
@@ -11084,9 +11315,17 @@ def report_agent_post(name, fpeer, session, post_id, kind, text):
         print("post: delivered to %s through the mailbox (it polls there and not on the pc; "
               "msg %s)" % (name, post_id))
     else:
-        print("post: queued for %s through the mailbox (msg %s); the bridge has not confirmed "
-              "the delivery yet, it goes to the pc connector instead when the mailbox does not "
-              "get it" % (name, post_id))
+        out = d.get("outbox") if isinstance(d.get("outbox"), list) else []
+        if any(isinstance(e, dict) and e.get("fid") == post_id and e.get("sending")
+               for e in out):
+            print("post: queued for %s through the mailbox (msg %s); the mailbox has not "
+                  "confirmed it yet. It may already be there, so the bridge only repeats it "
+                  "there and never offers it on the pc connector too (for up to %d h, then "
+                  "this session gets a notice)" % (name, post_id, fed_queue_ttl_hours()))
+        else:
+            print("post: queued for %s through the mailbox (msg %s); the bridge has not "
+                  "confirmed the delivery yet. It goes to the pc connector only if it "
+                  "certainly never reached the mailbox" % (name, post_id))
     woken = None
     if kind not in WAKE_KINDS:
         print("post: wake: none (a %s update does not wake the chat)" % kind)
