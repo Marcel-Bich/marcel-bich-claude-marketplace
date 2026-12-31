@@ -74,6 +74,8 @@ esac
 EOF
 chmod +x "$BIN"/*
 export FAKE_PS_PID=$$
+# a BASH_ENV file of the user runs at every bash start and can put the real tools before the fakes
+unset BASH_ENV
 export PATH="$BIN:$PATH"
 export FAKE_TMUX_LOG="$TMP/tmux.log"
 : > "$FAKE_TMUX_LOG"
