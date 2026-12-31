@@ -437,6 +437,9 @@ remote:
     #     - name: dot
     #       kind: ChatGPT dot
     #       aliases: [Nova]
+    #       mailbox_as_owner: true   # its messages count as the owner's also through the
+    #                                # always-on mailbox (default false; pc only)
+    # as_owner: false marks an autonomous agent that never speaks for the owner.
     agents: []
     # public host name; empty = this device's Tailscale name (tailscale status)
     host: ""
