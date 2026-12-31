@@ -51,7 +51,8 @@ so a "[credo]" / "[credo-...]" first line is dropped alone and owner text below 
 
 A remote-bridge message that a bound agent (the dot) sends on behalf of the owner is owner text
 by its message body (#282, bridge_owner_body()): in `locate` it gets the owner role, while own
-requests of the agent, unbound remote chats, mailbox and other peer messages stay tool. The
+requests of the agent, unbound remote chats, mailbox (except an agent with mailbox_as_owner,
+#315) and other peer messages stay tool. The
 bridge marks a bound agent in its marker line; that mark survives a LAN mirror relay.
 
 Readable: a line that holds the code plus at least 6 words of its own (the code line, or the
@@ -583,7 +584,8 @@ def bridge_owner_body(text):
     (the dot) on behalf of the owner (#282), else None. Same rules as bridge_owner_body() in
     credo-decision-hint.sh: opening tag with from-name only (no reply address, no from-mode),
     the framing line (twice when a LAN mirror relayed it), the bridge marker line ending in
-    the owner note (an own request, a mailbox message or no note: None). Bound agent: the
+    the owner note (an own request, a mailbox message without mailbox_as_owner (#315) or no
+    note: None). Bound agent: the
     marker line carries the bound-agent mark (credo-remote-bridge.py BOUND_AGENT_MARK).
     Without the mark (a bridge older than the mark) only the local shape counts, by the
     from-name: an agent label, while an unbound chat's label ends with the first 4 hex digits

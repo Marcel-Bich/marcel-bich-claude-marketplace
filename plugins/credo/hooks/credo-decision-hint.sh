@@ -64,7 +64,8 @@ case "$sid" in *[!A-Za-z0-9._-]*) sid="" ;; esac
 #   the bridge delivered into a LAN mirror (the receiving relay frames the framed body again),
 #   then the bridge marker line (credo-remote-bridge.py deliver(): MARKER_FMT, sender, handle)
 #   ending in the owner note (OWNER_NOTE); an own request (OWN_NOTE), a mailbox message
-#   (FED_NOTE) or no note at all stays skipped;
+#   (FED_NOTE) or no note at all stays skipped. A mailbox message of an agent the owner allows
+#   there (#315, mailbox_as_owner) carries OWNER_NOTE and the mark, so it counts;
 # - bound agent: the marker line carries BOUND_AGENT_MARK (deliver() writes it only for a
 #   bound agent). Without it (a bridge older than the mark) only the local shape counts, by
 #   the from-name: a bound agent's label is "<name> - <kind>", an unbound chat's label always

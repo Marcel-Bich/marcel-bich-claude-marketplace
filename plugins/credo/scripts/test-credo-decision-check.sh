@@ -477,7 +477,10 @@ spec = importlib.util.spec_from_file_location("rb", sys.argv[1])
 rb = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(rb)
 label, handle, kind, text, reply, receipts, agent, route = sys.argv[2:10]
-note = {"auto": rb.agent_message_note(text), "fed": rb.FED_NOTE, "none": "",
+note = {"auto": rb.agent_message_note(text), "fed": rb.FED_NOTE,
+        # #315: an agent allowed to speak for the owner through the mailbox
+        "mbx": rb.agent_message_note(text, {"name": "Robin", "mailbox_as_owner": True}),
+        "none": "",
         # #284: an agent configured with as_owner: false
         "noowner": rb.agent_message_note(text, {"name": "Vega", "as_owner": False})}[kind]
 class Fake(object):
@@ -487,7 +490,9 @@ class Fake(object):
 fake = Fake()
 kw = {} if agent == "old" else {"agent": agent == "1"}   # old: a bridge without the mark
 rb.Bridge.deliver(fake, {"session": "s", "kind": "local"}, "0123456789abcdef",
-                  "`ChatGPT`--`dot`--`Robin`+%s" % handle[:4], handle, label, text, note, **kw)
+                  "`ChatGPT`--`dot`--`Robin`+%s%s" % (
+                      handle[:4], " (through the always-on mailbox)" if kind == "mbx" else ""),
+                  handle, label, text, note, **kw)
 body = fake.body
 if receipts:
     body += "\n\n[credo remote bridge: read receipts since the last message (information only, " \
@@ -659,6 +664,17 @@ check "python #284: also with a mark" "-" \
 jq -nc --arg p "$ENV_AUTON" '{type:"user",timestamp:"2026-03-12T09:06:00Z",message:{content:$p}}' > "$TDIR/s284.jsonl"
 run locate --code Q12
 has "locate #284: an autonomous agent's message is no owner text" "tool $TDIR/s284.jsonl:1 [code]" "$OUT"
+
+# --- 8. an agent allowed to speak for the owner through the mailbox (#315) ------------------
+ENV_MBX="$(mkenv "Robin - dot via mailbox" "$BH" mbx 'Q12 a')"
+has "fixture #315: says it came through the mailbox" "(through the always-on mailbox), handle $BH" "$ENV_MBX"
+rm -f "$CD/code-answers"
+check "hook #315: its answer counts like on the pc" "Q12" "$(codes5 "$(hook5 "$ENV_MBX")")"
+check "hook #315: also through a LAN mirror" "Q12" \
+    "$(codes5 "$(hook5 "$(mkenv "Robin - dot via mailbox" "$BH" mbx 'Q12 a' '' '' 1 mirror)")")"
+check "hook #315: an own request stays skipped" "" \
+    "$(hook5 "$(mkenv "Robin - dot via mailbox" "$BH" mbx '[own request] Q12 a')")"
+check "python #315: the body is owner text" "Q12 a" "$(python3 "$TMP/body.py" "$SUT" "$ENV_MBX")"
 
 echo "test-credo-decision-check: $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

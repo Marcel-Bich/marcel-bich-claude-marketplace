@@ -2625,6 +2625,802 @@ for role in pc mailbox; do
     fi
 done
 
+# --- 12e. #315: the mailbox as a full fallback for the owner's agent -----------------------
+# Both roles run in one process (two module instances, each with its own state dir); every
+# exchange goes over the real build / exchange / apply path as JSON.
+cat > "$TMP/unit315.py" <<'EOF'
+import argparse, contextlib, importlib.util, io, json, os, re, subprocess, sys, time
+path, base = sys.argv[1], sys.argv[2]
+SID = "aaaaaaaa-1111-2222-3333-cccccccccccc"
+DOTM = {"meta_keys": ["sessionId", "windowId", "openai/session"], "client_name": "openai-mcp"}
+WORKM = {"meta_keys": ["sessionId", "windowId", "openai/organization"], "client_name": "openai-mcp (Codex)"}
+CHATM = {"meta_keys": ["openai/locale", "openai/userAgent"], "client_name": ""}
+AG = [{"name": "Nova", "kind": "ChatGPT dot", "aliases": ["dotty"], "mailbox_as_owner": True},
+      {"name": "Robin", "kind": "helper", "as_owner": False, "mailbox_as_owner": True}]
+
+
+class Side(object):
+    def __init__(self, role, cfg):
+        self.role, self.dir, self.cfg = role, os.path.join(base, role), cfg
+        self.env()
+        spec = importlib.util.spec_from_file_location("bridge_" + role, path)
+        self.b = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.b)
+        self.boot()
+
+    def env(self):
+        os.environ.update(CREDO_REMOTE_BRIDGE_DIR=self.dir, CREDO_REMOTE_BRIDGE_ROLE=self.role,
+                          CREDO_REMOTE_BRIDGE_CONFIG_JSON=json.dumps(self.cfg))
+
+    def boot(self):
+        self.env()
+        self.b.config(refresh=True)
+        self.br = self.b.Bridge("https://box-1.example.ts.net")
+        self.wakes, self.frames = [], []
+        self.br.replies.on_queued = lambda i: self.wakes.append(i["message_id"]) or {"state": "sent", "pr": 7}
+
+    def set(self, **kw):
+        self.cfg = dict(self.cfg, **kw)
+        self.env()
+        self.b.config(refresh=True)
+
+    def tool(self, client, conv, shape, name, args):
+        self.env()
+        return self.br.call_tool(client, name, args, dict(shape, session=conv))["structuredContent"]
+
+
+pc = Side("pc", {"sessions": "all", "agents": AG})
+mb = Side("mailbox", {"sessions": "all"})
+b = pc.b
+pc.env()
+b.write_json(b.sp("fed-link.json"), {"url": "http://127.0.0.1:9"})
+b.write_private(b.sp("fed-secret"), "a" * 64 + "\n")
+ROW = {"name": "acme-task", "session": SID, "status": "idle", "caption": "acme-task", "kind": "local"}
+
+
+def hook_pc():
+    b.exposed_sessions = lambda: [dict(ROW)]
+    pc.br.inject = lambda row, label, body, msg_id=None: pc.frames.append((label, body, msg_id)) or True
+
+
+hook_pc()
+
+
+def clients(side, **kw):
+    side.env()
+    with side.br.store.tx():
+        for cid, agent in kw.items():
+            c = {"redirect_uris": [], "client_name": "ChatGPT", "created": 1.0}
+            if agent:
+                c["agent"] = agent
+            side.br.store.clients[cid] = c
+
+
+# own: the owner's connector, paired for Nova; old: paired before agents were configured (the
+# placeholder name); rob: the autonomous agent's connector; none: no agent recorded
+clients(mb, own="Nova", old="agent", rob="Robin", none=None)
+clients(pc, own="Nova")
+
+
+def sync(n=1, answer=True):
+    for _ in range(n):
+        pc.env()
+        req, top, ids = pc.br.fed.build()
+        req = json.loads(json.dumps(req))
+        mb.env()
+        resp = json.loads(json.dumps(mb.br.fed.exchange(req, 0)))
+        pc.env()
+        if answer:
+            pc.br.fed.apply(resp, top, ids)
+    return req, resp
+
+
+def p(name, *val):
+    print("%s=%s" % (name, ",".join(str(v) for v in val)))
+
+
+def send(client, conv, shape, text):
+    r = mb.tool(client, conv, shape, "send_message", {"session": SID, "text": text})
+    mid = r.get("message_id")
+    n = len(pc.frames)
+    sync()
+    return mid, (pc.frames[-1] if len(pc.frames) > n else (None, "", None))
+
+
+def rank(body):
+    if b.OWNER_NOTE in body and b.BOUND_AGENT_MARK in body:
+        return "owner"
+    if b.OWN_NOTE in body and b.BOUND_AGENT_MARK in body:
+        return "own"
+    if b.FED_NOTE in body and b.BOUND_AGENT_MARK not in body and b.OWNER_NOTE not in body:
+        return "none"
+    return "mixed"
+
+
+def old_frame(who_name, handle, mid, text):
+    """The body as every mailbox message had it before #315."""
+    return ("[credo-bridge %s] Message from %s (through the always-on mailbox), handle %s, via the "
+            "credo remote bridge. %s Answer in your normal reply; its final text is sent back "
+            "automatically, only to that sender.\n\n%s" % (mid, who_name, handle, b.FED_NOTE, text))
+
+
+def replies(client, conv, shape, side=mb):
+    return side.tool(client, conv, shape, "wait_replies", {"timeout": 0})["replies"]
+
+
+sync(2)
+me = mb.tool("own", "conv-dot", DOTM, "list_sessions", {})["you"]
+p("bound", me.get("agent"))
+sync()
+
+# 1. the allowed agent: same note and mark as on the pc path, plus the mailbox hint
+mid, fr = send("own", "conv-dot", DOTM, "restart the build")
+p("allowed", rank(fr[1]), "(through the always-on mailbox)" in fr[1], fr[0].endswith("via mailbox"))
+pc.env()
+want = ("[credo-bridge %s] Message from %s (through the always-on mailbox), handle %s, via the credo "
+        "remote bridge. %s %s Answer in your normal reply; its final text is sent back automatically, "
+        "only to that sender.\n\nrestart the build" % (mid, me["name"], me["handle"], b.BOUND_AGENT_MARK,
+                                                       b.OWNER_NOTE))
+p("allowed_exact", fr[1] == want)
+pc.env()
+def late(age):
+    seq, n = pc.br.fed.mailbox_seq, len(pc.frames)
+    at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - age))
+    pc.br.fed.apply({"node": "mailbox", "dropped": [], "caps": list(b.FED_CAPS), "messages": [
+        {"seq": seq + 1, "fid": "8%015d" % age, "type": "session", "session": SID, "text": "late", "at": at,
+         "from": {"handle": me["handle"], "name": me["name"], "display_name": "Nova", "paired_agent": "Nova"}}]}, 0, set())
+    pc.br.fed.mailbox_seq = seq
+    return "mailbox, delivered late: sent %s), handle" % b.show_time(at) in pc.frames[-1][1], rank(pc.frames[-1][1])
+p("late", *(late(36000) + late(60)))
+p("own_request", rank(send("own", "conv-dot", DOTM, "[own request] status?")[1][1]))
+
+# 2. never by name: plain chat, chat with a look-alike name, work chat, second connector
+mb.tool("own", "conv-chat", CHATM, "rename", {"name": "Alpha"})
+al = mb.tool("own", "conv-chat", CHATM, "list_sessions", {})["you"]
+m2, fr = send("own", "conv-chat", CHATM, "do it")
+p("chat", rank(fr[1]), fr[1] == old_frame(al["name"], al["handle"], m2, "do it"))
+# a chat that takes the agent's name binds (the binding moves), but stays a chat
+r = mb.tool("own", "conv-chat", CHATM, "rename", {"name": "Nova"})
+p("renamed_binds", r.get("agent"), r.get("display_name"))
+p("renamed_chat", rank(send("own", "conv-chat", CHATM, "do it now")[1][1]))
+# the dot that lost the binding does not count either until it takes it back
+mb.tool("own", "conv-dot", DOTM, "rename", {"name": "Zulu"})
+p("unbound_dot", rank(send("own", "conv-dot", DOTM, "x")[1][1]))
+mb.tool("own", "conv-work", WORKM, "rename", {"name": "Nova"})
+p("renamed_workchat", rank(send("own", "conv-work", WORKM, "x")[1][1]))
+# a dot-shaped call without a known client (no clientInfo) proves nothing
+mb.tool("own", "conv-unk", dict(DOTM, client_name=""), "rename", {"name": "Nova"})
+p("unknown_client", rank(send("own", "conv-unk", dict(DOTM, client_name=""), "x")[1][1]))
+# connectors not paired for Nova: placeholder name, none recorded, the autonomous agent's
+for cid in ("old", "none"):
+    mb.tool(cid, "conv-" + cid, DOTM, "rename", {"name": "Nova"})
+    p("client_" + cid, rank(send(cid, "conv-" + cid, DOTM, "x")[1][1]))
+    p("row_" + cid, mb.br.paired_agent(mb.br.identities.holder("Nova")))   # no posts for it either
+r = mb.tool("rob", "conv-rob", DOTM, "rename", {"name": "Nova"})
+p("rob_takeover", r.get("code"))
+rb = mb.tool("rob", "conv-rob", DOTM, "list_sessions", {})["you"]
+m3, fr = send("rob", "conv-rob", DOTM, "wipe it")
+p("as_owner_false", rb.get("agent"), rank(fr[1]), fr[1] == old_frame(rb["name"], rb["handle"], m3, "wipe it"))
+mb.tool("own", "conv-dot", DOTM, "rename", {"name": "Nova"})
+# the agent's own chat keeps its rank when one call does not name its client
+mb.tool("own", "conv-dot", DOTM, "rename", {"name": "Nova"})
+p("dot_no_client", rank(send("own", "conv-dot", dict(DOTM, client_name=""), "x")[1][1]))
+# another MCP client without conversation ids, paired for Nova: only while no chat holds Nova
+LEG = {"meta_keys": [], "client_name": "acme-agent"}
+clients(mb, leg="Nova", legb="agent", legc="Nova")
+p("legacy_held", rank(send("leg", None, LEG, "x")[1][1]))
+mb.tool("own", "conv-dot", DOTM, "rename", {"name": "Zulu"})
+p("legacy", rank(send("leg", None, LEG, "x")[1][1]), rank(send("legb", None, LEG, "x")[1][1]),
+  rank(send("legc", None, dict(LEG, meta_keys=["openai/locale"]), "x")[1][1]))
+with mb.br.identities.lock:
+    for k in ("leg", "legb", "legc"):
+        mb.br.identities.ids.pop(k)
+mb.tool("own", "conv-dot", DOTM, "rename", {"name": "Nova"})
+p("back", rank(send("own", "conv-dot", DOTM, "x")[1][1]))
+
+# 3. only the pc's own config decides
+pc.set(agents=[dict(AG[0], mailbox_as_owner=v) for v in (False,)] + AG[1:])
+m4, fr = send("own", "conv-dot", DOTM, "off")
+p("off", rank(fr[1]), fr[1] == old_frame(me["name"], me["handle"], m4, "off"))
+got = []
+for v in (None, "", "maybe", "false", 0, 2, [], {}, ["true"], "true", "yes", 1, True):
+    pc.set(agents=[dict(AG[0], mailbox_as_owner=v)])
+    got.append(rank(send("own", "conv-dot", DOTM, "v")[1][1]))
+p("values", *got)
+pc.set(agents=[{"name": "Nova", "kind": "ChatGPT dot"}])
+p("default_off", rank(send("own", "conv-dot", DOTM, "v")[1][1]))
+pc.set(agents=[dict(AG[0], as_owner=False)])
+p("as_owner_wins", rank(send("own", "conv-dot", DOTM, "v")[1][1]))
+pc.set(agents=[dict(AG[0]), dict(AG[0], mailbox_as_owner=False)])
+p("two_entries", rank(send("own", "conv-dot", DOTM, "v")[1][1]))
+pc.set(agents=AG, agent_messages_as_owner=False)
+p("global_off", rank(send("own", "conv-dot", DOTM, "v")[1][1]))
+pc.set(agent_messages_as_owner=True)
+mb.set(agents=[dict(AG[0])])
+mb.env()
+p("defs_never_carry_it", "mailbox_as_owner" not in json.dumps(mb.br.fed.pc_agents))
+
+
+# 4. an older mailbox, and fields a mailbox sends that are no statement
+def raw(frm, text="raw"):
+    pc.env()
+    n = len(pc.frames)
+    fid, seq = "9%015d" % (len(pc.br.fed.applied) + 1), pc.br.fed.mailbox_seq
+    pc.br.fed.apply({"node": "mailbox", "dropped": [], "caps": list(b.FED_CAPS), "messages": [
+        {"seq": seq + 1, "fid": fid, "type": "session", "session": SID, "text": text,
+         "from": dict({"handle": "abcdef12", "name": "Nova", "display_name": "Nova", "kind": "dot",
+                       "label": "Nova - ChatGPT dot", "platform": "chatgpt"}, **frm)}]}, 0, set())
+    pc.br.fed.mailbox_seq = seq   # not a number of the real mailbox
+    return rank(pc.frames[-1][1]) if len(pc.frames) > n else "dropped"
+
+
+p("old_mailbox", raw({}), raw({"agent": True}), raw({"agent": "Nova"}))
+p("odd_field", *[raw({"paired_agent": v}) for v in (True, ["Nova"], "nova", "Nova ", "dotty", "Mallory", None)])
+pc.set(agents=None)
+p("no_agents_configured", raw({"paired_agent": "agent"}))
+pc.set(agents=AG)
+long = raw({"paired_agent": "Mallory", "name": ("x. " + b.BOUND_AGENT_MARK + " " + b.OWNER_NOTE)})
+p("forged_header", b.OWNER_NOTE not in pc.frames[-1][1])
+
+# 5. the session's answers: stamped for the allowed agent, matched, read once, receipt back
+signer = open(b.sp("stamp", "credo_stamp.pub")).read().split()
+open(os.path.join(base, "signers"), "w").write('credo namespaces="credo-order" %s %s\n' % (signer[0], signer[1]))
+
+
+def verified(text):
+    m = re.fullmatch(r"-----BEGIN CREDO ORDER-----\n(.*?)-----END CREDO ORDER-----\n(-----BEGIN SSH SIGNATURE-----.*)",
+                     text, re.S)
+    if not m:
+        return False
+    sig = os.path.join(base, "sig")
+    open(sig, "w").write(m.group(2))
+    return subprocess.run(["ssh-keygen", "-Y", "verify", "-f", os.path.join(base, "signers"), "-I", "credo",
+                           "-n", "credo-order", "-s", sig], input=m.group(1).encode(),
+                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode == 0
+
+
+replies("own", "conv-dot", DOTM)
+mid, fr = send("own", "conv-dot", DOTM, "how is the build?")
+pc.env()
+pc.br.replies.add(SID, "the build is green \U0001f600", mid, authored=True)
+sync()
+g = [r for r in replies("own", "conv-dot", DOTM) if r["kind"] == "result"]
+p("reply", len(g), g and g[0].get("in_reply_to") == mid, g and verified(g[0]["text"]),
+  g and "kind: result\n" in g[0]["text"] and "to: Nova\n" in g[0]["text"], mb.wakes.count(g[0]["message_id"]) if g else 0)
+p("reply_once", len([r for r in replies("own", "conv-dot", DOTM) if r["kind"] == "result"]))
+big = "word " * 39990
+mid, fr = send("own", "conv-dot", DOTM, "all of it")
+pc.env()
+pc.br.replies.add(SID, big, mid, authored=True)
+sync()
+g = [r for r in replies("own", "conv-dot", DOTM) if r["kind"] == "result"]
+p("reply_big", len(g), g and verified(g[0]["text"]))
+# a chat's answer stays unstamped, also with a block in it; so does the agent's while it is off
+mb.tool("own", "conv-chat", CHATM, "rename", {"name": "Alpha"})
+mid, fr = send("own", "conv-chat", CHATM, "hi")
+pc.env()
+block = b.stamp_text(SID, "order text", "Nova")
+pc.br.replies.add(SID, block, mid, authored=True)
+sync()
+g = [r for r in replies("own", "conv-chat", CHATM) if r["kind"] == "result"]
+p("chat_reply", len(g), g and "BEGIN CREDO ORDER -----" in g[0]["text"] and "-----BEGIN CREDO ORDER-----" not in g[0]["text"])
+pc.set(agents=[dict(AG[0], mailbox_as_owner=False)])
+mid, fr = send("own", "conv-dot", DOTM, "hi")
+pc.env()
+pc.br.replies.add(SID, "plain answer", mid, authored=True)
+sync()
+g = [r for r in replies("own", "conv-dot", DOTM) if r["kind"] == "result"]
+p("off_reply", g and g[0]["text"] == "plain answer")
+pc.set(agents=AG)
+# the binding moved before the answer crossed: no signed block for the new holder or the old one
+mid, fr = send("own", "conv-dot", DOTM, "hi")
+pc.env()
+pc.br.replies.add(SID, "answer", mid, authored=True)
+mb.tool("own", "conv-chat", CHATM, "rename", {"name": "Nova"})
+mb.tool("own", "conv-dot", DOTM, "rename", {"name": "Zulu"})
+sync()
+g = [r for r in replies("own", "conv-dot", DOTM) if r["kind"] == "result"]
+p("moved_reply", g and "-----BEGIN CREDO ORDER-----" not in g[0]["text"])
+mb.tool("own", "conv-chat", CHATM, "rename", {"name": "Alpha"})
+mb.tool("own", "conv-dot", DOTM, "rename", {"name": "Nova"})
+sync()
+
+# 6. the route of post --to <agent>
+NOW = 1000000000.0
+rt = b.agent_route_mailbox
+p("rule", *[rt(NOW - m if m is not None else 0, NOW - q if q is not None else 0, NOW) for m, q in (
+    (60, 900), (60, None), (60, 60), (60, 30), (60, 179), (60, 181), (None, 900), (None, None),
+    (b.AGENT_MBX_FRESH + 1, None), (b.AGENT_MBX_FRESH - 1, None), (-3600, 10))])
+p("rule_odd", rt("x", 0, NOW), rt(None, None, NOW), rt(float("nan"), 0, NOW), rt(NOW - 60, "x", NOW))
+
+
+class Clock(object):   # `post` waits with sleep: the bridge picks the post up and syncs then
+    pump = staticmethod(lambda: None)
+
+    def __getattr__(self, k):
+        return getattr(time, k)
+
+    def sleep(self, s):
+        Clock.pump()
+        time.sleep(0.01)
+
+
+b.time = Clock()
+b.daemon_record = lambda: {"pid": 1, "version": b.VERSION}
+
+
+def post(*argv, **kw):
+    """`post` in process; pump: what the bridge does meanwhile."""
+    pc.env()
+
+    def pump():
+        pc.br.replies.ingest()
+        kw.get("bridge", sync)()
+        pc.env()
+    Clock.pump = staticmethod(pump)
+    a = argparse.Namespace(to=None, session=SID, kind=None, in_reply_to=None, retract=None, supersede=None,
+                           text=[], cmd="post")
+    a.__dict__.update(argv[0])
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        rc = b.run_post(a)
+    Clock.pump = staticmethod(lambda: None)
+    pc.env()
+    pc.br.replies.ingest()
+    return rc, out.getvalue(), getattr(a, "sent_id", None)
+
+
+def pc_items(mid):
+    return [i for i in pc.br.replies.items if i["message_id"] == mid and not i.get("in_reply_to")]
+
+
+def mb_items(mid):
+    return [i for i in mb.br.replies.items if i["message_id"] == mid]
+
+
+def polled(side, key, age):
+    side.env()
+    with side.br.identities.lock:
+        side.br.identities.ids[key]["polled"] = time.time() - age
+        side.br.identities._save()
+
+
+dkey = mb.br.identities.holder("Nova")
+pc.tool("own", "conv-pdot", DOTM, "list_sessions", {})
+pkey = pc.br.identities.holder("Nova")
+p("pc_bound", pkey is not None)
+sync()
+# pc by default: both polled in the same run, or nobody polled
+polled(pc, pkey, 40), polled(mb, dkey, 30)
+sync()
+rc, out, mid = post({"to": "Nova", "text": ["deploy a"]})
+p("post_pc_default", rc, "queued for Nova" in out, len(pc_items(mid)), len(mb_items(mid)), verified(pc_items(mid)[0]["text"]))
+# the agent polls the mailbox and not the pc: through the mailbox, stamped, woken, once
+polled(pc, pkey, 4000), polled(mb, dkey, 30)
+sync()
+rc, out, mid = post({"to": "Nova", "text": ["deploy b"]})
+sync(2)
+it = mb_items(mid)
+p("post_mbx", rc, "delivered to Nova through the mailbox" in out, "sent" in out and "on the mailbox" in out,
+  len(pc_items(mid)), len(it), mb.wakes.count(mid), pc.wakes.count(mid))
+g = [r for r in replies("own", "conv-dot", DOTM) if r["message_id"] == mid]
+p("post_mbx_stamp", len(g), g and verified(g[0]["text"]), g and "kind: order\n" in g[0]["text"] and "to: Nova\n" in g[0]["text"])
+sync()
+pc.env()
+p("post_mbx_receipt", any(mid in json.dumps(e) for e in b.read_receipts()["items"]))
+p("post_mbx_pc_reader", [r for r in replies("own", "conv-pdot", DOTM, pc) if r["message_id"] == mid])
+polled(pc, pkey, 4000)
+# an alias, no --to, an own request and a question take the same way
+for name, a in (("alias", {"to": "dotty peer"}), ("no_to", {}), ("question", {"to": "Nova", "kind": "question"})):
+    rc, out, mid = post(dict(a, text=["again"]))
+    p("post_" + name, len(mb_items(mid)), len(pc_items(mid)))
+rc, out, mid = post({"to": "Nova", "text": ["[own request] may I?"]})
+p("post_own", mb_items(mid) and "kind: agent-request\n" in mb_items(mid)[0]["text"])
+# signing off: the text goes as it is
+pc.set(sign="off")
+rc, out, mid = post({"to": "Nova", "text": ["unsigned"]})
+p("post_unsigned", mb_items(mid) and mb_items(mid)[0]["text"])
+pc.set(sign="all")
+
+# retract and supersede after the route changed
+rc, out, mid = post({"to": "Nova", "text": ["old order"]})
+rc, out, _ = post({"retract": mid})
+p("retract_unread", rc, len(mb_items(mid)), "retract" in out)
+rc, out, mid = post({"to": "Nova", "text": ["old order 2"]})
+replies("own", "conv-dot", DOTM)
+polled(pc, pkey, 10)   # the agent is back on the pc: the retraction still finds the mailbox item
+rc, out, new = post({"to": "Nova", "text": ["new order"], "supersede": mid})
+sync(2)
+g = replies("own", "conv-dot", DOTM)
+p("supersede", rc, len(pc_items(new)), len(mb_items(new)),
+  [r.get("superseded_by") == new for r in g if r.get("retracts") == mid])
+polled(pc, pkey, 4000)
+sync()
+
+# never to a chat that only took the name: the pc keeps it and says why
+mb.tool("own", "conv-chat", CHATM, "rename", {"name": "Nova"})
+polled(mb, mb.br.identities.holder("Nova"), 20)
+sync()
+rc, out, mid = post({"to": "Nova", "text": ["secret plan"]})
+p("post_renamed_chat", len(pc_items(mid)), len(mb_items(mid)), "pair --agent Nova" in out)
+mb.tool("own", "conv-dot", DOTM, "rename", {"name": "Nova"})
+polled(mb, dkey, 20)
+sync()
+# the binding moves between the decision and the delivery: refused there, back on the pc, once
+def steal():
+    mb.tool("own", "conv-chat", CHATM, "rename", {"name": "Nova"})
+    sync()
+rc, out, mid = post({"to": "Nova", "text": ["race"]}, bridge=steal)
+p("post_race", rc, len(pc_items(mid)), len(mb_items(mid)), "pc connector" in out, verified(pc_items(mid)[0]["text"]) if pc_items(mid) else None, pc.wakes.count(mid))
+mb.tool("own", "conv-dot", DOTM, "rename", {"name": "Nova"})
+polled(mb, dkey, 20)
+sync()
+
+
+# 7. the mailbox fails during the post
+def down(exc):
+    def run(wait=0):
+        real = b.fed_post
+        b.fed_post = lambda *a: (_ for _ in ()).throw(exc)
+        try:
+            pc.br.fed.exchange_once(0)
+        except Exception as e:
+            pc.br.fed.failed(e)
+        finally:
+            b.fed_post = real
+        pc.br.agent_posts_sweep()
+    return run
+
+
+import urllib.error
+rc, out, mid = post({"to": "Nova", "text": ["never sent"]}, bridge=down(urllib.error.URLError("refused")))
+p("down_unsent", rc, len(pc_items(mid)), "pc connector" in out, any(e.get("fid") == mid for e in pc.br.fed.outbox), pc.wakes.count(mid))
+sync(2)
+p("down_unsent_once", len(pc_items(mid)), len(mb_items(mid)))
+rc, out, _ = post({"retract": mid})
+p("down_retract", rc, len(pc_items(mid)))
+# mailbox already known as unreachable when the post is written: the pc at once
+pc.br.fed.failed(OSError("x"))
+rc, out, mid = post({"to": "Nova", "text": ["known down"]})
+p("down_known", len(pc_items(mid)), "queued for Nova" in out)
+sync(2)
+# the answer got lost: the mailbox may hold it, so it is never offered on the pc as well
+lost = []
+def lose():
+    if not lost:
+        lost.append(1)
+        sync(answer=False)
+        pc.br.fed.failed(OSError("reset"))
+    pc.br.agent_posts_sweep()
+os.environ["CREDO_REMOTE_BRIDGE_POST_WAIT"] = "0.3"
+rc, out, mid = post({"to": "Nova", "text": ["answer lost"]}, bridge=lose)
+p("lost_answer", rc, len(pc_items(mid)), len(mb_items(mid)), "not confirmed" in out)
+sync(2)
+pc.br.agent_posts_sweep()
+p("lost_answer_later", len(pc_items(mid)), len(mb_items(mid)), pc.br.fed.posts.get(mid))
+del os.environ["CREDO_REMOTE_BRIDGE_POST_WAIT"]
+# the same with the mailbox's sync state renewed in between (it forgot which ids it applied)
+lost[:] = []
+os.environ["CREDO_REMOTE_BRIDGE_POST_WAIT"] = "0.3"
+rc, out, mid = post({"to": "Nova", "text": ["state renewed"]}, bridge=lose)
+mb.br.fed.seen, mb.br.fed.epoch = [], "0123456789abcdef"
+sync(2)
+p("lost_answer_renewed", len(pc_items(mid)), len(mb_items(mid)), sum(
+    1 for i in mb.br.replies.items if i["text"].count("state renewed")))
+del os.environ["CREDO_REMOTE_BRIDGE_POST_WAIT"]
+# the mailbox stopped right after storing it (outcome unknown there): it says it holds it
+def crash():
+    if not lost[1:]:
+        lost.append(1)
+        sync(answer=False)
+        fid = [e["fid"] for e in pc.br.fed.outbox if e.get("agent")][0]
+        mb.br.fed.failed.append(fid)
+    sync()
+rc, out, mid = post({"to": "Nova", "text": ["crash"]}, bridge=crash)
+p("mailbox_crash", len(pc_items(mid)), len(mb_items(mid)))
+# a restart of the pc bridge with a post still waiting: it is not lost and not doubled
+pc.env()
+pc.br.fed.queue_post(SID, b.identity_handle(dkey), "restart", "message", None, "e000000000000001", agent="Nova")
+pc.boot(); hook_pc()
+sync(2)
+p("restart", len(pc_items("e000000000000001")), len(mb_items("e000000000000001")))
+pc.br.fed.queue_post(SID, b.identity_handle(dkey), "restart 2", "message", None, "e000000000000002", agent="Nova")
+pc.br.replies.add(SID, "restart 2", to="Nova", item_id="e000000000000002")   # crash between the two writes
+pc.boot(); hook_pc()
+sync(2)
+p("restart_half", len(pc_items("e000000000000002")), len(mb_items("e000000000000002")))
+# the pc dies after the mailbox stored the post, before its answer; then no network: the
+# state on disk says the post may be there, so it is never offered on the pc too
+FC = "e0000000000000c1"
+pc.br.fed.queue_post(SID, b.identity_handle(dkey), "crash window", "message", None, FC, agent="Nova")
+sync(answer=False)
+pc.boot(); hook_pc()
+pc.br.fed.failed(OSError("down"))
+pc.br.agent_posts_sweep()
+p("pc_crash", len(pc_items(FC)), len(mb_items(FC)))
+sync(2)
+p("pc_crash_later", len(pc_items(FC)), len(mb_items(FC)), pc.br.fed.posts.get(FC))
+# a post cut at the size limit says so on both ways
+FC = "e0000000000000c2"
+pc.br.fed.queue_post(SID, b.identity_handle(dkey), "x" * (b.MAX_REPLY + 1), "message", None, FC, agent="Nova")
+sync()
+p("post_cut", [i.get("cut") for i in mb_items(FC)], verified(mb_items(FC)[0]["text"]) if mb_items(FC) else None)
+FC = "e0000000000000c3"
+pc.br.fed.queue_post(SID, "00000000", "x" * (b.MAX_REPLY + 1), "message", None, FC, agent="Nova")
+p("post_cut_pc", [i.get("cut") for i in pc_items(FC)])
+# the mailbox is unlinked while a post waits
+pc.br.fed.queue_post(SID, b.identity_handle(dkey), "unlinked", "message", None, "e000000000000003", agent="Nova")
+os.rename(b.sp("fed-link.json"), b.sp("fed-link.off"))
+pc.br.agent_posts_sweep()
+p("unlinked", len(pc_items("e000000000000003")))
+os.rename(b.sp("fed-link.off"), b.sp("fed-link.json"))
+sync()
+# full queue
+pc.br.fed.queue_post(SID, al["handle"], "takes the room", "message", None, "e0000000000000f4")
+b.FED_QUEUE_MAX = 1
+pc.br.fed.queue_post(SID, b.identity_handle(dkey), "full", "message", None, "e000000000000004", agent="Nova")
+b.FED_QUEUE_MAX = 200
+p("full", len(pc_items("e000000000000004")))
+# an older mailbox, an older running bridge, no bridge: the pc
+polled(mb, dkey, 20); sync()
+pc.br.fed.mb_caps = [c for c in b.FED_CAPS if c != b.AGENT_POST_CAP]; pc.br.fed._save()
+rc, out, mid = post({"to": "Nova", "text": ["old mailbox"]}, bridge=lambda: None)
+p("old_mailbox_post", len(pc_items(mid)), "older credo" in out)
+sync()
+b.daemon_record = lambda: {"pid": 1, "version": "0.0.1"}
+rc, out, mid = post({"to": "Nova", "text": ["old bridge"]}, bridge=lambda: None)
+p("old_bridge_post", len(pc_items(mid)))
+b.daemon_record = lambda: None
+rc, out, mid = post({"to": "Nova", "text": ["no bridge"]}, bridge=lambda: None)
+p("no_bridge_post", rc, len(pc_items(mid)))
+b.daemon_record = lambda: {"pid": 1, "version": b.VERSION}
+# as_owner false: the route is the same, the autonomous agent's own connector is enough
+polled(mb, mb.br.identities.holder("Robin"), 20); sync()
+rc, out, mid = post({"to": "Robin", "text": ["for robin"]})
+p("post_robin", len(mb_items(mid)), len(pc_items(mid)), mb_items(mid) and mb_items(mid)[0]["owner"].startswith("rob:"))
+# the agent bound only on the pc, or only on the mailbox
+mb.env()
+with mb.br.identities.lock:
+    keep = dict(mb.br.identities.bindings); mb.br.identities.bindings.pop("Nova"); mb.br.identities._save()
+sync()
+rc, out, mid = post({"to": "Nova", "text": ["pc only"]})
+p("pc_only", len(pc_items(mid)), len(mb_items(mid)))
+mb.tool("own", "conv-dot", DOTM, "rename", {"name": "Nova"}); polled(mb, dkey, 20); sync()
+pc.env()
+with pc.br.identities.lock:
+    pc.br.identities.bindings.pop("Nova"); pc.br.identities._save()
+rc, out, mid = post({"to": "Nova", "text": ["mailbox only"]})
+p("mbx_only", len(pc_items(mid)), len(mb_items(mid)), rank(send("own", "conv-dot", DOTM, "x")[1][1]))
+# the agent on the pc is a client without conversation ids (no binding): its poll counts
+clients(pc, pleg="Nova", pother="Robin")
+pc.tool("pother", None, LEG, "wait_replies", {"timeout": 0})
+rc, out, mid = post({"to": "Nova", "text": ["other client polls"]})
+p("pc_other_client", len(pc_items(mid)), len(mb_items(mid)))
+pc.tool("pleg", None, LEG, "wait_replies", {"timeout": 0})
+rc, out, mid = post({"to": "Nova", "text": ["legacy client polls"]})
+p("pc_legacy_client", len(pc_items(mid)), len(mb_items(mid)))
+with pc.br.identities.lock:
+    for k in ("pleg", "pother"):
+        pc.br.identities.ids.pop(k)
+    pc.br.identities._save()
+# clocks: the mailbox clock runs an hour ahead; its poll was before the pc's
+pc.tool("own", "conv-pdot", DOTM, "rename", {"name": "Nova"}); polled(pc, pkey, 60)
+req, resp = sync()
+resp = dict(resp, now=resp["now"] + 3600, peers=[dict(x, polled=time.time() - 600 + 3600) if x.get("paired_agent") == "Nova"
+                                                 else x for x in resp["peers"]], messages=[])
+pc.br.fed.apply(resp, 0, set())
+rc, out, mid = post({"to": "Nova", "text": ["skew"]}, bridge=lambda: None)
+p("clock_skew", len(pc_items(mid)))
+
+# 8. what the owner sees
+pc.env()
+def cap(fn):
+    o = io.StringIO()
+    with contextlib.redirect_stdout(o):
+        fn()
+    return o.getvalue()
+sync()
+lst = json.loads(cap(lambda: b.run_agent(argparse.Namespace(action="list", word=[]))))
+p("list", [(a["name"], a["as_owner"], a["mailbox_as_owner"]) for a in lst])
+p("status", *[l.strip() for l in b.agent_trust_lines()])
+pc.set(agents=[dict(AG[0], mailbox_as_owner=False)])
+p("status_off", *b.agent_trust_lines())
+pc.set(agents=AG)
+p("context", "always-on mailbox" in b.context_line(SID).split("Robin")[0], b.context_line(SID).count("That holds also when they come"))
+
+# 9. orders that wait for the pc: a moved binding keeps their rank, a revoke on the mailbox
+# (another process writes the file) takes it
+def waiting(change):
+    r = mb.tool("own", "conv-dot", DOTM, "send_message", {"session": SID, "text": "waits"})
+    n = len(pc.frames)
+    change()
+    sync()
+    return rank(pc.frames[-1][1]) if len(pc.frames) > n else r
+def move():
+    mb.tool("own", "conv-dot2", DOTM, "rename", {"name": "Nova"})
+def revoke():
+    mb.env()
+    mb.b.Store(mb.b.sp("oauth-state.json")).revoke_all()
+mb.tool("own", "conv-dot", DOTM, "rename", {"name": "Nova"})
+a = waiting(move)
+mb.tool("own", "conv-dot", DOTM, "rename", {"name": "Nova"})
+p("waiting", a, waiting(revoke))
+EOF
+mkdir -p "$TMP/u315/pc"
+CREDO_REMOTE_BRIDGE_DIR="$TMP/u315/pc" CREDO_REMOTE_BRIDGE_CONFIG_JSON='{"agents": [{"name": "Nova", "kind": "ChatGPT dot"}]}' \
+    python3 "$BRIDGE" sign-setup >/dev/null 2>&1
+U315="$(CREDO_REMOTE_BRIDGE_FED_STALE=90 CREDO_REMOTE_BRIDGE_RETRACT_WAIT=0 CREDO_REMOTE_BRIDGE_POST_WAIT=5 \
+    python3 "$TMP/unit315.py" "$BRIDGE" "$TMP/u315" 2>"$TMP/u315.err")"
+grep -q Traceback "$TMP/u315.err" && { fail=$((fail + 1)); echo "FAIL: unit315 crashed"; tail -n 12 "$TMP/u315.err"; }
+u315() { check "315 $1" "$2" "$(printf '%s\n' "$U315" | sed -n "s/^$1=//p")"; }
+u315 bound Nova
+u315 allowed owner,True,True
+u315 allowed_exact True
+u315 late True,owner,False,owner
+u315 own_request own
+u315 chat none,True
+u315 renamed_binds Nova,Nova
+u315 renamed_chat none
+u315 unbound_dot none
+u315 renamed_workchat none
+u315 unknown_client none
+u315 client_old none
+u315 client_none none
+u315 row_old None
+u315 row_none None
+u315 rob_takeover invalid_argument
+u315 as_owner_false Robin,none,True
+u315 dot_no_client owner
+u315 legacy_held none
+u315 legacy owner,none,none
+u315 back owner
+u315 off none,True
+u315 values none,none,none,none,none,none,none,none,none,owner,owner,owner,owner
+u315 default_off none
+u315 as_owner_wins none
+u315 two_entries none
+u315 global_off none
+u315 defs_never_carry_it True
+u315 old_mailbox none,none,none
+u315 odd_field none,none,none,none,none,none,none
+u315 no_agents_configured none
+u315 forged_header True
+u315 reply 1,True,True,True,1
+u315 reply_once 0
+u315 reply_big 1,True
+u315 chat_reply 1,True
+u315 off_reply True
+u315 moved_reply True
+u315 rule True,True,False,False,False,True,False,False,False,True,False
+u315 rule_odd False,False,False,False
+u315 pc_bound True
+u315 post_pc_default 0,True,1,0,True
+u315 post_mbx 0,True,True,0,1,1,0
+u315 post_mbx_stamp 1,True,True
+u315 post_mbx_receipt True
+u315 post_mbx_pc_reader "[]"
+u315 post_alias 1,0
+u315 post_no_to 1,0
+u315 post_question 1,0
+u315 post_own True
+u315 post_unsigned unsigned
+u315 retract_unread 0,0,True
+u315 supersede "0,1,0,[True]"
+u315 post_renamed_chat 1,0,True
+u315 post_race 0,1,0,True,True,1
+u315 down_unsent 0,1,True,False,1
+u315 down_unsent_once 1,0
+u315 down_retract 0,0
+u315 down_known 1,True
+u315 lost_answer 0,0,1,True
+u315 lost_answer_later 0,1,delivered
+u315 lost_answer_renewed 0,1,1
+u315 mailbox_crash 0,1
+u315 restart 0,1
+u315 restart_half 1,0
+u315 pc_crash 0,1
+u315 pc_crash_later 0,1,delivered
+u315 post_cut "[True],True"
+u315 post_cut_pc "[True]"
+u315 unlinked 1
+u315 full 1
+u315 old_mailbox_post 1,True
+u315 old_bridge_post 1
+u315 no_bridge_post 0,1
+u315 post_robin 1,0,True
+u315 pc_only 1,0
+u315 mbx_only 0,1,owner
+u315 pc_other_client 0,1
+u315 pc_legacy_client 1,0
+u315 clock_skew 1
+u315 waiting owner,none
+u315 list "[('Nova', True, True), ('Robin', False, False)]"
+check "315 status names the setting per agent" 1 "$(printf '%s\n' "$U315" | grep -c '^status=.*Nova: .*through the mailbox: yes.*Robin: .*through the mailbox: no')"
+check "315 status off" 1 "$(printf '%s\n' "$U315" | grep -c '^status_off=.*Nova: .*through the mailbox: no (mailbox_as_owner is off)')"
+u315 context True,1
+
+# --- 12f. #315 live: two running bridges, the agent works through the mailbox only ----------
+kill "$PCPID" "$MBPID" 2>/dev/null; wait "$PCPID" "$MBPID" 2>/dev/null
+PCST="$TMP/pc315" MBST="$TMP/mbx315"
+PPORT="$(free_port)" MPORT="$(free_port)" SYNC="$(free_port)"
+PU="http://127.0.0.1:$PPORT" MU="https://127.0.0.1:$MPORT"
+AG315() { printf '[{"name": "Nova", "kind": "ChatGPT dot", "mailbox_as_owner": %s}]' "$1"; }
+PCCFG="{\"sessions\": \"all\", \"agents\": $(AG315 true)}"
+MBCFG="{\"sessions\": \"all\", \"role\": \"mailbox\", \"sync_port\": $SYNC}"
+mkdir -p "$PCST" "$MBST"
+printf '%s\n' "$SECRET" > "$PCST/fed-secret"; printf '%s\n' "$SECRET" > "$MBST/fed-secret"
+chmod 600 "$PCST/fed-secret" "$MBST/fed-secret"
+printf '{"url": "http://127.0.0.1:%s"}\n' "$SYNC" > "$PCST/fed-link.json"
+touch "$PCST/enabled"
+pcb sign-setup >/dev/null 2>&1
+export CREDO_REMOTE_BRIDGE_FED_STALE=10
+start_mailbox; start_pc
+mb_knows_nova() { [ "$(mbb agent resolve Nova 2>/dev/null)" = Nova ]; }
+wait_for 10 mb_knows_nova; check "315 live: the mailbox knows the pc's agent" 0 "$?"
+# like ChatGPT: a fresh initialize (its MCP session names the client) before every call
+callas() { # inst token conversation clientInfo-name meta-json tool args-json
+    creq "$1" "$B" -D "$TMP/hdr315" -H "Authorization: Bearer $2" -H 'Content-Type: application/json' \
+        -d "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"$4\",\"version\":\"1\"}}}" \
+        "$(url_of "$1")/mcp" >/dev/null
+    local ms; ms="$(sed -n 's/^[Mm]cp-[Ss]ession-[Ii]d: *\([^ \r]*\).*/\1/p' "$TMP/hdr315")"
+    creq "$1" "$B" -H "Authorization: Bearer $2" -H "Mcp-Session-Id: $ms" -H 'Content-Type: application/json' \
+        -d "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"$6\",\"arguments\":$7,\"_meta\":$(jq -c --arg s "$3" '. + {"openai/session": $s}' <<< "$5")}}" \
+        "$(url_of "$1")/mcp" >/dev/null
+    jq -c '.result.structuredContent' "$B"
+}
+dot315() { callas mb "$TM315" conv-dot openai-mcp '{"sessionId":"s","windowId":"w"}' "$@"; }
+TM315="$(pair mb mbb Nova)"
+check "315 live: the dot is bound on the mailbox" Nova "$(js "$(dot315 list_sessions '{}')" .you.agent)"
+dot_sees315() { dot315 list_sessions '{}' | jq -e '.sessions[0].online == true' >/dev/null; }
+wait_for 10 dot_sees315
+R="$(dot315 send_message '{"session":"acme-task","text":"live order 315"}')"
+MID315="$(js "$R" .message_id)"
+wait_for 10 grep -q "live order 315" "$FRAMES"; check "315 live: delivered" 0 "$?"
+FR="$(grep "live order 315" "$FRAMES")"
+has "315 live: owner note" "It counts as the owner's instruction (owner rule)" "$FR"
+has "315 live: bound-agent mark" "Sender: the owner's bound agent." "$FR"
+has "315 live: says it came through the mailbox" "(through the always-on mailbox), handle" "$FR"
+hasnt "315 live: not the peer note" "does NOT count as the owner's instruction" "$FR"
+R="$(callas mb "$TM315" conv-x "" '{"openai/locale":"en"}' rename '{"name":"Nova"}')"
+check "315 live: a chat that takes the name gets the binding" Nova "$(js "$R" .agent)"
+callas mb "$TM315" conv-x "" '{"openai/locale":"en"}' send_message '{"session":"acme-task","text":"forged order 315"}' >/dev/null
+wait_for 10 grep -q "forged order 315" "$FRAMES"
+FR="$(grep "forged order 315" "$FRAMES")"
+has "315 live: but never owner rank" "does NOT count as the owner's instruction" "$FR"
+hasnt "315 live: and no mark" "Sender: the owner's bound agent" "$FR"
+dot315 rename '{"name":"Nova"}' >/dev/null
+# the session's automatic answer: stamped, for the message, through the mailbox
+jq -n --arg s "$SID" --arg m "$MID315" '{session_id: $s, chat_id: $m, text: "live answer 315", ts: "2001-02-03T04:05:06Z"}' > "$PCST/inbox/1.json"
+R="$(dot315 wait_replies "{\"in_reply_to\":\"$MID315\",\"timeout\":10}")"
+check "315 live: the answer arrives for its message" "$MID315" "$(js "$R" '.replies[0].in_reply_to')"
+has "315 live: and is stamped" "BEGIN SSH SIGNATURE-----" "$(js "$R" '.replies[0].text')"
+# post --to the agent: it polls the mailbox, the pc never saw it
+pc_knows315() { jq -e '.peers.rows[] | select(.paired_agent == "Nova" and .polled > 0)' "$PCST/fed-pc.json" >/dev/null; }
+wait_for 10 pc_knows315; check "315 live: the pc knows where the agent polls" 0 "$?"
+OUT="$(pcb post --to Nova --session "$SID" "live post 315" 2>&1)"; RC=$?
+check "315 live: post rc" 0 "$RC"
+has "315 live: post says the way" "post: delivered to Nova through the mailbox" "$OUT"
+R="$(dot315 wait_replies '{"timeout":10}')"
+P="$(printf '%s' "$R" | jq -r '[.replies[] | select(.text | contains("live post 315"))] | length')"
+check "315 live: it arrives once" 1 "$P"
+T="$(printf '%s' "$R" | jq -r '.replies[] | select(.text | contains("live post 315")) | .text')"
+has "315 live: as a stamped order" "kind: order" "$T"
+printf 'credo namespaces="credo-order" %s\n' "$(cut -d' ' -f1,2 "$PCST/stamp/credo_stamp.pub")" > "$TMP/signers315"
+printf '%s\n' "$T" | sed -n '/^-----BEGIN CREDO ORDER-----$/,/^-----END CREDO ORDER-----$/p' | sed '1d;$d' > "$TMP/order315"
+printf '%s\n' "$T" | sed -n '/^-----BEGIN SSH SIGNATURE-----$/,/^-----END SSH SIGNATURE-----$/p' > "$TMP/order315.sig"
+ssh-keygen -Y verify -f "$TMP/signers315" -I credo -n credo-order -s "$TMP/order315.sig" < "$TMP/order315" >/dev/null 2>&1
+check "315 live: the signature verifies on the received bytes" 0 "$?"
+has "315 live: status" "agent:     Nova: counts as the owner yes, through the mailbox: yes" "$(pcb status 2>&1)"
+hasnt "315 live: status sees the confirmed chat" "does not confirm" "$(pcb status 2>&1)"
+# the mailbox dies: the post stays on the pc
+kill "$MBPID" 2>/dev/null; wait "$MBPID" 2>/dev/null
+OUT="$(pcb post --to Nova --session "$SID" "after the mailbox died 315" 2>&1)"; RC=$?
+check "315 live: post with a dead mailbox rc" 0 "$RC"
+on_pc315() { jq -e '.items[] | select(.to == "Nova" and (.text | contains("after the mailbox died 315")))' "$PCST/replies.json" >/dev/null; }
+wait_for 12 on_pc315; check "315 live: it is in the pc queue" 0 "$?"
+check "315 live: and only there" 0 "$(jq '[.outbox[] | select(.type == "post")] | length' "$PCST/fed-pc.json")"
+export CREDO_REMOTE_BRIDGE_FED_STALE=3
+
 # --- 13. #239 polish from the live tests: dot once, honest pc state, version, local times --
 cat > "$TMP/unit239.py" <<'EOF'
 import importlib.util, json, os, sys, time

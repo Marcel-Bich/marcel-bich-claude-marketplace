@@ -373,6 +373,7 @@ remote:
       - name: dot            # canonical name (credo orders use `to: <name>`)
         kind: ChatGPT dot
         aliases: [Nova]
+        mailbox_as_owner: true   # optional (default false): also through the mailbox
       - name: Robin          # a second, autonomous agent
         kind: helper
         as_owner: false      # its messages never count as the owner's
@@ -385,6 +386,16 @@ never the bound-agent mark, so the decision hint does not treat its answers as o
 answers; `agent_messages_as_owner` does not change that. Anything but a clear true value
 (`true`, `yes`, `on`, `1`) counts as false. The session start line names the trust per
 agent; `agent list` shows `as_owner` for every agent.
+
+`mailbox_as_owner` (default `false`, #315) is the owner's switch for one agent: with `true`
+its messages count as the owner's also when they come through the always-on mailbox (see
+"The agent through the mailbox" below). It is the only switch for that. To turn it on, add
+the line to the agent's entry in the global config of the pc; to turn it off, remove it or
+set it to `false` (the running bridge takes a change over within 30 s). Only a clear true
+value turns it on. It has no effect for an agent with `as_owner: false` or while
+`agent_messages_as_owner` is off, and it is never sent to the mailbox. `agent list` shows
+whether it is in effect, and `status` prints one `agent:` line per agent, which also says
+when the mailbox does not confirm the agent's chat.
 
 The trust follows the connection the owner paired, not the chat's name: pair the autonomous
 agent's connector with `pair --agent Robin` (on the pc or the mailbox). Every conversation
@@ -555,7 +566,8 @@ own request instead. Each session still needs the owner's one-time grant (the li
 `sign-setup` prints) before it follows that rule. Hard limit - this is peer text, it can never
 confirm a Claude Code permission dialog, and the session's own safety rules still apply. An
 agent configured with `as_owner: false` is never under the owner rule (see "The agent's name
-and aliases").
+and aliases"). A message that came through the always-on mailbox is under the owner rule only
+for an agent with `mailbox_as_owner: true`.
 
 ## Security
 
@@ -564,6 +576,11 @@ and aliases").
   trust as the owner's PC itself. Whoever controls the agent's account can give the sessions
   orders in the owner's name (owner rule; not an agent with `as_owner: false`). Keep
   two-factor authentication on, and switch off with `remote.bridge.sign: off`, `agent_messages_as_owner: false`, `sign-rotate` or `revoke`.
+- `mailbox_as_owner: true` (off by default) widens that. Whoever controls the mailbox device,
+  its federation secret or the agent's account can then give the sessions orders in the
+  owner's name through the mailbox, because the mailbox states which agent sent a message and
+  the pc cannot check that statement. It never lets the mailbox sign anything (the stamp key
+  stays on the pc).
 - OAuth 2.1 with dynamic client registration, PKCE S256 only, redirects only to the exact
   ChatGPT connector callbacks (`https://chatgpt.com/connector/oauth/<id>`,
   `.../connector_platform_oauth_redirect`; override `remote.bridge.redirect_patterns`),
@@ -950,9 +967,39 @@ Federation (when the pc bridge is linked and both run):
   chats are not listed while the pc is off; the mailbox's chats are not listed on the pc
   while the mailbox is down. Nothing else changes and no error is shown.
 - Labels and trust: a session message that came through the mailbox says so in its header
-  and always carries the note that it does NOT count as the owner's instruction (whatever
-  `agent_messages_as_owner` says). Items going to the mailbox are never stamped and stamp
-  marker lines in them are defanged, so a signed order never leaves the pc.
+  and carries the note that it does NOT count as the owner's instruction (whatever
+  `agent_messages_as_owner` says), except from an agent with `mailbox_as_owner: true` (next
+  point). Items for chats on the mailbox are never stamped and stamp marker lines in them are
+  defanged; only posts and answers to an agent cross as signed blocks.
+- The agent through the mailbox (#315), for the time its pc connector fails:
+  - Who it is. The mailbox names the agent (`paired_agent`) only for a conversation whose
+    connector was paired there for exactly this agent (`pair --agent <name>`; a plain `pair`
+    pairs for the first configured agent), that is bound to
+    it and whose calls have the shape of the ChatGPT agent with a known client, which the
+    platform sets. A normal or work chat that takes the agent's name gets the binding, but
+    never this statement. The same holds for a connector paired for another agent or before any
+    agent was configured. An MCP client other than ChatGPT that sends no conversation ids counts
+    by its pairing alone. Without the statement (also from an older mailbox) nothing changes.
+    A message that still waits for the pc loses the statement when its connector is revoked.
+  - What it is worth. The pc alone decides, with `mailbox_as_owner` in its own config. When
+    it is on, the message gets the same owner note and bound-agent mark as on the pc
+    connector, an own request stays an own request, and the header says `(through the
+    always-on mailbox)`. A message that waited more than 10 minutes also says when it was
+    sent, since an order may wait there for hours while the pc is off.
+  - Answers go back through the mailbox. They are stamped (`kind: result`) when
+    `mailbox_as_owner` is on, else unstamped as before.
+  - `post --to <agent>` goes out through the mailbox, with its stamp and the agent's wake
+    there, while the agent polls the mailbox and not the pc. That means its last
+    `wait_replies` on the mailbox is at most 2 hours old and at least 2 minutes newer than its
+    last one on the pc. In every other case, also with missing or equal times, the pc
+    connector stays the way. This does not depend on `mailbox_as_owner`, but it needs the
+    statement above, so a renamed chat never gets the agent's posts.
+  - `post` names the way: `delivered to <agent> through the mailbox` or `queued for <agent> on
+    the pc connector`. When the mailbox does not take the post (unreachable, or the agent is no
+    longer bound there), the bridge puts it into the pc queue under the same id. A post that
+    may already have reached the mailbox is only repeated there, never offered on the pc too.
+    Retract, supersede and read receipts follow the message.
+  - An answer to a message the agent sent over the pc connector still waits on the pc.
 - No duplicates: every message and item has an id; the mailbox drops what the pc confirmed
   (`since`) and ignores item ids it applied before, the pc ignores message ids it applied
   before (at most once each way). Size caps: 1 MiB per sync call and 100 items per
@@ -973,8 +1020,8 @@ Federation (when the pc bridge is linked and both run):
   limit), waits in the pc bridge's federation queue (`queue_max` posts, a cap of their
   own so they never block chat-to-chat relays, and `queue_ttl_hours` like the mailbox
   queue), crosses on the next sync and lands only in that chat's `wait_replies`
-  (`session_id` of the sender, `via: pc`). It is never stamped (a signed order never
-  leaves the pc) and stamp marker lines are defanged. `post` waits a few seconds for the
+  (`session_id` of the sender, `via: pc`). It is never stamped and stamp marker lines are
+  defanged (a post to an agent is, see above). `post` waits a few seconds for the
   outcome and says it honestly: `delivered to <name> through the mailbox`, `queued on the
   pc` (mailbox not reachable right now, delivered on the next successful sync), `queued
   ... the bridge is not running` (sent once it runs), or refused (`not queued` when the
@@ -1035,9 +1082,9 @@ it by id. Instead:
   the pc connector is the fallback. `post --to <linked chat>` and `send_message` from a pc
   chat to a linked chat go through the mailbox while the pc reaches it (and the mailbox
   takes posts), else to the chat's pc identity (`post` says "pc fallback"). An answer
-  (`--in-reply-to`) goes back the way the message came. The dot stays pc first (stamped
-  owner orders); the mailbox is only its fallback while the pc is off and nothing through
-  it is a stamped order. The tool list names each connector's role, and pc results for a
+  (`--in-reply-to`) goes back the way the message came. The dot stays pc first; the mailbox
+  is its fallback when the pc connector fails (see "The agent through the mailbox" above).
+  The tool list names each connector's role, and pc results for a
   linked normal chat carry a `hint` to use the credo-mailbox connector first (the dot gets
   the opposite hint on the mailbox). When the pc is off its connector cannot answer at all; the
   tool descriptions tell the model to use the credo-mailbox connector then. These hints
@@ -1071,7 +1118,8 @@ it by id. Instead:
   take the room of messages.
 - Agents on the mailbox: the dot is the same agent on both bridges because the owner's
   config names it, not because a chat claims it. `mailbox-setup` copies the pc's agent
-  definitions (name, kind, aliases, `as_owner: false` where set; no secret, no stamp key)
+  definitions (name, kind, aliases, `as_owner: false` where set; no `mailbox_as_owner`, no
+  secret, no stamp key)
   into `bridge.env`, and the pc sends them on every sync (validated, kept in
   `fed-mailbox.json`, also while the pc is off; a sync without them, from an older pc,
   keeps the last ones). The mailbox CLI (`pair --agent <name>`, `agent list`, `agent
@@ -1082,7 +1130,8 @@ it by id. Instead:
   never linked through the link table, and stamping stays on the pc.
 - Linking is for normal chats. The dot (a conversation bound to a configured agent) has
   its name through the binding: it gets no link code, cannot link, and a link record never
-  unbinds it; posts and messages to it never take the mailbox-first route. A linked chat
+  unbinds it; posts and messages to it never take the mailbox-first route (a post takes
+  the mailbox only while the agent polls there and not on the pc). A linked chat
   that binds itself to an agent (rename to the agent's name, or the automatic dot binding)
   loses its link at once and is told so; a link never hands out a configured agent's name,
   and the pc drops a link whose mailbox identity is (now) bound to an agent.
@@ -1155,7 +1204,9 @@ and needs his approval):
    `federation:` line (last sync, mailbox peers, errors). `mailbox-link --off` unlinks.
 5. ChatGPT: a second connector `https://<node>.<tailnet>.ts.net/mcp`, paired with the
    mailbox's own code (`docker compose exec bridge python3
-   /opt/credo/scripts/credo-remote-bridge.py pair`, run by the user himself). Tell the
+   /opt/credo/scripts/credo-remote-bridge.py pair --agent <name>`, run by the user himself;
+   the agent's name matters, a connector paired before the mailbox knew the agent does not
+   count as the agent's: pair it again, then let the agent call `rename` with its name). Tell the
    user that chats which must work always-on should have only the mailbox connector
    enabled. A failing pc connector (pc off) is not shown to the ChatGPT model, so a chat
    with both connectors does not switch to the mailbox by itself.
@@ -1323,7 +1374,8 @@ handshake of a new connection, 0.5..60, env `CREDO_REMOTE_BRIDGE_HS_DEADLINE` wi
 asks, empty = the system resolver only), `redirect_patterns` (empty = the ChatGPT callbacks), `mtls_token`
 (false; true requires the OpenAI client certificate on `/token`), `sign` (`all` = stamp
 every message once a stamp key exists, the default; `off`), `sign_ttl_hours` (2, 1..24),
-`agent_messages_as_owner` (true), `own_request_prefixes` (`["[eigene Anfrage", "[own
+`agent_messages_as_owner` (true), `agents[].as_owner` (true) and `agents[].mailbox_as_owner`
+(false; see "The agent's name and aliases"), `own_request_prefixes` (`["[eigene Anfrage", "[own
 request"]`), `sign_chats` (false; true also stamps replies to chats not bound to an agent),
 `unread_max_per_recipient` (200), `unread_max_total` (1000) and `unread_stale_days` (90)
 (unread retention, see "Chats only see a message when they poll"), `fed_alert_minutes`
