@@ -22,10 +22,12 @@ Usage:
 
 The hook only acts when the call would start a new browser. A session whose browser is
 already open is never held up, and browser_close always passes. Otherwise:
+  - browser_tabs list, close or select -> deny: there is no tab, the call would only open
+    an empty browser window
   - playwright-login and the profile is held by another session -> deny, names the holder
   - RAM at resources.max_ram_percent or more (credo-resource-check.sh, on WSL also the
     Windows host) -> deny, names the free RAM and the sessions with an open browser
-The RAM check needs a Playwright server process of the own session that starts its browser
+The tab and RAM checks need a Playwright server process of the own session that starts its browser
 itself. Without one (HTTP server, --cdp-endpoint, --endpoint, --extension, --config, unknown
 start command) nobody can tell whether a browser is open, and the call passes. So does
 everything unexpected (no process list, own session not found, check failed).
@@ -209,7 +211,8 @@ def deny(reason):
 def hook():
     if os.environ.get("CREDO_BROWSER_GATE", "").lower() in ("off", "0", "false"):
         return
-    tool = str(json.load(sys.stdin).get("tool_name") or "")
+    call = json.load(sys.stdin)
+    tool = str(call.get("tool_name") or "")
     m = re.fullmatch(r"mcp__(.*playwright.*)__(browser_\w+)", tool)
     if not m or m.group(2) in ("browser_close", "browser_install"):
         return
@@ -230,6 +233,10 @@ def hook():
                  "playwright server when no saved login is needed." % (holder["name"], LOGIN))
             return
     if not mine or any(s["remote"] for s in mine) or any(os.environ.get(k) for k in REMOTE_ENV):
+        return
+    if m.group(2) == "browser_tabs" and (call.get("tool_input") or {}).get("action") in ("list", "close", "select"):
+        deny("This session has no open browser, so there are no tabs to list, select or close. The "
+             "call would only open an empty browser window. Nothing to clean up: skip this step.")
         return
     res = resources()
     limit = float(res.get("max_ram_percent") or 80)

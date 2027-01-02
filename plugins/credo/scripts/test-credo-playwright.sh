@@ -51,9 +51,10 @@ OTHER_BROWSER='230 222 204800 01:05:00 /opt/google/chrome/chrome --user-data-dir
 231 230 102400 01:05:00 /opt/google/chrome/chrome --type=renderer'
 OWN_BROWSER='130 122 204800 03:00 /home/myuser/.cache/ms-playwright/chromium-1/chrome --user-data-dir=/tmp/y'
 
-hook() { # tool resources -> "allow" or the deny reason
-    local out
-    out="$(printf '{"tool_name":"%s","tool_input":{}}' "$1" | CREDO_PLAYWRIGHT_RESOURCES="$2" python3 "$TOOL" hook 2>&1)" || { echo "exit-$?"; return; }
+hook() { # tool resources [tool input] -> "allow" or the deny reason
+    local out input='{}'
+    [ -z "${3:-}" ] || input="$3"
+    out="$(printf '{"tool_name":"%s","tool_input":%s}' "$1" "$input" | CREDO_PLAYWRIGHT_RESOURCES="$2" python3 "$TOOL" hook 2>&1)" || { echo "exit-$?"; return; }
     [ -n "$out" ] || { echo allow; return; }
     printf '%s' "$out" | jq -r '.hookSpecificOutput | select(.permissionDecision == "deny") | .permissionDecisionReason'
 }
@@ -78,6 +79,26 @@ check "browser_close always passes" allow "$(hook mcp__plugin_playwright_playwri
 check "other tools are ignored" allow "$(hook Bash "$FULL")"
 check "other MCP servers are ignored" allow "$(hook mcp__other__browser_navigate "$FULL")"
 check "switched off" allow "$(CREDO_BROWSER_GATE=off hook "$NAV" "$FULL")"
+
+echo ">>> tab calls without an open browser"
+TABS=mcp__plugin_playwright_playwright__browser_tabs
+base > "$TMP/ps"
+for a in list close select; do
+    contains "browser_tabs $a opens no browser" "no open browser" "$(hook "$TABS" "$FREE" "{\"action\":\"$a\"}")"
+done
+contains "the login server too" "no open browser" "$(echo "125 100 60000 50:00 node /x/node_modules/.bin/playwright-mcp --user-data-dir $CREDO_PLAYWRIGHT_LOGIN_DIR" >> "$TMP/ps"; hook mcp__playwright-login__browser_tabs "$FREE" '{"action":"list"}')"
+base > "$TMP/ps"
+check "browser_tabs new may start one" allow "$(hook "$TABS" "$FREE" '{"action":"new"}')"
+check "browser_tabs without an action is left alone" allow "$(hook "$TABS" "$FREE")"
+check "browser_tabs with a null input is left alone" allow "$(hook "$TABS" "$FREE" null)"
+{ base; echo "$OTHER_BROWSER"; } > "$TMP/ps"
+contains "the browser of another session does not count" "no open browser" "$(hook "$TABS" "$FREE" '{"action":"list"}')"
+{ base; echo "$OWN_BROWSER"; } > "$TMP/ps"
+check "with an own open browser the list works" allow "$(hook "$TABS" "$FULL" '{"action":"list"}')"
+sed 's|^\(122 .*playwright-mcp\)$|\1 --cdp-endpoint http://127.0.0.1:9222|' <(base) > "$TMP/ps"
+check "a browser that cannot be seen: the list passes" allow "$(hook "$TABS" "$FREE" '{"action":"list"}')"
+base > "$TMP/ps"
+check "switched off: the list passes" allow "$(CREDO_BROWSER_GATE=off hook "$TABS" "$FREE" '{"action":"list"}')"
 
 echo ">>> login profile"
 sed "s|^222 .*|222 200 60000 50:00 node /x/node_modules/.bin/playwright-mcp --user-data-dir $CREDO_PLAYWRIGHT_LOGIN_DIR|" <(base) > "$TMP/ps"

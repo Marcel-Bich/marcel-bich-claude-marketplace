@@ -575,9 +575,12 @@ Judge the actual current contents:
 
 **Stale browser tabs (self-check and end-of-run).** RAM is the tight resource of a long run,
 and the shared Playwright browser lives in this session. After a subagent that used the
-browser finishes, at every periodic self-check and before the end-of-run ntfy, run
-`browser_tabs` list and close tabs on `chrome-error://`, on localhost ports no longer served,
-and tabs of finished agents (credo `orchestration`, "Monitoring without context flooding").
+browser finishes, run `browser_tabs` list and close tabs on `chrome-error://`, on localhost
+ports no longer served, and tabs of finished agents (credo `orchestration`, "Monitoring
+without context flooding"). Do the same at a periodic self-check and before the end-of-run
+ntfy, but only when this session or a subagent used the browser since the last check. If
+nobody did, skip the step without any browser call: `browser_tabs` list starts a browser when
+none is open and puts an empty window on the owner's screen.
 
 When the buildable queue is empty (confirmed by the fresh listing above), first run the
 release step when `release.auto` is true ("Release when nothing is buildable" above), then
