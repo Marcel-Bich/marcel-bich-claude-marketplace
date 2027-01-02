@@ -1,5 +1,19 @@
 Changelog of the credo plugin. Newest first. Months group releases; no day dates. History before v0.65.0 is summarized by minor version.
 
+# 2027-01
+
+## v0
+
+### v0.120
+
+#### v0.120.2
+
+##### Fixed
+
+- The periodic self-check no longer opens an empty browser window. It looks for stale tabs
+  only when the browser was used, and the browser hook denies `browser_tabs` list, close and
+  select while the session has no open browser
+
 # 2026-12
 
 ## v0
